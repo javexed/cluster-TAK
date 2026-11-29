@@ -41,6 +41,23 @@
       infratak_version_str.
   when: infratak_enforce_version | bool
 
+# infra-TAK picks server_ip as: cloud metadata -> api.ipify.org / ifconfig.me -> the first
+# `hostname -I` address. start.sh does it at install, and selfheal_ip.py does it again on
+# EVERY console start (ExecStartPre and an in-app thread), overwriting the pin below with
+# no setting to stop it. Behind NAT with open egress - Proxmox, or any on-prem LAN - the
+# echo services answer with the site's WAN address, which then lands in server_ip, the
+# console certificate and TAK Server's own takserver.pem SAN. On Azure the egress firewall
+# already refuses both names, so detection falls through to the private address; this
+# does the same here. 127.0.0.1 fails fast - nothing local answers TLS for those names.
+- name: Keep infra-TAK from advertising the NAT egress address
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} public IP echo services - managed by ansible infratak"
+    block: |
+      127.0.0.1  api.ipify.org
+      127.0.0.1  ifconfig.me
+    state: "{{ 'present' if infratak_block_ip_echo | bool else 'absent' }}"
+
 - name: Check whether the console is already installed
   ansible.builtin.stat:
     path: /etc/systemd/system/takwerx-console.service
@@ -127,6 +144,32 @@
     or not ((settings_raw.content | b64decode | from_json).server_ip_auto_corrected_migration.applied | default(false))
   register: server_ip_pinned
 
+# A console that already advertised the egress address also issued its self-signed
+# certificate for it, and selfheal_ip.py only regenerates on a change it detects itself.
+# Reissue it with infra-TAK's own function so it matches what start.sh would have made.
+# Self-signed mode only: in fqdn/custom mode the certificate is not the console's.
+- name: Read the console certificate's addresses
+  ansible.builtin.command: >-
+    openssl x509 -in {{ infratak_console_dir }}/.config/ssl/console.crt -noout -ext subjectAltName
+  register: console_san
+  changed_when: false
+  failed_when: false
+
+- name: Reissue the console certificate for the pinned address
+  become: true
+  become_user: "{{ infratak_console_user }}"
+  ansible.builtin.command:
+    argv:
+      - "{{ infratak_console_dir }}/.venv/bin/python3"
+      - -c
+      - "import sys; sys.path.insert(0, '{{ infratak_console_dir }}'); import selfheal_ip; selfheal_ip.regen_self_signed_cert(sys.argv[1])"
+      - "{{ infratak_server_ip }}"
+    chdir: "{{ infratak_console_dir }}"
+  when:
+    - (settings_raw.content | b64decode | from_json).ssl_mode | default('') not in ['fqdn', 'custom']
+    - ('IP Address:' ~ infratak_server_ip ~ ',') not in (console_san.stdout ~ ',')
+  register: console_cert_reissued
+
 # Keyed off whether the real password works, not off whether this run installed the
 # console: a run that failed between start.sh and here must be able to finish the job,
 # and a password changed in the vault since should be applied.
@@ -172,7 +215,9 @@
     name: takwerx-console
     state: restarted
     enabled: true
-  when: (pwreset.rc | default(1)) == 0 or settings_fixed is changed or server_ip_pinned is changed
+  when: >-
+    (pwreset.rc | default(1)) == 0 or settings_fixed is changed or server_ip_pinned is changed
+    or console_cert_reissued is changed
 
 - name: Wait for the console again
   ansible.builtin.wait_for:

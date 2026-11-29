@@ -43,6 +43,21 @@
           these on console start; with no public IP its detection falls back to the
           first address `hostname -I` returns.
 
+    # TAK Server's certificate is issued once, at deploy, for whatever server_ip was
+    # then. A wrong address there survives every later repin and needs a redeploy.
+    - name: Read TAK Server's certificate addresses
+      ansible.builtin.command: openssl x509 -in /opt/tak/certs/files/takserver.pem -noout -ext subjectAltName
+      register: takserver_san
+      changed_when: false
+
+    - name: D11 - TAK Server's certificate names this host's address
+      ansible.builtin.assert:
+        that: ('IP Address:' ~ overlay_self_ip ~ ',') in (takserver_san.stdout ~ ',')
+        fail_msg: >-
+          takserver.pem was issued for {{ takserver_san.stdout_lines[-1] | trim }}, not
+          {{ overlay_self_ip }}. server_ip was wrong when TAK Server deployed - fix it,
+          then uninstall and redeploy TAK Server so the certificate is reissued.
+
     # Caddy's ACME is HTTP and TLS-ALPN only, so behind a private endpoint an
     # enterprise PKI certificate is the only option. One upload serves the console and
     # 8446 alike.
