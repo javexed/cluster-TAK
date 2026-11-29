@@ -73,10 +73,23 @@ say "Resources in $RG"
 
 # type<TAB>name<TAB>id, tagged ones first. --query on tags.workload rather than on the
 # name, because the name prefix is also what the other team's resources might use.
-ours="$(az resource list -g "$RG" \
-  --query "[?tags.workload=='tak-server'].[type,name,id]" -o tsv 2>/dev/null || true)"
-theirs="$(az resource list -g "$RG" \
-  --query "[?tags.workload!='tak-server'].[type,name,id]" -o tsv 2>/dev/null || true)"
+#
+# One listing, split locally, and a failure is fatal: with `|| true` a throttled or expired
+# call left "theirs" empty, and --group then deleted the whole group, other teams included.
+#
+# Within the tak-server workload, the deployment tag (namePrefix) separates this
+# deployment from another TAK deployment in the same group. Resources from before that tag
+# existed have none and still count as ours.
+if ! all_rows="$(az resource list -g "$RG" \
+     --query "[].[type,name,id,tags.workload,tags.deployment]" -o tsv)"; then
+  bad "Could not list the resources in $RG. Nothing deleted."
+  exit 1
+fi
+MY_DEPLOYMENT="${NAME_PREFIX:-}"
+ours="$(awk -F'\t' -v d="$MY_DEPLOYMENT" \
+  '$4=="tak-server" && (d=="" || $5=="" || $5=="None" || $5==d) {print $1"\t"$2"\t"$3}' <<<"$all_rows")"
+theirs="$(awk -F'\t' -v d="$MY_DEPLOYMENT" \
+  '!($4=="tak-server" && (d=="" || $5=="" || $5=="None" || $5==d)) && $1!="" {print $1"\t"$2"\t"$3}' <<<"$all_rows")"
 
 # Implicitly created and therefore untagged: the OS disk Azure makes for the VM. Matched
 # by prefix, and only among the untagged, so a tagged resource is never counted twice.
@@ -102,16 +115,22 @@ order_of() {
     Microsoft.Network/privateEndpoints)            echo 20 ;;
     Microsoft.Network/networkInterfaces)           echo 30 ;;
     Microsoft.Compute/disks)                       echo 40 ;;
+    # The Private Link Service references the load balancer's frontend.
+    Microsoft.Network/privateLinkServices)         echo 45 ;;
     Microsoft.Network/loadBalancers)               echo 50 ;;
-    Microsoft.Network/natGateways)                 echo 60 ;;
-    Microsoft.Network/publicIPAddresses)           echo 70 ;;
     Microsoft.DBforPostgreSQL/flexibleServers)     echo 80 ;;
     Microsoft.Storage/storageAccounts)             echo 85 ;;
     Microsoft.KeyVault/vaults)                     echo 88 ;;
+    # Links before zones: a zone cannot go while a link remains.
+    Microsoft.Network/privateDnsZones/virtualNetworkLinks) echo 89 ;;
     Microsoft.Network/privateDnsZones*)            echo 90 ;;
+    # The VNet before what its subnets reference - NAT gateway, NSG, route table - and
+    # the NAT gateway before its public IP.
+    Microsoft.Network/virtualNetworks)             echo 92 ;;
+    Microsoft.Network/natGateways)                 echo 93 ;;
+    Microsoft.Network/publicIPAddresses)           echo 94 ;;
     Microsoft.Network/networkSecurityGroups)       echo 95 ;;
     Microsoft.Network/routeTables)                 echo 96 ;;
-    Microsoft.Network/virtualNetworks)             echo 97 ;;
     *)                                             echo 50 ;;
   esac
 }
@@ -152,7 +171,10 @@ note "  there is no recycle bin for Flexible Server."
 note "- The certificate share goes with the storage account. If the TAK CA only exists"
 note "  there, that is the CA. --keep-storage leaves it, and a rebuild reuses it."
 note "- A Key Vault is SOFT deleted and its name stays reserved, so a rebuild fails on the"
-note "  name unless it is purged. This purges it, which destroys the secrets outright."
+note "  name unless it is purged. This purges it, which destroys the secrets outright -"
+note "  unless purge protection is on (keyVaultPurgeProtection, the default). Then nobody"
+note "  can purge it, and the name stays reserved for 90 days: rebuild with another"
+note "  namePrefix, or recover the vault (az keyvault recover) before redeploying."
 note "- DNS records somebody created by hand for the endpoint addresses stay behind,"
 note "  pointing at addresses that will be reassigned. Ask for them to be removed."
 note "- Nothing outside $RG is touched: not the VNet, not the subnets, not another"
@@ -201,11 +223,18 @@ while IFS=$'\t' read -r _ type name id; do
     Microsoft.KeyVault/vaults)
       # Soft delete is on by default and cannot be turned off, so a plain delete leaves
       # the name reserved and the next deployment fails on it.
-      if az keyvault delete --name "$name" --resource-group "$RG" --output none 2>/dev/null \
-         && az keyvault purge --name "$name" --output none 2>/dev/null; then
+      # With purge protection on, purge always fails - that is the point of it - so ask
+      # first and report it as what it is rather than as a failure.
+      pp="$(az keyvault show --name "$name" --resource-group "$RG" \
+            --query properties.enablePurgeProtection -o tsv 2>/dev/null || true)"
+      if ! az keyvault delete --name "$name" --resource-group "$RG" --output none 2>/dev/null; then
+        printf '\033[31mFAILED\033[0m\n'; failed=$((failed+1))
+      elif [[ "$pp" == "true" ]]; then
+        printf '\033[33mdeleted, NOT purged (purge protection - name reserved 90 days)\033[0m\n'
+      elif az keyvault purge --name "$name" --output none 2>/dev/null; then
         printf '\033[32mdeleted and purged\033[0m\n'
       else
-        printf '\033[31mFAILED\033[0m\n'; failed=$((failed+1))
+        printf '\033[31mdeleted, purge FAILED\033[0m\n'; failed=$((failed+1))
       fi
       ;;
     *)

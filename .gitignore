@@ -36,3 +36,9 @@ ansible/.provision.answers
 ansible/inventory/hosts.yml
 ansible/inventory/hosts.cluster.yml
 iac/azure/main.local.bicepparam
+
+# Staged agent jar (Maven Central) - fetched locally like the TAK bundle.
+ansible/files/*.jar
+# Plan files can hold secrets in plain text.
+iac/proxmox/tfplan
+iac/proxmox/*.tfplan

@@ -6,4 +6,7 @@ appinsights_agent_jar: applicationinsights-agent.jar
 # metrics are never sampled out.
 appinsights_sampling_percentage: 10
 appinsights_log_level: WARN
-# appinsights_connection_string comes from the Bicep output, held in all.vault.yml
+# The JVMs write their self-diagnostics here, so the native build (JVMs run as tak) keeps
+# it under TAK's own log directory rather than in the root-owned agent directory.
+appinsights_log_path: "{{ '/opt/tak/logs/applicationinsights.log' if takserver_install_method == 'native' else appinsights_dir ~ '/applicationinsights.log' }}"
+# appinsights_connection_string comes from the Bicep output, held in 99-vault.yml

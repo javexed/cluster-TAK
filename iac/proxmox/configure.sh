@@ -15,6 +15,9 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/ask.sh
 source "$HERE/../lib/ask.sh"
 ask_trap_int    # Ctrl-C leaves one clean line, not a half-drawn prompt
+# Work in this directory whatever the caller's: terraform.tfvars, the answers file and
+# --plan all belong here, not in the repo root (where they are not gitignored).
+cd -- "$HERE"
 
 OUT="terraform.tfvars"
 RUN_PLAN="no"
@@ -173,7 +176,7 @@ fi
 say "Still needed before you apply"
 note "export TF_VAR_pve_api_token='user@realm!tokenid=<uuid>'"
 note "The token needs PVEVMAdmin on /vms and Datastore.AllocateSpace on $DATASTORE."
-note "Set pg_host: $PG_IP in ansible/inventory/group_vars/all.yml after apply,"
+note "Set pg_host: $PG_IP in ansible/inventory/group_vars/all/90-site.yml after apply,"
 note "or take it from: tofu output -raw ansible_inventory"
 
 if [[ "$RUN_PLAN" == "yes" ]]; then

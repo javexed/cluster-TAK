@@ -5,6 +5,9 @@
 # there is no overlay to be wrong - but the data disk, the install order and egress all
 # still are, so those checks are unconditional.
 
+- name: Wait for cloud-init before checking what it built
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
+
 - name: Collect overlay state
   when: cluster_mode | bool
   block:

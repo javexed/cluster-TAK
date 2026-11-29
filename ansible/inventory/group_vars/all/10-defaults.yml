@@ -84,7 +84,9 @@ tak_server_cert_signer: "intermediate"
 # Fill this in from IPAM. An empty list skips the check and says so.
 onprem_prefixes: []
 
-# Must match the Bicep dockerPoolBase. Seeded into /etc/docker/daemon.json by cloud-init
+# Fallback only: inventory-from-outputs.sh writes the deployed value (Bicep dockerPoolBase,
+# or the OpenTofu docker_pool_base) into 91-infra.yml, which wins. Seeded into
+# /etc/docker/daemon.json by cloud-init
 # before Docker is installed; infra-TAK's own daemon.json writer merges, so it survives.
 docker_pool_base: "10.41.0.0/16"
 

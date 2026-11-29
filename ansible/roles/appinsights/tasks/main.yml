@@ -8,8 +8,10 @@
 # Two things to know before enabling this:
 #   * It changes every TAK process command line. Guard Dog matches on process, so confirm
 #     its Process monitor still recognises them - that check is at the end of this role.
-#   * infra-TAK owns the container environment and regenerates it. This role is written to
-#     be re-run, and verify.yml re-checks it after any infra-TAK update.
+#   * Native install (the live build): the variables go into a systemd drop-in for the
+#     takserver unit, so every JVM it starts inherits them. Docker install (cluster
+#     builds): infra-TAK owns the container environment and regenerates it, so this role
+#     is written to be re-run after any infra-TAK update.
 
 - name: The agent jar has to be staged - the hosts have no internet
   ansible.builtin.stat:
@@ -43,7 +45,7 @@
     group: root
     mode: '0644'
   become: true
-  notify: restart tak containers
+  notify: restart tak
 
 - name: Write the agent configuration
   ansible.builtin.template:
@@ -55,41 +57,100 @@
   become: true
   vars:
     appinsights_role_name: "takserver-{{ tak_role | default('messaging') }}"
-  notify: restart tak containers
+  notify: restart tak
 
 # The role instance is the node name, so a grid that disagrees shows up as different
 # role instances reporting different grid sizes in the same query.
-- name: Put the agent into the TAK container environment
-  ansible.builtin.blockinfile:
-    path: "{{ infratak_install_dir }}/takserver/.env"
-    marker: "# {mark} APPLICATION INSIGHTS"
-    create: true
-    mode: '0640'
-    block: |
-      APPLICATIONINSIGHTS_CONNECTION_STRING={{ appinsights_connection_string }}
-      APPLICATIONINSIGHTS_ROLE_INSTANCE={{ inventory_hostname }}
-      JAVA_TOOL_OPTIONS=-javaagent:{{ appinsights_dir }}/{{ appinsights_agent_jar }}
-      APPLICATIONINSIGHTS_CONFIGURATION_FILE={{ appinsights_dir }}/applicationinsights.json
-  become: true
-  no_log: true
-  notify: restart tak containers
+- name: Attach the agent to the native takserver unit
+  when: takserver_install_method == 'native'
+  block:
+    - name: Write the agent environment
+      ansible.builtin.copy:
+        dest: "{{ appinsights_dir }}/takserver.env"
+        owner: root
+        group: root
+        mode: '0600'
+        content: |
+          APPLICATIONINSIGHTS_CONNECTION_STRING={{ appinsights_connection_string }}
+          APPLICATIONINSIGHTS_ROLE_INSTANCE={{ inventory_hostname }}
+          JAVA_TOOL_OPTIONS=-javaagent:{{ appinsights_dir }}/{{ appinsights_agent_jar }}
+          APPLICATIONINSIGHTS_CONFIGURATION_FILE={{ appinsights_dir }}/applicationinsights.json
+      become: true
+      no_log: true
+      notify: restart tak
 
-- name: Mount the agent directory into the TAK containers
-  ansible.builtin.lineinfile:
-    path: "{{ infratak_install_dir }}/takserver/docker-compose.yml"
-    insertafter: '^\s+volumes:'
-    line: "      - {{ appinsights_dir }}:{{ appinsights_dir }}:ro"
-    firstmatch: true
-  become: true
-  notify: restart tak containers
+    - name: Create the takserver drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/takserver.service.d
+        state: directory
+        mode: '0755'
+      become: true
 
-- name: Flush so the checks below run against instrumented containers
+    # systemd reads EnvironmentFile as root before dropping to the tak user, so the file
+    # can stay root-only.
+    - name: Point the takserver unit at the agent environment
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/takserver.service.d/50-appinsights.conf
+        mode: '0644'
+        content: |
+          # Managed by ansible (roles/appinsights)
+          [Service]
+          EnvironmentFile={{ appinsights_dir }}/takserver.env
+      become: true
+      notify: restart tak
+
+    # The JVMs run as tak and must be able to write the self-diagnostics log.
+    - name: Make sure the agent log is writable by TAK
+      ansible.builtin.file:
+        path: "{{ appinsights_log_path }}"
+        state: touch
+        owner: tak
+        group: tak
+        mode: '0640'
+        modification_time: preserve
+        access_time: preserve
+      become: true
+
+- name: Attach the agent to the TAK containers
+  when: takserver_install_method != 'native'
+  block:
+    - name: Put the agent into the TAK container environment
+      ansible.builtin.blockinfile:
+        path: "{{ infratak_install_dir }}/takserver/.env"
+        marker: "# {mark} APPLICATION INSIGHTS"
+        create: true
+        mode: '0640'
+        block: |
+          APPLICATIONINSIGHTS_CONNECTION_STRING={{ appinsights_connection_string }}
+          APPLICATIONINSIGHTS_ROLE_INSTANCE={{ inventory_hostname }}
+          JAVA_TOOL_OPTIONS=-javaagent:{{ appinsights_dir }}/{{ appinsights_agent_jar }}
+          APPLICATIONINSIGHTS_CONFIGURATION_FILE={{ appinsights_dir }}/applicationinsights.json
+      become: true
+      no_log: true
+      notify: restart tak
+
+    - name: Mount the agent directory into the TAK containers
+      ansible.builtin.lineinfile:
+        path: "{{ infratak_install_dir }}/takserver/docker-compose.yml"
+        insertafter: '^\s+volumes:'
+        line: "      - {{ appinsights_dir }}:{{ appinsights_dir }}:ro"
+        firstmatch: true
+      become: true
+      notify: restart tak
+
+- name: Flush so the checks below run against instrumented processes
   ansible.builtin.meta: flush_handlers
 
+# Native: the agent has started when the TAK JVMs carry -javaagent and it has written its
+# self-diagnostics log. Docker: the container log says so.
 - name: Agent must report that it started
   ansible.builtin.shell: |
     set -o pipefail
+    {% if takserver_install_method == 'native' %}
+    pgrep -fa 'takserver' | grep -c -- '-javaagent:{{ appinsights_dir }}' || true
+    {% else %}
     docker logs --tail 200 takserver-messaging 2>&1 | grep -ci 'ApplicationInsights Java Agent' || true
+    {% endif %}
   args:
     executable: /bin/bash
   become: true
@@ -102,7 +163,7 @@
 - name: Agent self-diagnostics must be free of errors
   ansible.builtin.shell: |
     set -o pipefail
-    grep -c 'ERROR' {{ appinsights_dir }}/applicationinsights.log 2>/dev/null || echo 0
+    grep -c 'ERROR' {{ appinsights_log_path }} 2>/dev/null || echo 0
   args:
     executable: /bin/bash
   become: true
@@ -115,7 +176,7 @@
     fail_msg: >-
       The agent logged {{ agent_errors.stdout | trim }} errors. With private link this is
       usually DNS: the five privatelink.* zones must all resolve from the host. Check
-      {{ appinsights_dir }}/applicationinsights.log.
+      {{ appinsights_log_path }}.
 
 # JAVA_TOOL_OPTIONS lengthens every TAK command line. Guard Dog's Process monitor matches
 # on process, and a false "TAK is down" that triggers its clean restart would be a great

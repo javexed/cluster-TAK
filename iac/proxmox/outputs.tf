@@ -10,10 +10,16 @@ output "postgres_host_name" {
   value = proxmox_virtual_environment_vm.pg.name
 }
 
-# Feeds pg_host in ansible/inventory/group_vars/all.yml. On Proxmox this is an address,
+# Feeds pg_host in ansible/inventory/group_vars/all/91-infra.yml (inventory-from-outputs.sh). On Proxmox this is an address,
 # where on Azure it is the Flexible Server FQDN; everything downstream treats it the same.
 output "postgres_host" {
   value = var.pg_ip
+}
+
+# Feeds docker_pool_base in 91-infra.yml. preflight checks /etc/docker/daemon.json against
+# Ansible's copy, so the two must come from the same place.
+output "docker_pool_base" {
+  value = var.docker_pool_base
 }
 
 output "ansible_inventory" {

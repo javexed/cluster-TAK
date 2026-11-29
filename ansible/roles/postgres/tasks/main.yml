@@ -14,6 +14,36 @@
       The postgres role builds a database server. On Azure the database is Flexible
       Server and this role must not run - unless local_database is set.
 
+- name: Wait for cloud-init before touching the data disk
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
+
+# Before the install: installing creates the cluster wherever the directory sits.
+- name: Confirm the data directory is on its own disk
+  ansible.builtin.command: "findmnt -n -o SOURCE --target {{ postgres_data_dir }}"
+  register: pg_mount
+  changed_when: false
+  when: not local_database | bool
+
+# A failure, not a warning: a full database on the OS disk takes the machine down with
+# it, where a full data disk is a resize. And once PostgreSQL has initialised there, a
+# later mount of the data disk hides the cluster. Tested by what the disk IS (a different
+# filesystem from /), not by its name - Proxmox can present it as sdb, vdb or by-id.
+- name: Read the filesystem under /
+  ansible.builtin.command: findmnt -n -o SOURCE --target /
+  register: root_mount
+  changed_when: false
+  when: not local_database | bool
+
+- name: Fail if the database is on the OS disk
+  ansible.builtin.assert:
+    that: pg_mount.stdout != root_mount.stdout
+    fail_msg: >-
+      {{ postgres_data_dir }} is on {{ pg_mount.stdout }}, the same filesystem as /.
+      Expected the second virtual disk. Check that cloud-init ran
+      /usr/local/sbin/pg-prepare-data-disk (/var/log/cloud-init-output.log).
+  when: not local_database | bool
+
+
 - name: Install the PGDG signing key
   ansible.builtin.get_url:
     url: "{{ postgres_pgdg_key_url }}"
@@ -35,25 +65,6 @@
       - acl
     update_cache: true
     state: present
-
-- name: Confirm the data directory is on its own disk
-  ansible.builtin.command: "findmnt -n -o SOURCE --target {{ postgres_data_dir }}"
-  register: pg_mount
-  changed_when: false
-
-# A warning, not a failure: the server works either way. It matters because a full
-# database on the OS disk takes the machine down with it, where a full data disk is a
-# resize. cloud-init prepares the disk before PostgreSQL installs, so if this fires the
-# disk was missing at first boot.
-- name: Warn if the database is on the OS disk
-  ansible.builtin.debug:
-    msg: >-
-      {{ postgres_data_dir }} is on {{ pg_mount.stdout }}, which looks like the OS disk.
-      Expected the second virtual disk. Check that cloud-init ran
-      /usr/local/sbin/pg-prepare-data-disk.
-  when:
-    - not local_database | bool
-    - "'sdb' not in pg_mount.stdout and 'scsi-0:0:0:1' not in pg_mount.stdout"
 
 # Co-located, nothing off the box has any business reaching it.
 - name: Listen on the network, or only on the loopback when co-located
@@ -128,6 +139,14 @@
     src: "{{ item }}"
   loop: "{{ postgres_allowed_hosts }}"
 
+# SSH first: enabling a default-deny firewall before this rule exists locks out any new
+# connection Ansible opens in between (ControlPersist expiry, a retry).
+- name: Allow SSH before the firewall goes on
+  when: not local_database | bool
+  community.general.ufw:
+    rule: allow
+    name: OpenSSH
+
 - name: Enable the firewall
   when: not local_database | bool
   community.general.ufw:
@@ -135,8 +154,3 @@
     policy: deny
     direction: incoming
 
-- name: Allow SSH back in
-  when: not local_database | bool
-  community.general.ufw:
-    rule: allow
-    name: OpenSSH

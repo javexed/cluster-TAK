@@ -39,7 +39,7 @@ what Ansible's `uri` module does by default. Every console POST in our playbooks
 failed on the first run against 10.4.7, with an error that reads like an authentication problem
 and is not one.
 
-**Fixed:** `console_origin` in `group_vars/all.yml`, added to the header blocks in the
+**Fixed:** `console_origin` in `group_vars/all/10-defaults.yml`, added to the header blocks in the
 `takserver` and `guarddog` roles. `/login` is unaffected — the gate only covers paths under
 `/api/`.
 
@@ -50,7 +50,7 @@ and is not one.
 `auth.json` and then sets the real password through their own reset script, so a shorter
 password would fail the install at the last step.
 
-**Fixed:** documented as `console_password_min_len` in `group_vars/all.yml`. **Check the value
+**Fixed:** documented as `console_password_min_len` in `group_vars/all/10-defaults.yml`. **Check the value
 of `console_admin_password` in the vault file before the first run.**
 
 ### 3. Rate limits exist now, and one of them is low
@@ -112,7 +112,7 @@ path to 2026.8.5 is supported.
 
 ## Changes made
 
-- `ansible/inventory/group_vars/all.yml` — pin raised to `v10.4.7-alpha`; `console_origin`
+- `ansible/inventory/group_vars/all/10-defaults.yml` — pin raised to `v10.4.7-alpha`; `console_origin`
   added; `console_password_min_len: 12` documented.
 - `ansible/roles/takserver/tasks/main.yml` — `Origin` header on the console session.
 - `ansible/roles/guarddog/tasks/main.yml` — same.

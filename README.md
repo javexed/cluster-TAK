@@ -59,6 +59,11 @@ and a branch is a moving target. **Tag the commit you deployed** (`<org>-YYYY.MM
 to the tag, so "what is on the box" is always an immutable name rather than wherever the
 branch has since moved to.
 
+**AGPL obligation.** infra-TAK is AGPL-3.0-or-later. Running a *patched* console that
+users reach over the network obliges us (§13) to offer those users the corresponding
+source - in practice, keep each deployed `patch/*` branch and its tag published where
+they can get it.
+
 Patched builds still report **upstream's** version string, so the role's version check keeps
 working — unless a patch edits the version constant. If one ever does, say so in the patch
 branch.
@@ -170,12 +175,12 @@ first run; `deploy.sh` stores it as `tak-pg-admin` afterwards. Flexible Server w
 Then the host:
 
 ```bash
-cd ../ansible
+cd ../../ansible                                 # from iac/azure
 ansible-playbook site.yml --ask-vault-pass      # build
 ansible-playbook verify.yml --ask-vault-pass    # check, any time after
 ```
 
-`docs/post-deploy-runbook.md` is the manual procedure the Ansible automates, and the thing to work from when a stage fails.
+`docs/post-deploy-runbook.md` is the manual procedure the Ansible was built from, and the thing to work from when a stage fails. It was verified against an older pin (infra-TAK v10.3.5-alpha, TAK 5.6 container bundle) - re-check each step against the current pin before relying on it.
 
 On the schema: **v10.4.7 already gates this.** TAK 5.8 against a managed database used to
 fail at migration V7 and still print DEPLOYMENT COMPLETE; the pinned release reads

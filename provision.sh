@@ -96,6 +96,12 @@ fi
 ADMIN="$(sed -n 's/^ *ansible_user: *//p' "$ANS_DIR/inventory/hosts.yml" | head -1)"
 mapfile -t TARGETS < <(sed -n 's/^ *overlay_self_ip: *//p' "$ANS_DIR/inventory/hosts.yml")
 (( ${#TARGETS[@]} > 0 )) || { bad "No hosts in inventory/hosts.yml."; exit 1; }
+# Every other host Ansible connects to needs its key accepted too - on Proxmox that is the
+# database VM, which has an ansible_host but no overlay_self_ip. TARGETS[0] stays the TAK
+# primary.
+while read -r h; do
+  [[ -n "$h" && " ${TARGETS[*]} " != *" $h "* ]] && TARGETS+=("$h")
+done < <(sed -n 's/^ *ansible_host: *//p' "$ANS_DIR/inventory/hosts.yml")
 
 # A --local inventory run from here would configure THIS machine. Refuse it outright.
 if [[ "$WHERE" == "here" ]] && grep -q 'ansible_connection: local' "$ANS_DIR/inventory/hosts.yml"; then
@@ -235,7 +241,10 @@ if run_ansible "$ARGS"; then
   printf "# Answers from the last ./provision.sh run. Delete to start clean.\nDNS_READY='%s'\nLAST_DONE='%s'\n" \
     "$DNS_READY" "$LAST_DONE" > "$STATE"
   good "Stage '$STAGE' succeeded."
-  [[ "$STAGE" != "all" ]] && note "Next: ./provision.sh"
+  # An if, not `[[ ]] && note`: as the last command run, a false test would become the
+  # script's exit status and report a successful `all` run as a failure.
+  if [[ "$STAGE" != "all" ]]; then note "Next: ./provision.sh"; fi
+  exit 0
 else
   printf "# Answers from the last ./provision.sh run. Delete to start clean.\nDNS_READY='%s'\nLAST_DONE='%s'\n" \
     "$DNS_READY" "$LAST_DONE" > "$STATE"

@@ -102,6 +102,13 @@
   no_log: true
   register: dbtest
 
+# A 200 only means the console answered. The body says whether PostgreSQL accepted us -
+# a bad password, a TLS failure or a pg_hba refusal all come back as 200 success:false.
+- name: Fail with infra-TAK's own diagnosis if the database test did not pass
+  ansible.builtin.fail:
+    msg: "Database connection test failed: {{ dbtest.json.error | default(dbtest.json.message | default('no detail returned')) }}"
+  when: not (dbtest.json.success | default(false))
+
 - name: Check whether TAK Server is already deployed
   ansible.builtin.stat:
     path: /opt/tak/CoreConfig.xml

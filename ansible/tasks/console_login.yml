@@ -41,6 +41,6 @@
     console_headers:
       Cookie: "{{ console_cookie }}"
       Content-Type: application/json
-      # Required since v10.3.12: see console_origin in group_vars/all.yml.
+      # Required since v10.3.12: see console_origin in group_vars/all/10-defaults.yml.
       Origin: "{{ console_origin }}"
   no_log: true

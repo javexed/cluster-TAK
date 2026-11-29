@@ -19,6 +19,18 @@
   register: certs_real
   changed_when: false
 
+# Re-runs: once the share is mounted over the certificate directory there is nothing to
+# swap. Without this check a second run would stop TAK and try to mv a mount point (EBUSY).
+- name: Check whether the certificate directory is already the share
+  ansible.builtin.command: "findmnt -n -o FSTYPE --mountpoint {{ certs_real.stdout }}"
+  register: certs_fstype
+  changed_when: false
+  failed_when: false
+
+- name: Record whether the swap has already happened
+  ansible.builtin.set_fact:
+    certs_already_shared: "{{ certs_fstype.stdout | trim == 'cifs' }}"
+
 - name: Write the share credentials
   ansible.builtin.copy:
     dest: /etc/smbcredentials/takcerts
@@ -33,14 +45,16 @@
     path: "{{ certstore_mount }}"
     src: "//{{ certstore_account }}.file.core.windows.net/{{ certstore_share }}"
     fstype: cifs
-    opts: "credentials=/etc/smbcredentials/takcerts,dir_mode=0750,file_mode=0640,serverino,nofail,mfsymlinks"
+    opts: "{{ certstore_mount_opts }}"
     state: mounted
 
 - name: Seed the share from this host's certificates (cert primary only)
-  ansible.builtin.command: "rsync -a --ignore-existing {{ certs_real.stdout }}/ {{ certstore_mount }}/"
+  ansible.builtin.command: "rsync -a --ignore-existing --itemize-changes {{ certs_real.stdout }}/ {{ certstore_mount }}/"
   register: seeded
-  changed_when: "'total size' not in seeded.stdout"
-  when: certstore_mode == 'seed'
+  changed_when: seeded.stdout | trim | length > 0
+  when:
+    - certstore_mode == 'seed'
+    - not certs_already_shared | bool
 
 - name: Confirm the share carries a keystore before adopting it
   ansible.builtin.stat:
@@ -54,33 +68,41 @@
       {{ certstore_mount }} has no takserver.jks. Run the cert primary (tak_primary)
       first - the secondaries adopt its CA, they do not create their own.
 
-- name: Stop TAK Server before swapping the certificate directory
-  ansible.builtin.command: docker stop takserver
-  register: tak_stop
-  changed_when: tak_stop.rc == 0
-  failed_when: false
+- name: Swap the certificate directory for the share
+  when: not certs_already_shared | bool
+  block:
+    # Native install (takserver_install_method: native): TAK is the takserver systemd
+    # unit, not a container. Stop it so it never sees the directory change underneath it.
+    - name: Stop TAK Server before swapping the certificate directory
+      ansible.builtin.systemd:
+        name: takserver
+        state: stopped
 
-- name: Keep a copy of the certificates this host generated
-  ansible.builtin.command: "mv {{ certs_real.stdout }} {{ certs_real.stdout }}.local-{{ ansible_date_time.epoch }}"
-  args:
-    creates: "{{ certs_real.stdout }}.local-{{ ansible_date_time.epoch }}"
-  when: certstore_mode == 'join'
+    - name: Keep a copy of the certificates this host generated
+      ansible.builtin.command: "mv {{ certs_real.stdout }} {{ certs_real.stdout }}.local-{{ ansible_date_time.epoch }}"
+      changed_when: true
+      when: certstore_mode == 'join'
 
-- name: Recreate the mount point
-  ansible.builtin.file:
-    path: "{{ certs_real.stdout }}"
-    state: directory
-    mode: '0750'
+    - name: Recreate the mount point
+      ansible.builtin.file:
+        path: "{{ certs_real.stdout }}"
+        state: directory
+        owner: "{{ certstore_owner }}"
+        group: "{{ certstore_group }}"
+        mode: '0750'
 
-- name: Mount the share over the TAK certificate directory
-  ansible.posix.mount:
-    path: "{{ certs_real.stdout }}"
-    src: "//{{ certstore_account }}.file.core.windows.net/{{ certstore_share }}"
-    fstype: cifs
-    opts: "credentials=/etc/smbcredentials/takcerts,dir_mode=0750,file_mode=0640,serverino,nofail,mfsymlinks"
-    state: mounted
+    - name: Mount the share over the TAK certificate directory
+      ansible.posix.mount:
+        path: "{{ certs_real.stdout }}"
+        src: "//{{ certstore_account }}.file.core.windows.net/{{ certstore_share }}"
+        fstype: cifs
+        opts: "{{ certstore_mount_opts }}{{ ',ro' if certstore_mode == 'join' else '' }}"
+        state: mounted
 
-- name: Start TAK Server
-  ansible.builtin.command: docker start takserver
-  register: tak_start
-  changed_when: tak_start.rc == 0
+  always:
+    # Start TAK again even if the swap failed part-way, so a failed run never leaves the
+    # box with TAK down.
+    - name: Start TAK Server
+      ansible.builtin.systemd:
+        name: takserver
+        state: started

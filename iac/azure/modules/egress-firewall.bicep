@@ -7,7 +7,8 @@
 param location string
 param namePrefix string
 param firewallSubnetId string
-param hostsSubnetPrefix string
+@description('Source prefixes allowed out - every subnet routed through this firewall.')
+param sourcePrefixes array
 param tags object = {}
 
 @description('FQDNs the hosts are allowed to reach over HTTP/HTTPS.')
@@ -65,7 +66,7 @@ resource rules 'Microsoft.Network/firewallPolicies/ruleCollectionGroups@2023-11-
             ruleType: 'NetworkRule'
             name: 'dns-and-ntp'
             ipProtocols: [ 'TCP', 'UDP' ]
-            sourceAddresses: [ hostsSubnetPrefix ]
+            sourceAddresses: sourcePrefixes
             destinationAddresses: [ '*' ]
             destinationPorts: [ '53', '123' ]
           }
@@ -80,7 +81,7 @@ resource rules 'Microsoft.Network/firewallPolicies/ruleCollectionGroups@2023-11-
           {
             ruleType: 'ApplicationRule'
             name: 'package-and-image-sources'
-            sourceAddresses: [ hostsSubnetPrefix ]
+            sourceAddresses: sourcePrefixes
             targetFqdns: allowedFqdns
             protocols: [
               { protocolType: 'Http', port: 80 }

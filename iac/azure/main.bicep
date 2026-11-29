@@ -388,8 +388,11 @@ param dockerOverlaySubnet string = '10.80.0.0/16'
 // topology is derived, not stated: tagging a single box active-active-multihost put
 // "active-active-multihost" on all twelve resources of a one-host build. Override the whole
 // object to tag differently; leave it alone to have it follow clusterMode.
+// deployment is what lets teardown.sh tell two TAK deployments in one resource group
+// apart - workload alone is the same for all of them.
 param tags object = {
   workload: 'tak-server'
+  deployment: namePrefix
   platform: 'infra-TAK'
   topology: clusterMode ? 'active-active-multihost' : 'single-host'
 }
@@ -455,16 +458,30 @@ module firewall 'modules/egress-firewall.bicep' = if (egressMode == 'firewall') 
     location: location
     namePrefix: namePrefix
     firewallSubnetId: network!.outputs.firewallSubnetId
-    hostsSubnetPrefix: hostsSubnetPrefix
+    // Every subnet whose route table sends 0.0.0.0/0 here, not just the hosts: the
+    // coordinator's cloud-init installs packages and the services host pulls images.
+    sourcePrefixes: concat(
+      [ hostsSubnetPrefix ],
+      enableCoordinator ? [ coordSubnetPrefix ] : [],
+      enableServicesHost ? [ servicesSubnetPrefix ] : []
+    )
     tags: tags
   }
 }
 
 // --- cluster SSH key ---------------------------------------------------------
 
+@description('''Key Vault purge protection. TRUE for anything that matters: nobody, not even
+an owner, can purge the vault for 90 days. That also means teardown cannot purge it and a
+rebuild into the same resource group with the same namePrefix collides with the
+soft-deleted name until it expires. FALSE for throwaway dev builds you tear down and
+rebuild. Once turned on it can never be turned off for that vault.''')
+param keyVaultPurgeProtection bool = true
+
 module keyVault 'modules/keyvault.bicep' = if (enableKeyVault || enableCoordinator) {
   name: 'keyvault'
   params: {
+    enablePurgeProtection: keyVaultPurgeProtection
     location: location
     namePrefix: namePrefix
     peSubnetId: netPeSubnetId
@@ -766,3 +783,6 @@ output servicesPrivateAddress string = enableServicesHost ? services!.outputs.pr
 output servicesPrivateLinkAlias string = (enablePrivateLink && enableServicesHost) ? privateLinkServices!.outputs.alias : ''
 output coordinatorName string = enableCoordinator ? coordinator!.outputs.name : ''
 output coordinatorPrivateAddress string = enableCoordinator ? coordinator!.outputs.privateIp : ''
+// Read by ansible/inventory-from-outputs.sh into 91-infra.yml, so preflight checks
+// /etc/docker/daemon.json against the value that was actually deployed.
+output dockerPoolBase string = dockerPoolBase

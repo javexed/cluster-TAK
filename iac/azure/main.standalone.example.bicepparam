@@ -31,6 +31,10 @@ param namePrefix = 'ORG-DEV-TAK-CC'
 
 param clusterMode = false
 
+// A build to prove the template and tear down again. Purge protection would reserve the
+// vault name for 90 days after every teardown. Leave it on (the default) for anything real.
+param keyVaultPurgeProtection = false
+
 // --- network (created) ------------------------------------------------------
 
 // All three empty is what selects the created-VNet path. Set any one of them and the

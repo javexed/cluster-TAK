@@ -32,7 +32,10 @@
       ansible.builtin.assert:
         that:
           - console_settings.server_ip == overlay_self_ip
-          - console_settings.fqdn is search(tak_service_fqdn)
+          # The FQDN only matters, and is only ever set, once a custom certificate is
+          # uploaded. In self-signed mode the role seeds it empty.
+          - (console_settings.ssl_mode | default(ssl_mode)) != 'custom' or
+            (console_settings.fqdn | default('')) == tak_service_fqdn
         fail_msg: >-
           Console settings drifted: server_ip={{ console_settings.server_ip }},
           fqdn={{ console_settings.fqdn | default('unset') }}. Expected
@@ -154,16 +157,30 @@
           {{ infratak_version }}. Never let the console's Update Now move a life-safety
           system silently - snapshot, read the release notes, then raise the pin here.
 
-    - name: Disk - /var/lib/docker is still on the data disk
-      ansible.builtin.command: findmnt -n --target /var/lib/docker -o SOURCE
-      register: docker_mount
+    # Same test as preflight: by what the disk IS, not what the kernel named it. Azure
+    # can enumerate the whole-disk data disk as /dev/sda, and Proxmox uses /dev/vda.
+    - name: Disk - read the filesystem under /var/lib/docker and under /
+      ansible.builtin.command: "findmnt -n -o SOURCE,TARGET --target {{ item }}"
+      register: disk_mounts
       changed_when: false
+      loop: [ /var/lib/docker, / ]
 
-    - name: Disk - assert it is not the OS disk
+    - name: Disk - resolve the Azure data disk
+      ansible.builtin.command: readlink -f /dev/disk/azure/scsi1/lun0
+      register: disk_lun0
+      changed_when: false
+      failed_when: false
+      when: platform == "azure"
+
+    - name: Disk - assert /var/lib/docker is still on the data disk
       ansible.builtin.assert:
-        that: "'/dev/sda' not in docker_mount.stdout and '/dev/root' not in docker_mount.stdout"
+        that:
+          - (disk_mounts.results[0].stdout.split() | last) == "/var/lib/docker"
+          - (disk_mounts.results[0].stdout.split() | first) != (disk_mounts.results[1].stdout.split() | first)
+          - platform != "azure" or (disk_mounts.results[0].stdout.split() | first) == disk_lun0.stdout
         fail_msg: >-
-          /var/lib/docker resolves to {{ docker_mount.stdout }}. Filling the OS disk
+          /var/lib/docker resolves to {{ disk_mounts.results[0].stdout }} (root is
+          {{ disk_mounts.results[1].stdout }}). Filling the OS disk
           takes TAK down with it.
 
     # Forced tunnelling makes this a real failure mode rather than a tidiness check: the

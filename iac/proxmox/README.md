@@ -12,9 +12,14 @@ not care that they are Proxmox guests.
 
 ## What you need first
 
-- A Proxmox node, and an **API token** with `PVEVMAdmin` on `/vms` and
-  `Datastore.AllocateSpace` on the storage you point this at.
-  Datacenter → Permissions → API Tokens.
+- A Proxmox node, and an **API token** with `PVEVMAdmin` on `/vms`, and on the storage
+  you point this at `Datastore.AllocateSpace`, `Datastore.AllocateTemplate` (image
+  download and snippet upload) and `Datastore.Audit`. Add `Sys.Audit` on the node and, on
+  PVE 8+, `SDN.Use` on the bridge's zone. Datacenter → Permissions → API Tokens. A token
+  without these fails the first `apply` with a 403.
+- **An SSH key loaded in `ssh-agent`** that can log in to the node as root. The provider
+  uploads the cloud-init snippets over SSH (`versions.tf`), not through the API, and
+  without an agent that step fails with an "ssh agent" error.
 - A datastore with the **Snippets** content type enabled. The default `local` does not
   have it, and the failure when it is missing is obscure. Datacenter → Storage → edit →
   Content → tick Snippets.
@@ -42,9 +47,10 @@ the default here because it is MPL-2.0; Terraform moved to the BUSL.
 Then hand the machines to Ansible:
 
 ```bash
-tofu output -raw ansible_inventory > ../../ansible/inventory/hosts.yml
-cd ../../ansible
-# set platform: proxmox and pg_host: <the pg_ip> in inventory/group_vars/all.yml
+cd ../..
+./ansible/inventory-from-outputs.sh proxmox   # hosts.yml + 91-infra.yml (pg_host, docker_pool_base)
+cd ansible
+# set platform: proxmox in inventory/group_vars/all/90-site.yml
 ansible-playbook site.yml --ask-vault-pass
 ```
 

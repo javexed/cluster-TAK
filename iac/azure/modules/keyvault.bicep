@@ -26,6 +26,9 @@ param createPrivateDnsZone bool = true
 @description('Cluster SSH key secret. Empty = do not create it (basic build has no cluster).')
 param createClusterSshSecret bool = true
 
+@description('Purge protection. See keyVaultPurgeProtection in main.bicep.')
+param enablePurgeProtection bool = true
+
 param tags object = {}
 
 var vaultName = 'kv-${uniqueString(resourceGroup().id, namePrefix)}'
@@ -40,7 +43,8 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
     enableRbacAuthorization: true
     enableSoftDelete: true
     softDeleteRetentionInDays: 90
-    enablePurgeProtection: true
+    // Azure rejects false here: the property can only be set true or left out.
+    enablePurgeProtection: enablePurgeProtection ? true : null
     publicNetworkAccess: 'Disabled'
     networkAcls: {
       defaultAction: 'Deny'

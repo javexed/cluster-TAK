@@ -1,4 +1,17 @@
 ---
+# Two handlers on one topic: handlers that share a name shadow each other, so each gets
+# its own name and listens on "restart tak".
+- name: restart native takserver
+  ansible.builtin.systemd:
+    name: takserver
+    state: restarted
+    daemon_reload: true
+  become: true
+  listen: restart tak
+  when: takserver_install_method == 'native'
+
 - name: restart tak containers
   ansible.builtin.command: docker restart takserver-messaging takserver-api
   become: true
+  listen: restart tak
+  when: takserver_install_method != 'native'

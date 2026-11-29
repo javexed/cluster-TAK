@@ -19,6 +19,11 @@ param pgAdminPassword = ''
 // --- commonly adjusted ------------------------------------------------------
 
 param namePrefix = 'ORG-DEV-TAK-CC'
+
+// What makes this the cluster: the overlay cloud-init, the VXLAN NSG rule and static
+// addresses. Without it main.bicep's default (false) builds three standalone boxes behind
+// a load balancer whose health probe none of them answers.
+param clusterMode = true
 // The name devices connect to, and the name that must be in the certificate SAN.
 // Changing it later means re-issuing enrolment packages to the whole fleet, so settle
 // it before Phase 1. Production is tak.example.com (confirmed).

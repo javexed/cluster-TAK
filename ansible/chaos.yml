@@ -39,7 +39,7 @@
 # --------------------------------------------------------------------------
 
 - name: Baseline health
-  import_playbook: verify.yml
+  import_playbook: verify.cluster.yml
 
 # --------------------------------------------------------------------------
 
@@ -258,4 +258,4 @@
 # --------------------------------------------------------------------------
 
 - name: Final health
-  import_playbook: verify.yml
+  import_playbook: verify.cluster.yml

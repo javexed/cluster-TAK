@@ -1,0 +1,20 @@
+---
+# OpenTofu and Bicep finish as soon as the VM answers, which is before cloud-init's
+# runcmd - and runcmd is what mounts the data disk. Anything that writes to /var/lib/docker
+# or /var/lib/postgresql has to wait for it, or it writes to the OS disk and the later
+# mount hides it.
+#
+# rc 0 = done, rc 2 = done with recoverable errors (newer cloud-init), rc 1 = failed.
+- name: Wait for cloud-init to finish
+  ansible.builtin.command: cloud-init status --wait
+  register: cloud_init_status
+  changed_when: false
+  failed_when: cloud_init_status.rc not in [0, 2]
+  timeout: 1800
+
+- name: Note recoverable cloud-init errors
+  ansible.builtin.debug:
+    msg: >-
+      cloud-init finished with recoverable errors. The checks that follow decide whether
+      they mattered; the detail is in /var/log/cloud-init.log.
+  when: cloud_init_status.rc == 2

@@ -1,8 +1,12 @@
 # infra-TAK deployment automation
 
-Automates stages 1 to 5 of the post-Bicep runbook: verify the overlay, install
-infra-TAK, deploy TAK Server in container mode against the managed database, and put
-every node on the shared certificate store.
+Automates stages 1 to 5 of the post-Bicep runbook: check what the infrastructure layer
+left behind, install infra-TAK, deploy TAK Server **natively** (the `.deb`, not
+containers) against the external PostgreSQL, deploy Guard Dog, and on Azure seed the
+shared certificate store.
+
+Native because infra-TAK's container deploy has no external-database branch - see
+`takserver_install_method` in `inventory/group_vars/all/10-defaults.yml`.
 
 **It does not do the cluster conversion.** Splitting TAK into config / messaging / api /
 plugins containers, NATS, Ignite TLS, HAProxy and `tak-coherence` is Phase 1 engineering,
@@ -10,33 +14,46 @@ and automating it before Phase 0 tests T2 and T4 have answered would be automati
 
 ```
 ansible/
-  site.yml                    run this
+  site.yml                    build
+  verify.yml                  drift check for the basic build, safe any time
+  verify.cluster.yml          drift check for the (dormant) cluster build
+  chaos.yml                   cluster failure drills - cluster only
   ansible.cfg
   requirements.yml
+  inventory-from-outputs.sh   writes hosts.yml + 91-infra.yml from the deployment
+  vault-init.sh               creates 99-vault.yml (also: ../provision.sh secrets)
   inventory/
-    hosts.yml                 three hosts, primary + secondaries
-    group_vars/all.yml        non-secret configuration
-    group_vars/all.vault.yml.example   copy, fill, ansible-vault encrypt
+    hosts.yml                 generated; basic build = one host in tak_primary
+    group_vars/all/
+      10-defaults.yml         defaults and pins - committed
+      90-site.yml             your site (copy 90-site.yml.example)
+      91-infra.yml            generated from Bicep / OpenTofu outputs - wins over 90
+      99-vault.yml            secrets, ansible-vault encrypted (copy the .example)
   roles/
-    preflight/                overlay, data disk, egress - fails loudly
+    postgres/                 Proxmox (or local_database) only: PostgreSQL 18 + PostGIS
+    preflight/                data disk, egress, overlay (cluster) - fails loudly
     infratak/                 unattended install, pinned to a tested release
-    takserver/                console API: config, provision, test, deploy, verify schema
-    certstore/                shared Azure Files certificate store
+    takserver/                console API: provision, test, deploy, verify schema
+    certstore/                Azure only: shared Azure Files certificate store
     guarddog/                 deploy, and disable the monitors that do not apply here
-  files/
-    takserver-docker-5.6-RELEASE-22.zip   <- put the bundle here
+    appinsights/              optional: Application Insights Java agent
+  files/                      staged binaries - see files/README.md
 ```
 
 ## Run
 
+The usual way is `../provision.sh`, which regenerates the inventory, checks SSH and runs
+one stage at a time. By hand:
+
 ```bash
 ansible-galaxy collection install -r requirements.yml
-cp inventory/group_vars/all.vault.yml.example inventory/group_vars/all.vault.yml
-# fill it in, then:
-ansible-vault encrypt inventory/group_vars/all.vault.yml
+./inventory-from-outputs.sh azure          # or: proxmox
+cp inventory/group_vars/all/90-site.yml.example inventory/group_vars/all/90-site.yml
+./vault-init.sh                            # writes and encrypts 99-vault.yml
 
-ansible-playbook site.yml --ask-vault-pass --check    # dry run first
+ansible-playbook site.yml --ask-vault-pass --tags preflight   # checks only
 ansible-playbook site.yml --ask-vault-pass
+ansible-playbook verify.yml --ask-vault-pass
 ```
 
 ## How the unattended install works, and why it is built this way
@@ -102,7 +119,9 @@ certificate directory replaced by the shared one. Wasteful but deterministic.
 ## Application Insights
 
 Off by default. `enable_appinsights: true` plus `appinsights_connection_string` in
-`all.vault.yml` attaches the Java agent to every TAK JVM.
+`99-vault.yml` attaches the Java agent to every TAK JVM. On the native build that is a
+systemd drop-in (`/etc/systemd/system/takserver.service.d/50-appinsights.conf`) whose
+environment every JVM the `takserver` unit starts inherits.
 
 Stage `applicationinsights-agent.jar` in `files/` first — the hosts have no internet.
 
@@ -146,6 +165,6 @@ monitor matches on process, and a false "TAK is down" triggers its clean restart
 (`stop → pkill -u tak → rm -rf /opt/tak/work → start`). The role checks and warns; confirm
 Guard Dog is still happy before you walk away.
 
-**Drift.** infra-TAK owns the container environment and regenerates it. The role is
-idempotent and `verify.yml` rechecks it, but assume an infra-TAK update can drop
-instrumentation silently.
+**Drift.** On a container build infra-TAK owns the container environment and regenerates
+it. The role is idempotent - re-run it with `--tags appinsights` after any infra-TAK or
+TAK update. `verify.yml` does not yet recheck the instrumentation.

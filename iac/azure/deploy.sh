@@ -274,8 +274,11 @@ az deployment group create \
 VAULT="$(az deployment group show --resource-group "$RG" --name "$DEPLOYMENT" \
   --query 'properties.outputs.keyVaultName.value' -o tsv 2>/dev/null)" || VAULT=""
 if [[ -n "$VAULT" && -n "$TAK_PG_ADMIN_PASSWORD" ]]; then
+  # --file from a process substitution, not --value: argv is readable by every user on
+  # this machine through ps and /proc.
   if az keyvault secret set --vault-name "$VAULT" --name tak-pg-admin \
-       --value "$TAK_PG_ADMIN_PASSWORD" --output none 2>/dev/null; then
+       --file <(printf '%s' "$TAK_PG_ADMIN_PASSWORD") --encoding utf-8 \
+       --output none 2>/dev/null; then
     good "Also stored the database password in $VAULT as tak-pg-admin."
   else
     warn "Could not also store it in $VAULT - Key Vault Secrets Officer, or the vault's"

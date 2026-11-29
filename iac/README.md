@@ -14,7 +14,7 @@ an Azure Files share and does not run on Proxmox — and one extra role exists o
 Proxmox, `postgres`, which builds the database VM that Flexible Server replaces on Azure.
 
 Set `platform: azure` or `platform: proxmox` in
-`ansible/inventory/group_vars/all.yml`. It gates those two roles and nothing else — and
+`ansible/inventory/group_vars/all/90-site.yml`. It gates those two roles and nothing else — and
 the top-level `./configure.sh` sets it for you, so the choice is made once.
 
 ## Adding a platform
@@ -24,7 +24,7 @@ new target is a new directory containing:
 
 | File | What it does |
 |---|---|
-| `platform.conf` | `PLATFORM_ID`, `PLATFORM_LABEL`, `PLATFORM_CONFIGURE`, `PLATFORM_NEXT` |
+| `platform.conf` | `PLATFORM_ID`, `PLATFORM_LABEL`, `PLATFORM_CONFIGURE` |
 | `configure.sh` | Asks its own questions and writes its own variables file |
 
 Source `iac/lib/ask.sh` for the prompt helpers rather than reinventing them: they take a

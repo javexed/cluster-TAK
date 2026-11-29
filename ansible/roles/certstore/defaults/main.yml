@@ -2,3 +2,10 @@
 # seed = this host's freshly generated CA becomes the shared truth (the cert primary)
 # join = this host adopts the shared store and discards what it generated
 certstore_mode: join
+
+# Native TAK runs as the tak user. CIFS has no real ownership, so the mount options decide
+# who can read takserver.jks and the truststore - without uid/gid it is root:root 0640 and
+# TAK cannot start after its next restart.
+certstore_owner: tak
+certstore_group: tak
+certstore_mount_opts: "credentials=/etc/smbcredentials/takcerts,uid={{ certstore_owner }},gid={{ certstore_group }},dir_mode=0750,file_mode=0640,serverino,nofail,mfsymlinks"

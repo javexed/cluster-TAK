@@ -42,16 +42,30 @@ generate() {
   digit=$(LC_ALL=C tr -dc '0-9' </dev/urandom | head -c 1)
   sym=$(LC_ALL=C tr -dc '_.@+=-' </dev/urandom | head -c 1)
   rest=$(LC_ALL=C tr -dc 'A-Za-z0-9_.@+=-' </dev/urandom | head -c 20)
+  # Shuffle the class characters into the rest in pure bash. shuf is GNU-only - on macOS
+  # it does not exist, and inside $(...) set -e does not apply, so the old pipeline
+  # silently produced a one-character "password". The characters themselves come from
+  # /dev/urandom; $RANDOM only decides their order.
+  local pool="$upper$digit$sym$rest" out="" i
+  while (( ${#pool} > 0 )); do
+    i=$(( RANDOM % ${#pool} ))
+    out+="${pool:i:1}"
+    pool="${pool:0:i}${pool:i+1}"
+  done
   # A letter first: a value starting with - reads as an option to az and most CLIs.
-  printf '%s' "$lower"
-  printf '%s' "$upper$digit$sym$rest" | fold -w1 | shuf | tr -d '\n'
+  printf '%s%s' "$lower" "$out"
 }
 # secret_or_generate VAR "prompt" MINLEN - Enter generates one.
 secret_or_generate() {
   local var="$1" prompt="$2" min="$3" a b
   while :; do
     read -rsp "  $prompt - Enter to generate: " a; echo
-    if [[ -z "$a" ]]; then printf -v "$var" '%s' "$(generate)"; echo "    generated"; return; fi
+    if [[ -z "$a" ]]; then
+      a="$(generate)"
+      # Never store a short value if generation failed part-way.
+      if (( ${#a} < 24 )); then echo "  Password generation failed (got ${#a} characters)." >&2; exit 1; fi
+      printf -v "$var" '%s' "$a"; echo "    generated"; return
+    fi
     if (( ${#a} < min )); then echo "  At least $min characters."; continue; fi
     read -rsp "  Again: " b; echo
     [[ "$a" == "$b" ]] && { printf -v "$var" '%s' "$a"; return; }
