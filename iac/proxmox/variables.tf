@@ -52,7 +52,7 @@ variable "ubuntu_image_url" {
 
 variable "name_prefix" {
   type    = string
-  default = "org-dev-tak"   # same convention as Azure: <org>-<env>-<project>
+  default = "org-dev-tak" # same convention as Azure: <org>-<env>-<project>
 }
 
 variable "network_bridge" {
@@ -95,6 +95,16 @@ variable "tak_ip" {
   type        = string
 }
 
+variable "tak_vm_id" {
+  description = <<-EOT
+    Proxmox VM ID for the TAK host, or null to let the provider pick. Set it when the
+    cluster's IDs have gaps: the provider's next-ID lookup can keep proposing an ID that
+    is already taken on another node and time out.
+  EOT
+  type        = number
+  default     = null
+}
+
 variable "tak_cores" {
   type    = number
   default = 8
@@ -121,6 +131,12 @@ variable "tak_data_disk_gb" {
 variable "pg_ip" {
   description = "Static address for the PostgreSQL VM."
   type        = string
+}
+
+variable "pg_vm_id" {
+  description = "Proxmox VM ID for the PostgreSQL host, or null to let the provider pick. See tak_vm_id."
+  type        = number
+  default     = null
 }
 
 variable "pg_cores" {

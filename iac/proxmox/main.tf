@@ -65,6 +65,7 @@ resource "proxmox_virtual_environment_file" "pg_user_data" {
 resource "proxmox_virtual_environment_vm" "tak" {
   name      = local.tak_name
   node_name = var.pve_node
+  vm_id     = var.tak_vm_id
   tags      = var.tags
 
   # The guest agent is what lets Proxmox report the VM's address and shut it down
@@ -143,6 +144,7 @@ resource "proxmox_virtual_environment_vm" "tak" {
 resource "proxmox_virtual_environment_vm" "pg" {
   name      = local.pg_name
   node_name = var.pve_node
+  vm_id     = var.pg_vm_id
   tags      = var.tags
 
   agent {

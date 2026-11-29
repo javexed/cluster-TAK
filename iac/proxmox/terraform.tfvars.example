@@ -39,6 +39,11 @@ admin_public_key = "ssh-ed25519 AAAA... replace-me"
 # reach, not just on this segment.
 docker_pool_base = "10.41.0.0/16"
 
+# Optional fixed VM IDs. Leave unset to let the provider pick; set them if the next-ID
+# lookup times out on a cluster whose IDs have gaps.
+# tak_vm_id = 120
+# pg_vm_id  = 121
+
 # Sizing. The defaults assume this is doing real work; drop them for a lab.
 tak_cores        = 8
 tak_memory_mb    = 32768
