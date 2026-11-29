@@ -1,0 +1,86 @@
+---
+# Put /opt/tak/certs/files on the shared Azure Files share so every node presents the
+# same server keypair, CA and truststore.
+#
+# Known rough edge, and worth reading before you run this: infra-TAK's deploy creates
+# the certificate directory itself, as part of extracting the bundle and symlinking
+# /opt/tak. There is no supported way to point it at a share beforehand. So each
+# secondary deploys, generates a CA it will never use, and then has its certificate
+# directory replaced by the shared one. That is wasteful but deterministic. Phase 0
+# test T4 is what confirms it is also safe.
+
+- name: Install the SMB client
+  ansible.builtin.apt:
+    name: cifs-utils
+    state: present
+
+- name: Resolve the real certificate path behind the /opt/tak symlink
+  ansible.builtin.command: realpath /opt/tak/certs/files
+  register: certs_real
+  changed_when: false
+
+- name: Write the share credentials
+  ansible.builtin.copy:
+    dest: /etc/smbcredentials/takcerts
+    mode: '0600'
+    content: |
+      username={{ certstore_account }}
+      password={{ certstore_key }}
+  no_log: true
+
+- name: Mount the share at a staging point
+  ansible.posix.mount:
+    path: "{{ certstore_mount }}"
+    src: "//{{ certstore_account }}.file.core.windows.net/{{ certstore_share }}"
+    fstype: cifs
+    opts: "credentials=/etc/smbcredentials/takcerts,dir_mode=0750,file_mode=0640,serverino,nofail,mfsymlinks"
+    state: mounted
+
+- name: Seed the share from this host's certificates (cert primary only)
+  ansible.builtin.command: "rsync -a --ignore-existing {{ certs_real.stdout }}/ {{ certstore_mount }}/"
+  register: seeded
+  changed_when: "'total size' not in seeded.stdout"
+  when: certstore_mode == 'seed'
+
+- name: Confirm the share carries a keystore before adopting it
+  ansible.builtin.stat:
+    path: "{{ certstore_mount }}/takserver.jks"
+  register: shared_jks
+
+- name: Refuse to adopt an empty share
+  ansible.builtin.assert:
+    that: shared_jks.stat.exists
+    fail_msg: >-
+      {{ certstore_mount }} has no takserver.jks. Run the cert primary (tak_primary)
+      first - the secondaries adopt its CA, they do not create their own.
+
+- name: Stop TAK Server before swapping the certificate directory
+  ansible.builtin.command: docker stop takserver
+  register: tak_stop
+  changed_when: tak_stop.rc == 0
+  failed_when: false
+
+- name: Keep a copy of the certificates this host generated
+  ansible.builtin.command: "mv {{ certs_real.stdout }} {{ certs_real.stdout }}.local-{{ ansible_date_time.epoch }}"
+  args:
+    creates: "{{ certs_real.stdout }}.local-{{ ansible_date_time.epoch }}"
+  when: certstore_mode == 'join'
+
+- name: Recreate the mount point
+  ansible.builtin.file:
+    path: "{{ certs_real.stdout }}"
+    state: directory
+    mode: '0750'
+
+- name: Mount the share over the TAK certificate directory
+  ansible.posix.mount:
+    path: "{{ certs_real.stdout }}"
+    src: "//{{ certstore_account }}.file.core.windows.net/{{ certstore_share }}"
+    fstype: cifs
+    opts: "credentials=/etc/smbcredentials/takcerts,dir_mode=0750,file_mode=0640,serverino,nofail,mfsymlinks"
+    state: mounted
+
+- name: Start TAK Server
+  ansible.builtin.command: docker start takserver
+  register: tak_start
+  changed_when: tak_start.rc == 0

@@ -1,0 +1,193 @@
+---
+# Deploy TAK Server through infra-TAK's console API.
+#
+# Only the primary provisions the database and generates the CA. Secondaries point at
+# the same server with the same martiuser password and let TAK's schema manager find
+# the schema current.
+
+- name: Refuse without the TAK Server files from tak.gov
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/check_tak_bundle.yml"
+  vars:
+    bundle_check_fatal: true
+
+- name: Find where the console runs
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+
+# The console's own uploads directory, owned by the user it runs as - the stale clone's
+# would be invisible to it.
+- name: Stage the TAK package in infra-TAK's upload directory
+  ansible.builtin.copy:
+    src: "{{ takserver_bundle_src }}"
+    dest: "{{ infratak_console_dir }}/uploads/{{ takserver_bundle_src | basename }}"
+    owner: "{{ infratak_console_user }}"
+    group: "{{ infratak_console_user }}"
+    mode: '0644'
+
+# Without both of these the upload endpoint reports has_verification: false and the
+# package is installed unverified.
+- name: Stage the package signing key and policy
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ infratak_console_dir }}/uploads/{{ item | basename }}"
+    owner: "{{ infratak_console_user }}"
+    group: "{{ infratak_console_user }}"
+    mode: '0644'
+  loop:
+    - "{{ takserver_gpg_key_src }}"
+    - "{{ takserver_policy_src }}"
+  when: (takserver_gpg_key_src | default('')) | length > 0
+
+- name: Log in to the console
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+- name: Save the external-database deployment config
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/deployment-config"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body:
+      config:
+        mode: external_db
+        external_db:
+          host: "{{ pg_host }}"
+          port: "{{ pg_port }}"
+          name: "{{ pg_db }}"
+          user: "{{ pg_app_user }}"
+          password: "{{ pg_app_password }}"
+    validate_certs: false
+    status_code: 200
+  no_log: true
+
+- name: Provision the database role and grants
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/external-db/provision"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body:
+      db_host: "{{ pg_host }}"
+      db_port: "{{ pg_port }}"
+      db_name: "{{ pg_db }}"
+      app_user: "{{ pg_app_user }}"
+      # Set explicitly. A generated password would exist only on this host, and the
+      # secondaries need the same value.
+      app_pass: "{{ pg_app_password }}"
+      admin_user: "{{ pg_admin_user }}"
+      admin_pass: "{{ pg_admin_password }}"
+    validate_certs: false
+    status_code: 200
+    timeout: 300
+  no_log: true
+  register: provision
+  when: takserver_provision_db | bool
+
+- name: Fail with infra-TAK's own diagnosis if provisioning did not succeed
+  ansible.builtin.fail:
+    msg: "{{ provision.json.error | default('Provision failed') }}"
+  when:
+    - takserver_provision_db | bool
+    - not (provision.json.success | default(false))
+
+- name: Test the database connection
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/external-db/test-connection"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body: {}
+    validate_certs: false
+    status_code: 200
+    timeout: 120
+  no_log: true
+  register: dbtest
+
+- name: Check whether TAK Server is already deployed
+  ansible.builtin.stat:
+    path: /opt/tak/CoreConfig.xml
+  register: coreconfig
+
+- name: Deploy TAK Server
+  when: not coreconfig.stat.exists
+  block:
+    - name: Start the deployment
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/deploy/takserver"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body:
+          deployment_mode: external_db
+          # amd64 defaults to 'native' inside infra-TAK. Without this we get a .deb install.
+          install_method: "{{ takserver_install_method }}"
+          cert_country: "{{ tak_cert_country }}"
+          cert_state: "{{ tak_cert_state }}"
+          cert_city: "{{ tak_cert_city }}"
+          cert_org: "{{ tak_cert_org }}"
+          cert_ou: "{{ tak_cert_ou }}"
+          root_ca_name: "{{ tak_root_ca_name }}"
+          intermediate_ca_name: "{{ tak_int_ca_name }}"
+          server_cert_signer: "{{ tak_server_cert_signer }}"
+          webadmin_password: "{{ tak_webadmin_password | default('') }}"
+        validate_certs: false
+        status_code: 200
+      no_log: true
+
+    - name: Wait for the deployment to finish
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/deploy/log"
+        method: GET
+        headers: "{{ console_headers }}"
+        validate_certs: false
+        return_content: true
+      register: deploy_log
+      until: not (deploy_log.json.running | default(true))
+      retries: "{{ (takserver_deploy_timeout / 15) | int }}"
+      delay: 15
+      changed_when: false
+
+    - name: Show the tail of the deployment log
+      ansible.builtin.debug:
+        var: deploy_log.json.entries[-25:]
+
+    - name: Fail if the deployment reported an error
+      ansible.builtin.assert:
+        that:
+          - not (deploy_log.json.error | default(false))
+          - deploy_log.json.complete | default(false)
+        fail_msg: "TAK Server deployment failed. See the log above."
+
+# infra-TAK has reported DEPLOYMENT COMPLETE against a database with no schema
+# (TAK 5.8 moved CREATE EXTENSION out of its migrations). Never trust the status alone.
+# The basic host image carries no psql - only the cluster coordinator installed it - so
+# the one check that does not trust the deploy log needs its client first. Any recent psql
+# can run this query against PostgreSQL 18.
+- name: Install the PostgreSQL client for the schema check
+  ansible.builtin.apt:
+    name: postgresql-client
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Confirm the schema actually exists
+  ansible.builtin.shell: |
+    set -o pipefail
+    PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
+      -d "{{ pg_db }}" -tAX -c "select count(*) from information_schema.tables where table_schema='public'"
+  args:
+    executable: /bin/bash
+  environment:
+    PGPW: "{{ pg_app_password }}"
+  register: schema_tables
+  changed_when: false
+  no_log: true
+
+- name: Assert the schema is populated
+  ansible.builtin.assert:
+    that: schema_tables.stdout | trim | int > 40
+    fail_msg: >-
+      The cot database has {{ schema_tables.stdout | trim }} public tables. A healthy TAK
+      schema has roughly 60. On TAK 5.8 against a managed database SchemaManager can die
+      at migration V7 ("function addgeometrycolumn does not exist") while the deploy still
+      prints DEPLOYMENT COMPLETE - check the azure.extensions allow-list, then re-run
+      `java -jar /opt/tak/db-utils/SchemaManager.jar upgrade`.

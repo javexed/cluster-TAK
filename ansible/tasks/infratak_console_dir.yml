@@ -1,0 +1,28 @@
+---
+# Where the console actually runs, and as whom - the systemd unit is the authority.
+#
+# infra-TAK v10.x installs "born non-root" on a fresh box: start.sh copies itself from
+# where it was cloned (infratak_install_dir, /root/infra-TAK) to /opt/infratak and runs
+# the console there as the unprivileged takwerx user. The clone is left behind, stale.
+# Anything that reads or writes the console's files - its password, settings.json, the
+# uploads directory - has to use the live copy. reset-console-password.sh refuses to run
+# from the stale one, which is how this was found.
+#
+# Sets infratak_console_dir and infratak_console_user. Before the console exists, both
+# fall back to the clone and root.
+- name: Read the console's working directory from its unit
+  ansible.builtin.command: systemctl show -p WorkingDirectory --value takwerx-console
+  register: _console_wd
+  changed_when: false
+  failed_when: false
+
+- name: Read the user the console runs as
+  ansible.builtin.command: systemctl show -p User --value takwerx-console
+  register: _console_user
+  changed_when: false
+  failed_when: false
+
+- name: Record where the console lives
+  ansible.builtin.set_fact:
+    infratak_console_dir: "{{ (_console_wd.stdout | trim) or infratak_install_dir }}"
+    infratak_console_user: "{{ (_console_user.stdout | trim) or 'root' }}"

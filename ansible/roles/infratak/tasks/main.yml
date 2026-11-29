@@ -1,0 +1,201 @@
+---
+# Install infra-TAK unattended.
+#
+# start.sh is interactive in exactly one place: it prompts for the console admin
+# password, gated by `if [ ! -f "$AUTH_FILE" ]`. We place a throwaway auth.json so
+# that branch is skipped, then set the real password with infra-TAK's OWN
+# reset-console-password.sh once its venv exists. That way the only thing we
+# hand-write is a field we immediately overwrite - we never guess their hash format.
+#
+# settings.json is written by the same function we skipped, so we seed it too.
+# _heal_settings_core_keys() re-derives anything we get wrong on the next boot.
+
+- name: Install prerequisites
+  ansible.builtin.apt:
+    name: [ git, curl, ca-certificates ]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Clone infra-TAK at the pinned release
+  ansible.builtin.git:
+    repo: "{{ infratak_repo }}"
+    dest: "{{ infratak_install_dir }}"
+    version: "{{ infratak_version }}"
+    depth: 1
+    update: false
+  register: clone
+
+- name: Read the console version string
+  ansible.builtin.command: "grep -m1 '^VERSION' {{ infratak_install_dir }}/app.py"
+  register: version_line
+  changed_when: false
+
+- name: Refuse to automate against an untested release
+  ansible.builtin.assert:
+    that: infratak_version_str in version_line.stdout
+    fail_msg: >-
+      {{ infratak_install_dir }}/app.py reports {{ version_line.stdout | trim }} but this
+      automation was written against {{ infratak_version_str }}. infra-TAK's console config
+      is not a stable interface - re-read start.sh and first_time_setup() before raising
+      infratak_version_str.
+  when: infratak_enforce_version | bool
+
+- name: Check whether the console is already installed
+  ansible.builtin.stat:
+    path: /etc/systemd/system/takwerx-console.service
+  register: console_unit
+
+- name: Seed the config so start.sh runs unattended
+  when:
+    - not console_unit.stat.exists
+    - infratak_unattended | bool
+  block:
+    - name: Create the config directory
+      ansible.builtin.file:
+        path: "{{ infratak_install_dir }}/.config"
+        state: directory
+        mode: '0700'
+
+    - name: Place the throwaway auth file
+      ansible.builtin.template:
+        src: auth.json.j2
+        dest: "{{ infratak_install_dir }}/.config/auth.json"
+        mode: '0600'
+        force: false
+
+    - name: Seed settings.json
+      ansible.builtin.template:
+        src: settings.json.j2
+        dest: "{{ infratak_install_dir }}/.config/settings.json"
+        mode: '0600'
+        force: false
+
+- name: Run start.sh
+  ansible.builtin.command: ./start.sh
+  args:
+    chdir: "{{ infratak_install_dir }}"
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    NEEDRESTART_MODE: a
+  register: startsh
+  changed_when: true
+  when: not console_unit.stat.exists
+  # start.sh installs packages, builds a venv and generates a certificate.
+  async: 2400
+  poll: 15
+
+- name: Wait for the console to listen
+  ansible.builtin.wait_for:
+    port: "{{ console_port }}"
+    host: "{{ overlay_self_ip }}"
+    timeout: "{{ infratak_console_wait_seconds }}"
+
+- name: Find where the console runs now
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+
+# We seed settings.json in the clone, start.sh carries it to the live copy, and the seed
+# named the clone as install_dir. The console only heals that key when it is EMPTY, so a
+# stale path would stay for good.
+- name: Point settings.json at the live install
+  ansible.builtin.replace:
+    path: "{{ infratak_console_dir }}/.config/settings.json"
+    regexp: '"install_dir":\s*"[^"]*"'
+    replace: '"install_dir": "{{ infratak_console_dir }}"'
+  register: settings_fixed
+
+# A box installed before the seed carried the migration marker may already advertise
+# the egress address. Put infratak_server_ip back and mark the migration done.
+- name: Read the live settings.json
+  ansible.builtin.slurp:
+    path: "{{ infratak_console_dir }}/.config/settings.json"
+  register: settings_raw
+
+- name: Pin the advertised server address
+  ansible.builtin.copy:
+    content: >-
+      {{ (settings_raw.content | b64decode | from_json)
+         | combine({'server_ip': infratak_server_ip,
+                    'server_ip_auto_corrected_migration': {'applied': true, 'source': 'ansible'}})
+         | to_nice_json(indent=2) }}
+    dest: "{{ infratak_console_dir }}/.config/settings.json"
+    owner: "{{ infratak_console_user }}"
+    group: "{{ infratak_console_user }}"
+    mode: '0600'
+  when: >-
+    (settings_raw.content | b64decode | from_json).server_ip | default('') != infratak_server_ip
+    or not ((settings_raw.content | b64decode | from_json).server_ip_auto_corrected_migration.applied | default(false))
+  register: server_ip_pinned
+
+# Keyed off whether the real password works, not off whether this run installed the
+# console: a run that failed between start.sh and here must be able to finish the job,
+# and a password changed in the vault since should be applied.
+- name: Check whether the console already takes the vault password
+  ansible.builtin.uri:
+    url: "{{ console_url }}/login"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      password: "{{ console_admin_password }}"
+    validate_certs: false
+    status_code: [ 200, 302, 401, 403 ]
+    follow_redirects: none
+  no_log: true
+  register: login_before
+
+# From the LIVE copy: the script refuses any other, because writing the stale clone's
+# auth.json would report success and change nothing the console reads.
+- name: Set the real console password with infra-TAK's own tooling
+  ansible.builtin.shell: |
+    set -o pipefail
+    printf '%s\n%s\n' "$NEW_PASS" "$NEW_PASS" | ./reset-console-password.sh
+  args:
+    chdir: "{{ infratak_console_dir }}"
+    executable: /bin/bash
+  environment:
+    NEW_PASS: "{{ console_admin_password }}"
+  no_log: true
+  register: pwreset
+  changed_when: true
+  failed_when: false
+  when: login_before.status != 302
+
+# no_log hides the password and, with it, why the script failed. Its output carries no
+# secret - the password goes in on stdin - so say what it said.
+- name: Report why the password reset failed
+  ansible.builtin.fail:
+    msg: "reset-console-password.sh failed: {{ pwreset.stdout_lines | default([]) | select | list | last | default('no output') }}"
+  when: pwreset.rc | default(0) != 0
+
+- name: Restart the console so the new credential is live
+  ansible.builtin.systemd:
+    name: takwerx-console
+    state: restarted
+    enabled: true
+  when: (pwreset.rc | default(1)) == 0 or settings_fixed is changed or server_ip_pinned is changed
+
+- name: Wait for the console again
+  ansible.builtin.wait_for:
+    port: "{{ console_port }}"
+    host: "{{ overlay_self_ip }}"
+    timeout: 120
+
+- name: Verify the credential works
+  ansible.builtin.uri:
+    url: "{{ console_url }}/login"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      password: "{{ console_admin_password }}"
+    validate_certs: false
+    status_code: 302
+    follow_redirects: none
+  no_log: true
+  register: login_probe
+  retries: 5
+  delay: 5
+  until: login_probe.status == 302
+
+- name: Record that infra-TAK is installed
+  ansible.builtin.set_fact:
+    infratak_installed: true

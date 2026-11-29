@@ -1,0 +1,9 @@
+---
+appinsights_dir: /opt/appinsights
+appinsights_agent_jar: applicationinsights-agent.jar
+# Fraction of requests/dependencies sampled. TAK messaging is chatty and Log Analytics
+# bills per GB, so this is a cost control, not a tuning knob. Exceptions and custom
+# metrics are never sampled out.
+appinsights_sampling_percentage: 10
+appinsights_log_level: WARN
+# appinsights_connection_string comes from the Bicep output, held in all.vault.yml

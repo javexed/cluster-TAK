@@ -1,0 +1,77 @@
+#cloud-config
+# infra-TAK host on Proxmox. Mirrors iac/azure/cloud-init/tak-host-basic.yaml: the data
+# disk carries /var/lib/docker before Docker is installed, and the host records its own
+# identity for Ansible. The only real differences are the disk path (/dev/sdb rather than
+# an Azure LUN symlink) and that there is no SMB certificate share to mount - with one
+# host the cert store is local.
+#
+# daemon.json is seeded BEFORE infra-TAK installs Docker, because Docker's defaults are
+# 172.17.0.0/16 for docker0 and successive /16s out of 172.17.0.0/12 for every compose
+# network - and infra-TAK brings up a lot of them. Any on-prem destination inside those
+# ranges becomes unreachable FROM THIS HOST, silently, because the local bridge route
+# beats the default route. infra-TAK's own daemon.json writer merges rather than
+# overwrites, so this key survives its updates.
+hostname: ${hostname}
+preserve_hostname: false
+
+users:
+  - name: ${username}
+    groups: [ sudo ]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${ssh_key}
+
+package_update: true
+packages:
+  - qemu-guest-agent
+  - xfsprogs
+  - jq
+
+write_files:
+  - path: /usr/local/sbin/tak-prepare-data-disk
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Put /var/lib/docker on the second virtual disk, BEFORE Docker is installed.
+      # Images, container layers and TAK logs all land there.
+      #
+      # by-path rather than /dev/sdb: the kernel does not promise naming order, and
+      # scsi1 on the Proxmox side is always this path.
+      set -euo pipefail
+      DEV=/dev/disk/by-path/pci-0000:00:05.0-scsi-0:0:0:1
+      [ -e "$DEV" ] || DEV=/dev/sdb
+      MNT=/var/lib/docker
+
+      [ -e "$DEV" ] || { echo "no data disk found"; exit 0; }
+      if findmnt -n "$MNT" >/dev/null 2>&1; then echo "$MNT already mounted"; exit 0; fi
+
+      if ! blkid "$DEV" >/dev/null 2>&1; then
+        mkfs.xfs -f "$DEV"
+      fi
+      UUID=$(blkid -s UUID -o value "$DEV")
+      mkdir -p "$MNT"
+      grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
+      mount -a
+      echo "data disk mounted at $MNT"
+
+  - path: /etc/docker/daemon.json
+    permissions: '0644'
+    content: |
+      {
+        "default-address-pools": [
+          { "base": "${docker_pool_base}", "size": 24 }
+        ]
+      }
+
+  - path: /etc/tak-host.env
+    permissions: '0644'
+    content: |
+      # Written by OpenTofu, read by Ansible.
+      TAK_PLATFORM=proxmox
+      PG_HOST=${pg_host}
+      CERTSTORE_ACCOUNT=
+
+runcmd:
+  - [ systemctl, enable, --now, qemu-guest-agent ]
+  - [ /usr/local/sbin/tak-prepare-data-disk ]

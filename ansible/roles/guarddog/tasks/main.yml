@@ -1,0 +1,51 @@
+---
+# Guard Dog per host. Two of its monitors do not apply to this deployment.
+
+- name: Log in to the console
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+- name: Deploy Guard Dog
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/guarddog/deploy"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body:
+      alert_email: "{{ guarddog_alert_email }}"
+      server_nickname: "{{ inventory_hostname }}"
+    validate_certs: false
+    status_code: [ 200, 409 ]
+    timeout: 600
+  no_log: true
+
+- name: Wait for the Guard Dog deployment to finish
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/guarddog/deploy/log"
+    method: GET
+    headers: "{{ console_headers }}"
+    validate_certs: false
+  register: gd_log
+  until: not (gd_log.json.running | default(true))
+  retries: 60
+  delay: 10
+  changed_when: false
+
+# There is no Let's Encrypt here, so the certificate watcher and its renewal timer
+# watch a keystore that will never exist. Left enabled they alert forever.
+# The enterprise PKI certificate needs its own expiry alerting - not built here.
+- name: Disable the Let's Encrypt certificate timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: false
+    state: stopped
+  loop:
+    - tak-cert-watch.timer
+    - tak-cert-renew.timer
+  failed_when: false
+
+- name: Note the monitor that still needs adapting
+  ansible.builtin.debug:
+    msg: >-
+      Guard Dog's Process monitor expects five TAK Java processes on this host. In
+      cluster mode they are containers and not all of them live on every host, so it
+      will need adapting during the cluster conversion.

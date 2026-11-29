@@ -1,0 +1,236 @@
+---
+# ---------------------------------------------------------------------------
+# Defaults. Everything here is non-secret and site-independent.
+#
+# Site values - the service name, the certificate subject, the database host - live in
+# 90-site.yml, which is NOT committed. Copy 90-site.yml.example to it. Files in this
+# directory load in name order, so 90 wins over 10, and the vault file (99) wins over both.
+# ---------------------------------------------------------------------------
+
+# --- build shape -----------------------------------------------------------
+# false = the basic single-box build (current direction, HA deferred 2026-11-25).
+# true  = the three-host cluster. Gates the overlay checks in preflight, the
+#         secondary-host plays, and parts of verify.yml.
+cluster_mode: false
+
+# --- infra-TAK -------------------------------------------------------------
+infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
+infratak_install_dir: /root/infra-TAK
+
+# Pinned to the release this automation was written and tested against. The roles
+# assert on it: infra-TAK shipped 43 releases in six weeks, and the console config
+# schema is not a stable interface. Raise it deliberately, after re-reading start.sh.
+infratak_version:     "v10.4.7-alpha"
+infratak_version_str: "10.4.7-alpha"
+
+# Fail rather than silently automate against an untested release.
+infratak_enforce_version: true
+
+console_port: 5001
+
+# The address infra-TAK advertises: the 8443/8089 links, connection profiles, the DNS
+# target it tells you to use. On a cloud VM with no public IP on the NIC, the console
+# would otherwise replace a private server_ip with whatever ifconfig.me reports - the
+# NAT or firewall egress address - once, at startup. The infratak role pins this value
+# and marks that migration done so it never runs.
+infratak_server_ip: "{{ overlay_self_ip }}"
+console_url: "https://{{ overlay_self_ip }}:{{ console_port }}"
+
+# v10.3.12+ applies a CSRF baseline to every state-changing /api/ call: the request must
+# carry an Origin (or Referer) whose host matches the console's own. A non-browser client
+# that sends neither gets 403 "CSRF validation failed (same-origin required)". /login is
+# exempt - the gate only covers paths under /api/.
+console_origin: "{{ console_url }}"
+
+# The console password floor, enforced since v10.3.12 in BOTH start.sh and
+# reset-console-password.sh (CONSOLE_PASSWORD_MIN_LEN). A shorter one makes the reset
+# script exit 1, which breaks the unattended install. Set console_admin_password in the
+# vault file accordingly.
+console_password_min_len: 12
+
+# --- TAK Server ------------------------------------------------------------
+# Path ON THE CONTROLLER to the official bundle. Copied into infra-TAK's uploads dir.
+takserver_bundle_src: "files/takserver_5.8-RELEASE105_all.deb"   # sha256 80b5088a...3bbe19e6
+
+# Uploaded alongside the package so infra-TAK reports has_verification: true.
+#
+# Upload the key AS IT COMES from tak.gov - ASCII-armored, under its own name. infra-TAK
+# does the debsig placement itself: it reads the 16-hex origin id out of the policy file
+# (F06237936851F5B5, TAK Product Center), creates /usr/share/debsig/keyrings/<id>/ and runs
+# gpg --dearmor into debsig.gpg there. Renaming the key ourselves achieves nothing.
+#
+# Since v10.3.0 verification is ENFORCED once a key and policy are both present: if the
+# policy names no usable key id the deploy refuses and installs nothing, rather than
+# skipping the check silently. Verified locally that this key's long id is
+# F06237936851F5B5, matching the policy (fingerprint 71C0 3345 F393 DBD0 E03A EB2B F062
+# 3793 6851 F5B5).
+takserver_gpg_key_src: "files/takserver-public-gpg.key"
+takserver_policy_src:  "files/deb_policy.pol"
+
+# NATIVE, not container. infra-TAK's container deploy has no external-database branch
+# at all: _deploy_takserver_container() unconditionally builds and starts a local
+# takserver_db, and its own docstring says external DB is "NOT done here". External
+# managed PostgreSQL is a native-path feature, and native is the amd64 default.
+takserver_install_method: native
+
+# The name devices connect to, the certificate subject, and the CA names are all site
+# values: see 90-site.yml. Only the signer choice is a default.
+tak_server_cert_signer: "intermediate"
+
+# --- network overlap (forced tunnelling) -----------------------------------
+# Prefixes reachable over ExpressRoute. verify.yml asserts that no Docker bridge on the host
+# overlaps any of them: a collision is silent, because the host's own bridge route beats the
+# 0.0.0.0/0 forced-tunnel route, and the symptom is "that one on-prem system is down".
+# Fill this in from IPAM. An empty list skips the check and says so.
+onprem_prefixes: []
+
+# Must match the Bicep dockerPoolBase. Seeded into /etc/docker/daemon.json by cloud-init
+# before Docker is installed; infra-TAK's own daemon.json writer merges, so it survives.
+docker_pool_base: "10.41.0.0/16"
+
+# --- console TLS -----------------------------------------------------------
+# TLS mode for the console and TAK's 8446 connector.
+#
+#   self-signed  Phase 1, while the enterprise PKI certificate does not exist yet. The Caddy cert
+#                step is skipped entirely. Everything works; browsers warn, and devices
+#                enrolling against 8446 see an untrusted certificate. 8089 is NOT affected -
+#                client-certificate mTLS uses the TAK CA infra-TAK generates itself, which
+#                is unrelated to this setting.
+#   custom       Phase 2, once the certificate arrives. Upload applies a tls directive to
+#                every TLS site in the Caddyfile AND rebuilds 8446's keystore from the PEM.
+#                An in-place switch - no rebuild, no reinstall.
+#
+# Do NOT use fqdn here: that is the ACME path, and Caddy's ACME is HTTP-01 and TLS-ALPN
+# only, so it cannot validate a name that resolves to a private address.
+ssl_mode: self-signed
+
+# ssl_mode custom. _custom_cert_paths() writes the uploaded pair here, and the same
+# certificate is converted to certs/files/takserver-le.jks for 8446.
+custom_cert_path: "{{ infratak_install_dir }}/.config/ssl/custom-fullchain.pem"
+
+# Fail the drift check this far ahead of expiry. Set it to whatever your certificate
+# issuing process actually needs, not to a number that feels tidy.
+cert_expiry_warn_days: 45
+
+# --- platform ---------------------------------------------------------------
+#
+# azure    Flexible Server built by Bicep; the certificate store is an Azure Files
+#          share; App Insights is available.
+# proxmox  PostgreSQL on its own VM, built by the postgres role; the certificate store
+#          is local disk; no App Insights.
+#
+# TAK Server is installed the SAME way on both - native .deb against an external
+# database. That is the whole reason the Proxmox build runs its own database VM instead
+# of infra-TAK's bundled container: one install path, verified once.
+platform: azure
+
+# --- PostgreSQL -------------------------------------------------------------
+# pg_host comes from the deployment outputs - inventory-from-outputs.sh writes it into
+# 91-infra.yml. Empty here so a missing one fails the preflight rather than resolving to
+# somebody else's database.
+pg_host: ""
+pg_port: 5432
+
+# PostgreSQL ON the TAK host instead of a managed or separate server - a stopgap while
+# the real database is unavailable. Set it in 90-site.yml. The postgres role then builds
+# PostgreSQL 18 + PostGIS locally, inventory-from-outputs.sh writes pg_host 127.0.0.1, and
+# TAK connects exactly as it would to Flexible Server: external_db mode, same provisioning.
+# Moving to the real database later is a re-provision against the new host - the data in
+# the local one stays behind.
+local_database: false
+pg_db:   "cot"
+pg_app_user: "martiuser"
+
+# --- shared certificate store (Azure Files) --------------------------------
+certstore_account: ""                 # certStorageAccount output
+certstore_share:   "takcerts"
+certstore_mount:   "/mnt/takcerts"
+
+# Private endpoint names pinned in /etc/hosts, for while the DNS records are not in place.
+# name -> private address. Keep the real names in pg_host and certstore_account and pin them
+# here: TLS checks the name (verify-full, and SMB to Azure Files), so a bare IP in the config
+# fails where a pinned name works. inventory-from-outputs.sh --pin writes it from the outputs;
+# once DNS resolves the names, re-run without --pin and preflight removes the block.
+private_endpoint_hosts: {}
+
+# --- overlay (cluster_mode only; must match the Bicep parameters) -----------
+overlay_peers: "{{ groups['tak_hosts'] | map('extract', hostvars, 'overlay_self_ip') | reject('equalto', overlay_self_ip) | list }}"
+overlay_mtu: 1450
+docker_network_name: tak-cluster
+docker_network_subnet: 10.80.0.0/16
+
+# Verify outbound internet during preflight. Set false for a sealed build.
+preflight_check_egress: true
+
+# --- Guard Dog -------------------------------------------------------------
+guarddog_alert_email: ""
+
+# --- Authentik on the shared Flexible Server --------------------------------
+# One server, two databases. Ansible creates the database and the role; Bicep does not.
+# The connection limit is the guard: Authentik is Django and opens many short-lived
+# connections, and it must not be able to exhaust the slots TAK needs. It connects
+# through Azure's built-in pooler on 6432, TAK stays on 5432.
+authentik_db_name:  "authentik"
+authentik_db_user:  "authentik"
+authentik_db_port:  6432
+
+# TAK and the advisory-lock lease MUST stay on 5432. Azure's pooler defaults to
+# TRANSACTION pooling, and a session-scoped advisory lock does not survive it - the
+# config/plugins lease would silently stop meaning anything. TAK also already pools
+# in-JVM with HikariCP, so the pooler would add a hop in the CoT path for no gain.
+tak_db_port: 5432
+lease_db_port: 5432
+authentik_db_conn_limit: 100
+# authentik_db_password lives in 99-vault.yml
+
+# --- chaos testing ----------------------------------------------------------
+cluster_name: "tak-dev"
+cluster_is_production: false
+# Flip to true once tak-coherence --probe-start exists. Until then chaos.yml verifies
+# recovery but cannot prove clients kept seeing each other through a fault.
+cot_probe_available: false
+chaos_drain_seconds: 60
+chaos_detect_seconds: 120
+chaos_heal_seconds: 300
+
+# --- Application Insights ---------------------------------------------------
+# Off by default. Turning it on attaches a Java agent to every TAK JVM, which changes
+# their command lines - confirm Guard Dog's Process monitor still recognises them.
+enable_appinsights: false
+# appinsights_connection_string is the Bicep output; keep it in 99-vault.yml.
+appinsights_sampling_percentage: 10
+
+# --- deviation register (see docs/deviation-register.md) ---------------------
+# These describe the base-design assumptions we deliberately break. verify.yml's
+# `drift` play asserts every one of them; the register explains why each exists.
+# Changing a value here without changing the register is how the two drift apart.
+
+# D1 - the bundle /opt/tak must be symlinked at. Pinned, like the console version.
+tak_bundle_version: "5.6-RELEASE-22"
+
+# D5 - the per-role containers. infra-TAK knows one container called `takserver`;
+# we run four, and two of them are a floating singleton held by the advisory lease.
+tak_role_containers:      [takserver-messaging, takserver-api]
+tak_singleton_containers: [takserver-config, takserver-plugins]
+
+# D4 - names that must NOT exist on a cluster host. `takserver` is infra-TAK's
+# monolithic container; takserver_db / tak-database mean a console deploy has put a
+# local PostgreSQL back and repointed CoreConfig at it.
+tak_forbidden_containers: [takserver, takserver_db, tak-database]
+
+# D7 - infra-TAK wires TAK to an Authentik LDAP outpost on 127.0.0.1:389. Ours is on
+# the services host. Empty ldap_expected_url skips the check (LDAP not yet wired).
+ldap_expected_url: ""
+
+# D8 - RECOMMENDED, NOT YET DECIDED. site.yml still installs Guard Dog on every host, so
+# D8 fails until the decision is made and site.yml changed. Set true to park the check.
+guarddog_on_tak_hosts: false
+
+# D9 - infra-TAK installs auto-VACUUM, retention and repack timers per host. Three
+# hosts now share ONE database. Exactly one owner, or none while the lease is unbuilt.
+db_maintenance_owner: ""
+
+# D13 - the ingestion host from the App Insights connection string. It must resolve to
+# a private address through privatelink.monitor.azure.com, or the agent is trying to
+# reach the public internet and silently dropping telemetry.
+appinsights_ingest_host: ""

@@ -1,0 +1,38 @@
+# Vendor bundles are licensed artifacts, not ours to redistribute. Fetch them from
+# tak.gov and drop them in ansible/files/ locally.
+ansible/files/*.deb
+ansible/files/*.rpm
+ansible/files/*.zip
+ansible/files/*.key
+ansible/files/*.pol
+
+# Secrets. 99-vault.yml is ansible-vault encrypted, whole-file or per-value; the example is committed.
+ansible/inventory/group_vars/all/99-vault.yml
+
+# Generated
+*.docx
+*.tar.gz
+*.json.tmp
+node_modules/
+
+# configure.sh output: site-specific, and the answers file can name internal hosts
+iac/*.generated.bicepparam
+iac/*/*.generated.bicepparam
+iac/.configure.answers
+
+# OpenTofu / Terraform. The lock file IS committed - it pins provider hashes.
+iac/proxmox/.terraform/
+iac/proxmox/*.tfstate
+iac/proxmox/*.tfstate.*
+iac/proxmox/terraform.tfvars
+iac/proxmox/*.auto.tfvars
+iac/*/.configure.answers
+
+# Site values: real addresses, names and the subscription id. Examples are committed.
+ansible/inventory/group_vars/all/90-site.yml
+ansible/inventory/group_vars/all/91-infra.yml
+ansible/inventory/hosts.yml.bak
+ansible/.provision.answers
+ansible/inventory/hosts.yml
+ansible/inventory/hosts.cluster.yml
+iac/azure/main.local.bicepparam

@@ -1,0 +1,52 @@
+#cloud-config
+# infra-TAK services host. Runs the add-on estate - Authentik or whatever provides SSO,
+# CloudTAK, TAK Portal, Node-RED, Federation Hub, MediaMTX - separately from the three
+# TAK hosts.
+#
+# It is NOT part of the Ignite cluster and carries no CoT. That separation is the point:
+# these services compete for CPU and bandwidth with the thing that must never be slow,
+# and none of them are life-safety the way the CoT path is.
+package_update: true
+packages:
+  - xfsprogs
+  - cifs-utils
+  - jq
+
+write_files:
+  - path: /usr/local/sbin/tak-prepare-data-disk
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # /var/lib/docker onto the data disk before Docker is installed. MediaMTX
+      # recordings and container layers both land here.
+      set -euo pipefail
+      DEV=/dev/disk/azure/scsi1/lun0
+      MNT=/var/lib/docker
+
+      [ -e "$DEV" ] || { echo "no data disk at $DEV"; exit 0; }
+      if findmnt -n "$MNT" >/dev/null 2>&1; then echo "$MNT already mounted"; exit 0; fi
+
+      if ! blkid "$DEV" >/dev/null 2>&1; then
+        mkfs.xfs -f "$DEV"
+      fi
+      UUID=$(blkid -s UUID -o value "$DEV")
+      mkdir -p "$MNT"
+      grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
+      mount -a
+      echo "data disk mounted at $MNT"
+
+  - path: /etc/tak-services.env
+    permissions: '0644'
+    content: |
+      # Written by Bicep, read by the coordinator's Ansible run.
+      # This host holds no credentials for the TAK hosts, and they hold none for it.
+      TAK_SERVICE_FQDN=__TAK_FQDN__
+      TAK_HOSTS="__ALL_IPS__"
+      COORDINATOR_IP=__COORDINATOR_IP__
+      PG_HOST=__PG_HOST__
+      CERTSTORE_ACCOUNT=__CERTSTORE_ACCOUNT__
+
+runcmd:
+  - [ /usr/local/sbin/tak-prepare-data-disk ]
+  - mkdir -p /mnt/takcerts /etc/smbcredentials
+  - chmod 700 /etc/smbcredentials

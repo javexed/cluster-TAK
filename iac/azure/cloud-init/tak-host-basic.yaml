@@ -1,0 +1,63 @@
+#cloud-config
+# infra-TAK host, basic single-box build. No VXLAN overlay: there is nothing to peer
+# with. Everything else matches the cluster host - the data disk carries /var/lib/docker
+# before Docker is installed, and the host records its own identity for Ansible.
+#
+# daemon.json is seeded here, BEFORE start.sh installs Docker, because Docker's defaults
+# are 172.17.0.0/16 for docker0 and successive /16s out of 172.17.0.0/12 for every compose
+# network - and infra-TAK brings up a lot of them (Authentik, TAK Portal, CloudTAK,
+# MediaMTX, Node-RED). Under forced tunnelling any on-prem destination inside those ranges
+# becomes unreachable FROM THIS HOST, silently, because the local bridge route wins over
+# the 0.0.0.0/0 route. infra-TAK's own daemon.json writer merges rather than overwrites
+# (it loads the file, updates log-opts, writes it back), so this key survives its updates.
+package_update: true
+packages:
+  - xfsprogs
+  - cifs-utils
+  - jq
+
+write_files:
+  - path: /usr/local/sbin/tak-prepare-data-disk
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Put /var/lib/docker on the Premium SSD v2 data disk, BEFORE Docker is installed.
+      # Images, container layers and TAK logs all land there; the OS disk is 128 GB.
+      set -euo pipefail
+      DEV=/dev/disk/azure/scsi1/lun0
+      MNT=/var/lib/docker
+
+      [ -e "$DEV" ] || { echo "no data disk at $DEV"; exit 0; }
+      if findmnt -n "$MNT" >/dev/null 2>&1; then echo "$MNT already mounted"; exit 0; fi
+
+      if ! blkid "$DEV" >/dev/null 2>&1; then
+        mkfs.xfs -f "$DEV"
+      fi
+      UUID=$(blkid -s UUID -o value "$DEV")
+      mkdir -p "$MNT"
+      grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
+      mount -a
+      echo "data disk mounted at $MNT"
+
+  - path: /etc/docker/daemon.json
+    permissions: '0644'
+    content: |
+      {
+        "default-address-pools": [
+          { "base": "__DOCKER_POOL_BASE__", "size": 24 }
+        ]
+      }
+
+  - path: /etc/tak-host.env
+    permissions: '0644'
+    content: |
+      # Written by Bicep, read by Ansible. The basic build has no coordinator and no
+      # peers: this host is the whole estate.
+      TAK_SELF=__SELF_IP__
+      PG_HOST=__PG_HOST__
+      CERTSTORE_ACCOUNT=__CERTSTORE_ACCOUNT__
+
+runcmd:
+  - [ /usr/local/sbin/tak-prepare-data-disk ]
+  - mkdir -p /mnt/takcerts /etc/smbcredentials
+  - chmod 700 /etc/smbcredentials

@@ -1,0 +1,53 @@
+#cloud-config
+# PostgreSQL host on Proxmox. This VM exists so the Proxmox build installs TAK Server
+# the same way the Azure one does - native .deb against an EXTERNAL database - rather
+# than falling back to infra-TAK's bundled takserver_db container. One install path to
+# verify instead of two.
+#
+# cloud-init only prepares the disk and the account. PostgreSQL itself, PostGIS, the
+# role, the database and pg_hba are the postgres role in ansible/, so the two platforms
+# share one definition of what a TAK database is.
+hostname: ${hostname}
+preserve_hostname: false
+
+users:
+  - name: ${username}
+    groups: [ sudo ]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${ssh_key}
+
+package_update: true
+packages:
+  - qemu-guest-agent
+  - xfsprogs
+
+write_files:
+  - path: /usr/local/sbin/pg-prepare-data-disk
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # /var/lib/postgresql on its own disk, prepared BEFORE PostgreSQL is installed so
+      # the cluster is initialised on it rather than on the OS disk. A full database is
+      # then a disk resize instead of a dead VM.
+      set -euo pipefail
+      DEV=/dev/disk/by-path/pci-0000:00:05.0-scsi-0:0:0:1
+      [ -e "$DEV" ] || DEV=/dev/sdb
+      MNT=/var/lib/postgresql
+
+      [ -e "$DEV" ] || { echo "no data disk found"; exit 0; }
+      if findmnt -n "$MNT" >/dev/null 2>&1; then echo "$MNT already mounted"; exit 0; fi
+
+      if ! blkid "$DEV" >/dev/null 2>&1; then
+        mkfs.xfs -f "$DEV"
+      fi
+      UUID=$(blkid -s UUID -o value "$DEV")
+      mkdir -p "$MNT"
+      grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
+      mount -a
+      echo "data disk mounted at $MNT"
+
+runcmd:
+  - [ systemctl, enable, --now, qemu-guest-agent ]
+  - [ /usr/local/sbin/pg-prepare-data-disk ]

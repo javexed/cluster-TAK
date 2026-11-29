@@ -1,0 +1,31 @@
+---
+# Copy to hosts.cluster.yml (gitignored) and put your real addresses in it.
+#
+# THE CLUSTER INVENTORY - dormant. Use with cluster_mode: true.
+# The basic build uses hosts.yml.
+#
+# No public IPs. Reach these over ExpressRoute, site-to-site VPN, or a jump host
+# inside mgmtSourcePrefix.
+all:
+  children:
+    tak_hosts:
+      children:
+        tak_primary:
+          hosts:
+            tak-host-1:
+              ansible_host: 192.168.1.70
+              overlay_self_ip: 192.168.1.70
+              docker_ip_range: 10.80.1.0/24
+        tak_secondary:
+          hosts:
+            tak-host-2:
+              ansible_host: 192.168.1.71
+              overlay_self_ip: 192.168.1.71
+              docker_ip_range: 10.80.2.0/24
+            tak-host-3:
+              ansible_host: 192.168.1.72
+              overlay_self_ip: 192.168.1.72
+              docker_ip_range: 10.80.3.0/24
+      vars:
+        ansible_user: takadmin
+        ansible_become: true

@@ -1,0 +1,12 @@
+{
+  "ssl_mode": "self-signed",
+  "fqdn": "",
+  "server_ip": "{{ infratak_server_ip }}",
+  "server_ip_auto_corrected_migration": {"applied": true, "source": "ansible"},
+  "os_type": "debian",
+  "os_name": "{{ ansible_distribution }} {{ ansible_distribution_version }}",
+  "pkg_mgr": "apt",
+  "arch": "amd64",
+  "console_port": {{ console_port }},
+  "created": "{{ ansible_date_time.iso8601 }}"
+}

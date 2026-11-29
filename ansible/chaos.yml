@@ -1,0 +1,261 @@
+---
+# Deliberate failure injection. Run it against the cluster and watch it recover.
+#
+# Two ways to use this:
+#   * Deployment acceptance - run the full set once, after the build, before go-live.
+#     If the cluster cannot survive these it is not ready, and better to find out here.
+#   * Scheduled regression - run `--tags safe` monthly. Drain and undrain only; no faults.
+#
+# It is DESTRUCTIVE by design and refuses to run without explicit confirmation:
+#
+#   ansible-playbook -i inventory/generated.yml chaos.yml \
+#     -e chaos_confirm=<cluster_name> -e chaos_allowed=true
+#
+# Every scenario restores what it broke and verifies recovery before the next one starts.
+# If a recovery fails the play ABORTS and leaves the cluster in the broken state - piling
+# a second fault onto an unrecovered first tells you nothing and costs you the evidence.
+
+- name: Guard
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Refuse to run without explicit confirmation
+      ansible.builtin.assert:
+        that:
+          - chaos_allowed | default(false) | bool
+          - (chaos_confirm | default('')) == cluster_name
+        fail_msg: >-
+          This playbook deliberately breaks the cluster. Re-run with
+          -e chaos_allowed=true -e chaos_confirm={{ cluster_name | default('<cluster_name>') }}
+
+    - name: Refuse on a cluster marked production unless forced
+      ansible.builtin.assert:
+        that: not (cluster_is_production | default(false) | bool) or (chaos_force_production | default(false) | bool)
+        fail_msg: "cluster_is_production is set. Add -e chaos_force_production=true if that is genuinely intended."
+
+# --------------------------------------------------------------------------
+# Baseline. Nothing is injected until the cluster is provably healthy, because
+# a failed scenario has to mean "the fault broke it", not "it was already broken".
+# --------------------------------------------------------------------------
+
+- name: Baseline health
+  import_playbook: verify.yml
+
+# --------------------------------------------------------------------------
+
+- name: Scenario 1 - planned drain and return (safe)
+  hosts: tak_hosts
+  gather_facts: false
+  serial: 1
+  tags: [safe, drain]
+  tasks:
+
+    - name: Start the CoT continuity probe
+      ansible.builtin.include_tasks: tasks/cot_probe_start.yml
+
+    - name: Drain this host in every HAProxy
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "set server tak/messaging-{{ inventory_hostname }} state drain" \
+          | socat stdio /var/run/haproxy.sock
+      args: { executable: /bin/bash }
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_hosts'] }}"
+      changed_when: true
+
+    - name: Let connections bleed off
+      ansible.builtin.wait_for:
+        timeout: "{{ chaos_drain_seconds | default(60) }}"
+
+    - name: Restart the TAK containers
+      ansible.builtin.command: docker restart takserver-messaging takserver-api
+      become: true
+      changed_when: true
+
+    - name: Wait for this node to rejoin the grid
+      ansible.builtin.include_tasks: tasks/wait_grid.yml
+      vars:
+        expect_servers: "{{ groups['tak_hosts'] | length }}"
+
+    - name: Return it to service
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "set server tak/messaging-{{ inventory_hostname }} state ready" \
+          | socat stdio /var/run/haproxy.sock
+      args: { executable: /bin/bash }
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_hosts'] }}"
+      changed_when: true
+
+    - name: Assert the probe saw no gap
+      ansible.builtin.include_tasks: tasks/cot_probe_assert.yml
+      vars:
+        allowed_gap_seconds: 0
+        scenario: "drain {{ inventory_hostname }}"
+
+# --------------------------------------------------------------------------
+
+- name: Scenario 2 - kill a node outright under load
+  hosts: "{{ groups['tak_hosts'] | first }}"
+  gather_facts: false
+  tags: [fault, kill]
+  tasks:
+
+    # The interesting measurement is NOT on the node we kill. TAK's caches run with
+    # Ignite's defaults - partitioned, zero backups - so the partitions this node owned
+    # go with it, including entries for clients connected to the survivors. What we are
+    # measuring is how much picture the OTHER hosts lose.
+    - name: Start the probe against the SURVIVING hosts
+      ansible.builtin.include_tasks: tasks/cot_probe_start.yml
+      vars:
+        probe_hosts: "{{ groups['tak_hosts'][1:] }}"
+
+    - name: Kill it. No drain, no warning
+      ansible.builtin.command: docker kill takserver-messaging
+      become: true
+      changed_when: true
+
+    - name: Survivors must agree the grid shrank
+      ansible.builtin.include_tasks: tasks/wait_grid.yml
+      vars:
+        expect_servers: "{{ (groups['tak_hosts'] | length) - 1 }}"
+        grid_hosts: "{{ groups['tak_hosts'][1:] }}"
+
+    - name: Record what the survivors lost
+      ansible.builtin.include_tasks: tasks/cot_probe_sample.yml
+      vars:
+        scenario: "kill {{ inventory_hostname }}"
+
+    - name: Bring it back
+      ansible.builtin.command: docker start takserver-messaging
+      become: true
+      changed_when: true
+
+    - name: Everyone must agree the grid is whole again
+      ansible.builtin.include_tasks: tasks/wait_grid.yml
+      vars:
+        expect_servers: "{{ groups['tak_hosts'] | length }}"
+
+# --------------------------------------------------------------------------
+
+- name: Scenario 3 - overlay partition, self-drain, and heal
+  hosts: "{{ groups['tak_hosts'] | last }}"
+  gather_facts: false
+  tags: [fault, partition]
+  tasks:
+
+    # The silent failure. 8089 stays listening, every TCP check passes, and this host
+    # serves its own partial picture. Detection has to come from tak-coherence.
+    - name: Cut the overlay on this host only
+      ansible.builtin.shell: |
+        iptables -I INPUT  -p udp --dport 4789 -j DROP
+        iptables -I OUTPUT -p udp --dport 4789 -j DROP
+      become: true
+      changed_when: true
+
+    - name: It must still be listening on 8089 - proving the failure is silent
+      ansible.builtin.wait_for: { port: 8089, timeout: 10 }
+
+    - name: tak-coherence must take it out of service
+      ansible.builtin.uri:
+        url: "http://{{ overlay_self_ip }}:8080/health"
+        status_code: [503, -1]
+      register: probe
+      until: probe.status == 503 or probe.status == -1
+      retries: "{{ (chaos_detect_seconds | default(120) | int) // 5 }}"
+      delay: 5
+      failed_when: false
+
+    - name: Fail loudly if it never noticed
+      ansible.builtin.assert:
+        that: probe.status in [503, -1]
+        fail_msg: >-
+          Partitioned host still reports healthy after
+          {{ chaos_detect_seconds | default(120) }}s. This is the exact failure the design
+          exists to prevent: it is serving clients a partial picture and nothing is saying so.
+
+    - name: Heal the overlay
+      ansible.builtin.shell: |
+        iptables -D INPUT  -p udp --dport 4789 -j DROP
+        iptables -D OUTPUT -p udp --dport 4789 -j DROP
+      become: true
+      changed_when: true
+
+    # Ignite clusters never merge. Without tak-heal restarting the containers this host
+    # stays out of the grid forever on a perfectly healthy network.
+    - name: tak-heal on the coordinator must restart it and put it back
+      ansible.builtin.include_tasks: tasks/wait_grid.yml
+      vars:
+        expect_servers: "{{ groups['tak_hosts'] | length }}"
+        wait_seconds: "{{ chaos_heal_seconds | default(300) }}"
+
+# --------------------------------------------------------------------------
+
+- name: Scenario 4 - full host reboot
+  hosts: "{{ groups['tak_hosts'] | first }}"
+  gather_facts: false
+  tags: [fault, reboot]
+  tasks:
+
+    - name: Reboot
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+      become: true
+
+    # The overlay has to come up before Docker, or containers start with no peers.
+    - name: Overlay must be up before anything else is trusted
+      ansible.builtin.command: bridge fdb show dev vxlan-tak
+      register: fdb
+      until: fdb.stdout is search('00:00:00:00:00:00')
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Data disk must be carrying /var/lib/docker
+      ansible.builtin.shell: findmnt -n /var/lib/docker
+      args: { executable: /bin/bash }
+      changed_when: false
+
+    - name: And it must rejoin on its own, with no operator action
+      ansible.builtin.include_tasks: tasks/wait_grid.yml
+      vars:
+        expect_servers: "{{ groups['tak_hosts'] | length }}"
+
+# --------------------------------------------------------------------------
+
+- name: Scenario 5 - identity provider outage
+  hosts: services
+  gather_facts: false
+  tags: [fault, sso]
+  tasks:
+
+    # Group membership comes from Entra, so the chain is
+    # Entra -> SCIM -> Authentik -> LDAP outpost -> TAK, and it sits on the path for NEW
+    # device connections. We believe existing sessions ride it out. This is where we stop
+    # believing and start knowing.
+    - name: Stop Authentik
+      ansible.builtin.command: docker stop authentik-server-1 authentik-worker-1
+      become: true
+      changed_when: true
+
+    - name: Existing CoT must keep flowing
+      ansible.builtin.include_tasks: tasks/cot_probe_assert.yml
+      vars:
+        allowed_gap_seconds: 0
+        scenario: "authentik down - existing sessions"
+
+    - name: Record whether a NEW client can connect
+      ansible.builtin.include_tasks: tasks/cot_probe_new_client.yml
+      vars:
+        scenario: "authentik down - new connection"
+        expect_failure: unknown
+
+    - name: Restart Authentik
+      ansible.builtin.command: docker start authentik-server-1 authentik-worker-1
+      become: true
+      changed_when: true
+
+# --------------------------------------------------------------------------
+
+- name: Final health
+  import_playbook: verify.yml

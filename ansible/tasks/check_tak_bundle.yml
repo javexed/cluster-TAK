@@ -1,0 +1,39 @@
+---
+# Are the tak.gov files on the controller? They are licensed and gitignored, so a fresh
+# checkout never has them, and the copy that needs them is several stages in.
+#
+#   bundle_check_fatal: true    fail (the takserver role, which is about to copy them)
+#   bundle_check_fatal: false   warn (preflight - infra-TAK does not need them yet)
+#
+# On the CONTROLLER, not the host: that is where the copy reads from. Relative names are
+# resolved against the playbook directory, as the copy module does.
+- name: Look for the TAK Server files on the controller
+  ansible.builtin.stat:
+    path: "{{ item if item is abs else playbook_dir ~ '/' ~ item }}"
+    get_checksum: false
+  loop: "{{ [takserver_bundle_src, takserver_gpg_key_src, takserver_policy_src] | select | list }}"
+  register: tak_bundle_stat
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: List what is missing
+  ansible.builtin.set_fact:
+    tak_bundle_missing: "{{ tak_bundle_stat.results | rejectattr('stat.exists') | map(attribute='item') | list }}"
+  run_once: true
+
+- name: TAK Server files missing
+  ansible.builtin.fail:
+    msg: &tak_bundle_msg >-
+      Not in ansible/ on this machine: {{ tak_bundle_missing | join(', ') }}.
+      Download them from tak.gov - they are licensed, so the repo cannot carry them - and
+      put them there. Names differ for another release: set takserver_bundle_src,
+      takserver_gpg_key_src and takserver_policy_src in 90-site.yml.
+  when: tak_bundle_missing | length > 0 and bundle_check_fatal | bool
+  run_once: true
+
+- name: TAK Server files missing (needed by the takserver stage, not before)
+  ansible.builtin.debug:
+    msg: *tak_bundle_msg
+  when: tak_bundle_missing | length > 0 and not bundle_check_fatal | bool
+  run_once: true

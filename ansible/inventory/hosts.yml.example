@@ -1,0 +1,31 @@
+---
+# Prefer ./inventory-from-outputs.sh, which writes hosts.yml from the deployment
+# outputs. To write it by hand instead, copy this to hosts.yml (gitignored):
+#
+#   cp inventory/hosts.yml.example inventory/hosts.yml
+#
+# Basic single-box build. One host, which is also the cert primary. No public IP:
+# reach it over ExpressRoute, site-to-site VPN, or a jump host inside mgmtSourcePrefix.
+#
+# tak_secondary exists and is empty on purpose - site.yml's secondary play then
+# no-ops rather than erroring, and the cluster inventory (hosts.cluster.yml) is a
+# drop-in replacement when HA comes back.
+all:
+  children:
+    tak_hosts:
+      children:
+        tak_primary:
+          hosts:
+            tak-host-1:
+              ansible_host: 192.168.1.70              # the address from hostPrivateIps
+              overlay_self_ip: 192.168.1.70           # the NIC address; no overlay in this build
+        tak_secondary:
+          hosts: {}
+      vars:
+        ansible_user: takadmin
+        ansible_become: true
+
+    # Proxmox only: the PostgreSQL VM. Empty on Azure, where the database is Flexible
+    # Server, so site.yml's database play no-ops rather than erroring.
+    tak_db:
+      hosts: {}

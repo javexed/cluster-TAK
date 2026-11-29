@@ -1,0 +1,32 @@
+---
+# Copy to 99-vault.yml and encrypt. Either form works, and Ansible reads both:
+#
+#   ansible-vault encrypt 99-vault.yml                  whole file
+#   ansible-vault encrypt_string --stdin-name KEY       one value, pasted in as a block
+#
+# deploy.sh writes the database password here for you, as a per-variable block, so that
+# adding one value never means decrypting the rest. It will not append to a whole-file
+# encrypted copy - it says so and points at `ansible-vault edit`.
+#
+# Every value below is read by site.yml. One passphrase per file: per-variable blocks
+# written under a second passphrase make the file unloadable.
+#
+# Console admin password, set on every host after start.sh runs.
+console_admin_password: "change-me"
+
+# PostgreSQL administrator, as supplied to the Bicep deployment.
+pg_admin_user: "takadmin"
+pg_admin_password: "change-me"
+
+# Password for the TAK application role (martiuser). Set explicitly rather than
+# letting infra-TAK generate one: every host needs the same value, and a generated
+# password only exists on the host that ran Provision.
+pg_app_password: "change-me"
+
+# Azure Files storage account key for the shared certificate store.
+certstore_key: "change-me"
+
+# TAK Server webadmin password (optional; omit to skip creating the flat-file user).
+tak_webadmin_password: ""
+authentik_db_password:  ""   # role password for the Authentik database
+appinsights_connection_string: ""   # Bicep output appInsightsConnectionString

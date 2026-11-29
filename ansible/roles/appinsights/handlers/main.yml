@@ -1,0 +1,4 @@
+---
+- name: restart tak containers
+  ansible.builtin.command: docker restart takserver-messaging takserver-api
+  become: true

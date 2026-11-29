@@ -1,0 +1,125 @@
+---
+# Stages 1 to 5 of the post-Bicep runbook.
+#
+# With cluster_mode false (the current direction) this is the whole build bar the
+# console certificate and the hardening stages, which are console work. With
+# cluster_mode true it stops short of the cluster conversion, which is Phase 1
+# engineering and deliberately not automated here - see README.md.
+#
+#   ../provision.sh                                 # does all of this, one stage at a time
+#   ./inventory-from-outputs.sh                     # hosts.yml + 91-infra.yml from the deployment
+#   ansible-playbook site.yml --ask-vault-pass
+#   ansible-playbook site.yml --tags preflight     # stage 1 only - checks, safe to repeat
+
+# Proxmox only. On Azure tak_db is empty and this play does nothing: the database is
+# Flexible Server and Bicep already built it.
+- name: Build the database server
+  hosts: tak_db
+  tags: [database]
+  gather_facts: true
+  roles:
+    - postgres
+
+- name: Verify what the infrastructure layer left behind
+  hosts: tak_hosts
+  gather_facts: true
+  tags: [preflight]
+  roles:
+    - preflight
+
+# The stopgap: PostgreSQL on the TAK host itself, when local_database is set. After
+# preflight, so the disk and network checks have passed before anything is installed.
+- name: Build PostgreSQL on the TAK host
+  hosts: tak_primary
+  tags: [database]
+  gather_facts: true
+  roles:
+    - role: postgres
+      when: local_database | bool
+
+- name: Install infra-TAK
+  hosts: tak_hosts
+  tags: [infratak]
+  serial: 1                      # staggered: start.sh is heavy on CPU and apt
+  roles:
+    - infratak
+
+- name: Deploy TAK Server on the cert primary
+  hosts: tak_primary
+  tags: [takserver]
+  vars:
+    takserver_provision_db: true
+    certstore_mode: seed
+  roles:
+    - takserver
+    # The shared certificate store is where future hosts 2 and 3 would read host 1's
+    # CA from. It still runs in the basic build on Azure: seeding the share costs
+    # nothing and it is one of the things that keeps the HA door open. On Proxmox
+    # there is no Azure Files share, and with one host the cert store is local disk.
+    - role: certstore
+      when: platform == 'azure'
+
+- name: Deploy TAK Server on the secondaries
+  hosts: tak_secondary
+  tags: [takserver]
+  serial: 1
+  # No-op in the basic build: tak_secondary is empty and cluster_mode is false. The gate
+  # is on each role because a play cannot carry a when - Ansible refuses the whole file.
+  vars:
+    takserver_provision_db: false
+    certstore_mode: join
+  roles:
+    - role: takserver
+      when: cluster_mode | bool
+    - role: certstore
+      when:
+        - cluster_mode | bool
+        - platform == 'azure'
+
+- name: Application Insights
+  hosts: tak_hosts
+  gather_facts: false
+  serial: 1
+  tags: [appinsights]
+  roles:
+    - role: appinsights
+      when: enable_appinsights | default(false) | bool
+
+- name: Deploy Guard Dog
+  hosts: tak_hosts
+  tags: [guarddog]
+  roles:
+    - guarddog
+
+- name: What is left to do by hand
+  hosts: tak_primary
+  tags: [takserver]
+  gather_facts: false
+  tasks:
+    - name: Remaining work (basic build)
+      ansible.builtin.debug:
+        msg:
+          - "TAK Server is installed against the managed database."
+          - "VERIFY THE SCHEMA before trusting the deploy log: table count,"
+          - "  schema_version history, postgis_full_version. TAK 5.8 on a managed"
+          - "  database can fail at migration V7 and still print DEPLOYMENT COMPLETE."
+          - "By hand in the console: ssl_mode custom with the enterprise PKI certificate,"
+          - "  Authentik + TAK Portal, Connect TAK Server to LDAP, Entra as a federated"
+          - "  OIDC source inside Authentik, then Update Config and Reconnect and"
+          - "  verify sign-in AGAIN."
+          - "Then: Cyber Controls Hardened, audit shipping, retention policy, backups,"
+          - "  and perform a restore - with no HA that IS the recovery plan."
+      when: not cluster_mode | bool
+
+    - name: Remaining work (cluster build)
+      ansible.builtin.debug:
+        msg:
+          - "Three single-node TAK Servers are now installed against one database."
+          - "ONLY the primary should be running until the cluster conversion is done."
+          - "Next: docker network create {{ docker_network_name }} bound to br-tak,"
+          - "      with a DISTINCT --gateway per host as well as a distinct --ip-range:"
+          - "      both bridges share one L2 segment, so the gateway address collides."
+          - "      Then the config/messaging/api/plugins split, NATS, Ignite TLS,"
+          - "      HAProxy and tak-coherence. That is Phase 1."
+          - "Also by hand: console TLS to ssl_mode custom with the enterprise PKI certificate."
+      when: cluster_mode | bool

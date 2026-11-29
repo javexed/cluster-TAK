@@ -1,0 +1,4 @@
+---
+# seed = this host's freshly generated CA becomes the shared truth (the cert primary)
+# join = this host adopts the shared store and discards what it generated
+certstore_mode: join

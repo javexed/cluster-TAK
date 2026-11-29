@@ -1,0 +1,24 @@
+---
+# Stop the probe and fail if clients lost sight of each other for longer than allowed.
+
+- name: Read the probe result
+  ansible.builtin.command: /usr/local/sbin/tak-coherence --probe-report
+  become: true
+  register: probe_report
+  changed_when: false
+  when: cot_probe_available | default(false) | bool
+
+- name: Assert the gap is within tolerance
+  ansible.builtin.assert:
+    that: (probe_report.stdout | from_json).gap_seconds | int <= (allowed_gap_seconds | int)
+    fail_msg: >-
+      {{ scenario }}: clients lost sight of each other for
+      {{ (probe_report.stdout | from_json).gap_seconds }}s, tolerance
+      {{ allowed_gap_seconds }}s. This is the number the whole design exists to keep at zero.
+    success_msg: "{{ scenario }}: no gap."
+  when: cot_probe_available | default(false) | bool
+
+- name: Note the unverified scenario
+  ansible.builtin.debug:
+    msg: "{{ scenario }}: recovery verified, CoT continuity NOT verified (no probe)."
+  when: not (cot_probe_available | default(false) | bool)

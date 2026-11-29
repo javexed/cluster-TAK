@@ -1,0 +1,3 @@
+---
+infratak_unattended: true
+infratak_console_wait_seconds: 300

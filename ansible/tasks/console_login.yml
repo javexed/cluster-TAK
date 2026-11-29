@@ -1,0 +1,46 @@
+---
+# Log in to the infra-TAK console and leave the API headers in console_headers.
+#
+# With follow_redirects: none the 302 comes back down Ansible's error path, which keeps
+# the response headers but never fills in cookies_string. So the session cookie is read
+# straight from Set-Cookie: __Host-infratak_session on HTTPS, infratak_session on HTTP.
+
+- name: Log in to the console
+  ansible.builtin.uri:
+    url: "{{ console_url }}/login"
+    method: POST
+    body_format: form-urlencoded
+    body:
+      password: "{{ console_admin_password }}"
+    validate_certs: false
+    status_code: 302
+    follow_redirects: none
+  no_log: true
+  register: console_login
+
+- name: Pick the session cookie out of the login response
+  ansible.builtin.set_fact:
+    console_cookie: >-
+      {{ console_login.cookies_string | default('', true)
+         or ((console_login.set_cookie | default(''))
+             | regex_search('(__Host-)?infratak_session=[^;, ]+') | default('', true)) }}
+  no_log: true
+
+- name: Refuse without a session cookie
+  ansible.builtin.assert:
+    that: console_cookie | length > 0
+    fail_msg: >-
+      The console login returned HTTP {{ console_login.status | default('?') }} with no
+      infratak_session cookie, so every API call after it would be rejected. Check that
+      {{ console_url }} answers from this host and that the console password in the
+      vault still works on the login page.
+    quiet: true
+
+- name: Build the session header
+  ansible.builtin.set_fact:
+    console_headers:
+      Cookie: "{{ console_cookie }}"
+      Content-Type: application/json
+      # Required since v10.3.12: see console_origin in group_vars/all.yml.
+      Origin: "{{ console_origin }}"
+  no_log: true

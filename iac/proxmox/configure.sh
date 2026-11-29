@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Interactive variable builder for the Proxmox build.
+#
+#   ./configure.sh            # ask, write terraform.tfvars
+#   ./configure.sh --plan     # ...then run tofu plan
+#
+# Normally reached through the repository's top-level ./configure.sh, which asks which
+# platform first. Running it directly is fine too.
+#
+# The API token is never asked for here and never written to a file. Export it:
+#   export TF_VAR_pve_api_token='user@realm!tokenid=uuid'
+set -euo pipefail
+
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/ask.sh
+source "$HERE/../lib/ask.sh"
+ask_trap_int    # Ctrl-C leaves one clean line, not a half-drawn prompt
+
+OUT="terraform.tfvars"
+RUN_PLAN="no"
+for arg in "$@"; do
+  case "$arg" in
+    --plan) RUN_PLAN="yes" ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+STATE=".configure.answers"
+# shellcheck source=/dev/null
+[[ -f "$STATE" ]] && source "$STATE"
+
+TOFU=""
+for c in tofu terraform; do command -v "$c" >/dev/null 2>&1 && { TOFU="$c"; break; }; done
+
+say "TAK on Proxmox - variable builder"
+if [[ -n "$TOFU" ]]; then good "Found $TOFU."; else warn "Neither tofu nor terraform is on PATH."; fi
+
+say "1. Proxmox"
+ask PVE_ENDPOINT "API endpoint" "${PVE_ENDPOINT:-https://pve01.example.com:8006/}"
+ask PVE_NODE     "Node name the VMs go on" "${PVE_NODE:-}"
+ask_yn PVE_INSECURE "Is the node still using a self-signed certificate?" "${PVE_INSECURE:-no}"
+ask DATASTORE "Datastore for VM disks" "${DATASTORE:-local-lvm}"
+ask SNIPPETS  "Datastore for cloud-init snippets" "${SNIPPETS:-local}"
+note "That datastore MUST have the Snippets content type enabled:"
+note "Datacenter -> Storage -> edit -> Content -> Snippets. The default 'local' does not,"
+note "and the failure when it is missing is obscure."
+
+say "2. Network"
+ask BRIDGE  "Bridge" "${BRIDGE:-vmbr0}"
+ask VLAN    "VLAN tag (blank for untagged)" "${VLAN:-}"
+ask TAK_IP  "Address for the TAK host" "${TAK_IP:-}"
+while ! valid_ip "$TAK_IP"; do note "Not an IPv4 address."; ask TAK_IP "Address for the TAK host" ""; done
+ask PG_IP   "Address for the PostgreSQL VM" "${PG_IP:-}"
+while ! valid_ip "$PG_IP"; do note "Not an IPv4 address."; ask PG_IP "Address for the PostgreSQL VM" ""; done
+ask GATEWAY "Default gateway" "${GATEWAY:-}"
+while ! valid_ip "$GATEWAY"; do note "Not an IPv4 address."; ask GATEWAY "Default gateway" ""; done
+ask NETMASK "Prefix length" "${NETMASK:-24}"
+ask DNS1    "First resolver" "${DNS1:-}"
+ask DNS2    "Second resolver (blank for none)" "${DNS2:-}"
+ask SEARCH  "Search domain" "${SEARCH:-example.com}"
+
+say "3. Access"
+ask ADMIN_USER "Admin username on both VMs" "${ADMIN_USER:-takadmin}"
+ask SSH_KEY_FILE "Path to the admin SSH public key" "${SSH_KEY_FILE:-$HOME/.ssh/id_ed25519.pub}"
+while [[ ! -f "$SSH_KEY_FILE" ]]; do
+  bad "No such file: $SSH_KEY_FILE"
+  ask SSH_KEY_FILE "Path to the admin SSH public key" ""
+done
+SSH_KEY="$(tr -d '\n' < "$SSH_KEY_FILE")"
+case "$SSH_KEY" in
+  ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*) good "Key looks well-formed." ;;
+  *) bad "That does not look like an SSH public key - did you point at the private key?"; exit 1 ;;
+esac
+
+say "4. Sizing"
+ask TAK_CORES  "TAK host cores" "${TAK_CORES:-8}"
+ask TAK_MEM    "TAK host memory (MB)" "${TAK_MEM:-32768}"
+ask TAK_DATA   "TAK host data disk (GB, mounted at /var/lib/docker)" "${TAK_DATA:-512}"
+ask PG_CORES   "Database cores" "${PG_CORES:-4}"
+ask PG_MEM     "Database memory (MB)" "${PG_MEM:-16384}"
+ask PG_DATA    "Database data disk (GB, mounted at /var/lib/postgresql)" "${PG_DATA:-512}"
+
+say "5. Docker"
+ask DOCKER_POOL "Docker address pool base" "${DOCKER_POOL:-10.41.0.0/16}"
+while ! valid_cidr "$DOCKER_POOL"; do note "Expected CIDR."; ask DOCKER_POOL "Docker address pool base" ""; done
+note "Docker's own default is 172.17.0.0/12, which silently swallows any destination"
+note "inside it - the bridge route beats the default route. Clear this with IPAM,"
+note "everywhere the host needs to reach."
+
+# --- write -------------------------------------------------------------------
+
+cat > "$STATE" <<STATEEOF
+# Answers from the last ./configure.sh run. Delete to start clean.
+PVE_ENDPOINT='$PVE_ENDPOINT'
+PVE_NODE='$PVE_NODE'
+PVE_INSECURE='$PVE_INSECURE'
+DATASTORE='$DATASTORE'
+SNIPPETS='$SNIPPETS'
+BRIDGE='$BRIDGE'
+VLAN='$VLAN'
+TAK_IP='$TAK_IP'
+PG_IP='$PG_IP'
+GATEWAY='$GATEWAY'
+NETMASK='$NETMASK'
+DNS1='$DNS1'
+DNS2='$DNS2'
+SEARCH='$SEARCH'
+ADMIN_USER='$ADMIN_USER'
+SSH_KEY_FILE='$SSH_KEY_FILE'
+TAK_CORES='$TAK_CORES'
+TAK_MEM='$TAK_MEM'
+TAK_DATA='$TAK_DATA'
+PG_CORES='$PG_CORES'
+PG_MEM='$PG_MEM'
+PG_DATA='$PG_DATA'
+DOCKER_POOL='$DOCKER_POOL'
+STATEEOF
+chmod 600 "$STATE"
+
+ns="\"$DNS1\""
+[[ -n "$DNS2" ]] && ns="$ns, \"$DNS2\""
+vlan_line="vlan_id = null"
+[[ -n "$VLAN" ]] && vlan_line="vlan_id = $VLAN"
+insecure="false"
+[[ "$PVE_INSECURE" == "yes" ]] && insecure="true"
+
+cat > "$OUT" <<TFEOF
+# Generated by configure.sh on $(date -u '+%Y-%m-%d %H:%MZ'). Edit freely.
+#
+# The API token is deliberately NOT here:
+#   export TF_VAR_pve_api_token='user@realm!tokenid=uuid'
+
+pve_endpoint = "$PVE_ENDPOINT"
+pve_node     = "$PVE_NODE"
+pve_insecure = $insecure
+
+datastore          = "$DATASTORE"
+snippets_datastore = "$SNIPPETS"
+
+network_bridge = "$BRIDGE"
+$vlan_line
+
+tak_ip        = "$TAK_IP"
+pg_ip         = "$PG_IP"
+gateway       = "$GATEWAY"
+netmask       = $NETMASK
+nameservers   = [$ns]
+search_domain = "$SEARCH"
+
+admin_username   = "$ADMIN_USER"
+admin_public_key = "$SSH_KEY"
+
+tak_cores        = $TAK_CORES
+tak_memory_mb    = $TAK_MEM
+tak_data_disk_gb = $TAK_DATA
+pg_cores         = $PG_CORES
+pg_memory_mb     = $PG_MEM
+pg_data_disk_gb  = $PG_DATA
+
+# Docker's default is 172.17.0.0/12; anything on-prem inside it becomes unreachable
+# from the TAK host, silently.
+docker_pool_base = "$DOCKER_POOL"
+TFEOF
+
+say "Wrote $OUT"
+if [[ -n "$TOFU" ]]; then
+  if "$TOFU" fmt -check "$OUT" >/dev/null 2>&1 || "$TOFU" fmt "$OUT" >/dev/null 2>&1; then
+    good "Formatted."
+  fi
+fi
+
+say "Still needed before you apply"
+note "export TF_VAR_pve_api_token='user@realm!tokenid=<uuid>'"
+note "The token needs PVEVMAdmin on /vms and Datastore.AllocateSpace on $DATASTORE."
+note "Set pg_host: $PG_IP in ansible/inventory/group_vars/all.yml after apply,"
+note "or take it from: tofu output -raw ansible_inventory"
+
+if [[ "$RUN_PLAN" == "yes" ]]; then
+  [[ -n "$TOFU" ]] || { bad "No tofu/terraform on PATH."; exit 1; }
+  say "Running $TOFU plan"
+  "$TOFU" init -input=false
+  "$TOFU" plan
+else
+  # Printed here rather than by the top-level configure.sh, so that each platform owns
+  # its own next step and the wrapper does not have to guess at one.
+  say "Next"
+  note "cd iac/proxmox && tofu plan"
+fi

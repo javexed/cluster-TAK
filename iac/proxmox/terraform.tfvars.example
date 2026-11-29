@@ -1,0 +1,48 @@
+# cp terraform.tfvars.example terraform.tfvars, then edit.
+#
+# The API token is NOT here. Pass it in the environment so it never lands in a file
+# that could be committed:
+#
+#   export TF_VAR_pve_api_token='takdeploy@pve!tofu=00000000-0000-0000-0000-000000000000'
+
+pve_endpoint = "https://pve01.example.com:8006/"
+pve_node     = "pve01"
+
+# Set to true only while the node still has its self-signed certificate.
+pve_insecure = false
+
+# local-lvm on a default install; a ZFS pool or Ceph pool if you have one.
+datastore = "local-lvm"
+
+# MUST have the Snippets content type enabled: Datacenter -> Storage -> edit -> Content.
+# The default `local` does not have it, and the error when it is missing is unhelpful.
+snippets_datastore = "local"
+
+name_prefix    = "org-dev-tak"
+network_bridge = "vmbr0"
+vlan_id        = null
+
+# Addressing. Both VMs sit on the same segment; the database is firewalled to the TAK
+# host alone, so they do not need separate subnets.
+tak_ip      = "192.0.2.10"
+pg_ip       = "192.0.2.11"
+gateway     = "192.0.2.1"
+netmask     = 24
+nameservers = ["192.0.2.2", "192.0.2.3"]
+search_domain = "example.com"
+
+admin_username   = "takadmin"
+admin_public_key = "ssh-ed25519 AAAA... replace-me"
+
+# Docker's untouched default is 172.17.0.0/12, which silently swallows any on-prem
+# destination inside it. Clear this range with IPAM - everywhere the host needs to
+# reach, not just on this segment.
+docker_pool_base = "10.41.0.0/16"
+
+# Sizing. The defaults assume this is doing real work; drop them for a lab.
+tak_cores        = 8
+tak_memory_mb    = 32768
+tak_data_disk_gb = 512
+pg_cores         = 4
+pg_memory_mb     = 16384
+pg_data_disk_gb  = 512

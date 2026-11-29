@@ -1,0 +1,49 @@
+---
+# ---------------------------------------------------------------------------
+# Site values. Copy to 90-site.yml, which is gitignored:
+#
+#   cp 90-site.yml.example 90-site.yml
+#
+# Files in this directory load in name order, so these override 10-defaults.yml.
+# Nothing here is secret - secrets go in 99-vault.yml - but it does name real
+# hosts and real addresses, which is why it is not committed.
+# ---------------------------------------------------------------------------
+
+# --- platform ---------------------------------------------------------------
+# azure | proxmox. configure.sh writes this for you when you pick a platform.
+platform: azure
+
+# --- the service name -------------------------------------------------------
+# What devices connect to, and the SAN the TAK server certificate must carry.
+# On Azure this is the Bicep takServiceFqdn output. Split horizon is normal: a
+# real name on your own domain resolving to a private address. Changing it later
+# means re-issuing enrolment packages fleet-wide.
+tak_service_fqdn: "tak-dev.example.com"
+
+# --- certificate subject ----------------------------------------------------
+# The TAK CA infra-TAK generates for client certificates (8089 mTLS), not the
+# enterprise certificate for 8446.
+tak_cert_country: "CA"
+tak_cert_state:   "ON"
+tak_cert_city:    "City"
+tak_cert_org:     "ORG"
+tak_cert_ou:      "TAK"
+tak_root_ca_name: "ORG-TAK-ROOT-CA-01"
+tak_int_ca_name:  "ORG-TAK-INT-CA-01"
+
+# --- database, certificate store, private endpoints --------------------------
+# Not set here. pg_host, certstore_account and private_endpoint_hosts are what the
+# infrastructure built, so ansible/inventory-from-outputs.sh reads them from the Bicep or
+# OpenTofu outputs into 91-infra.yml, which loads after this file and wins over it.
+# Setting them here as well is how the two drift.
+
+# --- forced tunnelling ------------------------------------------------------
+# Prefixes reachable over your private circuits. verify.yml asserts that no
+# Docker bridge on the host overlaps any of them: a collision is silent,
+# because the host's own bridge route beats the 0.0.0.0/0 route, and the
+# symptom is "that one internal system is down". Fill this in from IPAM.
+# An empty list skips the check and says so.
+onprem_prefixes: []
+
+# --- alerting ---------------------------------------------------------------
+guarddog_alert_email: ""

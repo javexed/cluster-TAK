@@ -1,0 +1,3 @@
+---
+takserver_deploy_timeout: 2400
+takserver_provision_db: false     # true only on tak_primary

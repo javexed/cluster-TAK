@@ -1,0 +1,249 @@
+---
+# Basic single-box build: drift checks for the five deviations that survive the
+# simplification, plus the things infra-TAK re-asserts on its own.
+#
+#   ansible-playbook verify.yml --tags drift --ask-vault-pass
+#
+# Read-only. It reports and fails; it never repairs. Repair is site.yml plus the
+# console. The cluster register lives in verify.cluster.yml and is dormant.
+
+- name: Deviation register - basic build
+  hosts: tak_primary
+  gather_facts: true
+  tags: [drift]
+  tasks:
+
+    - name: Find where the console runs
+      ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
+
+    - name: Read the console settings
+      ansible.builtin.slurp:
+        src: "{{ infratak_console_dir }}/.config/settings.json"
+      register: settings_raw
+
+    - name: Parse the console settings
+      ansible.builtin.set_fact:
+        console_settings: "{{ settings_raw.content | b64decode | from_json }}"
+
+    # D11 - selfheal_ip.py re-asserts server_ip, the console certificate and the
+    # firewall scoping on EVERY console start (ExecStartPre). It is the one upstream
+    # mechanism that still rewrites our configuration in this build.
+    - name: D11 - the console still knows this host's address and the service FQDN
+      ansible.builtin.assert:
+        that:
+          - console_settings.server_ip == overlay_self_ip
+          - console_settings.fqdn is search(tak_service_fqdn)
+        fail_msg: >-
+          Console settings drifted: server_ip={{ console_settings.server_ip }},
+          fqdn={{ console_settings.fqdn | default('unset') }}. Expected
+          {{ overlay_self_ip }} and {{ tak_service_fqdn }}. selfheal_ip.py rewrites
+          these on console start; with no public IP its detection falls back to the
+          first address `hostname -I` returns.
+
+    # Caddy's ACME is HTTP and TLS-ALPN only, so behind a private endpoint an
+    # enterprise PKI certificate is the only option. One upload serves the console and
+    # 8446 alike.
+    - name: TLS - the configured mode is what the box reports
+      ansible.builtin.assert:
+        that: >-
+          (ssl_mode == 'custom' and console_settings.ssl_mode | default('') == 'custom')
+          or (ssl_mode != 'custom' and console_settings.ssl_mode | default('') != 'fqdn')
+        fail_msg: >-
+          ssl_mode is '{{ console_settings.ssl_mode | default("unset") }}', expected
+          '{{ ssl_mode }}'. If this reverted to fqdn, Caddy is trying to reach Let's
+          Encrypt for a name that only resolves privately, and 8446 has lost its
+          certificate.
+
+    # Phase 1 is a known, deliberate gap, not a finding. It should still be loud in the
+    # report - a self-signed 8446 is the thing device enrolment trips over.
+    - name: TLS - phase 1 warning
+      ansible.builtin.debug:
+        msg: >-
+          ssl_mode is '{{ ssl_mode }}': the console and 8446 present a self-signed
+          certificate. Devices enrolling against 8446 will see an untrusted certificate
+          until the enterprise PKI certificate is uploaded. 8089 client-certificate auth is
+          unaffected - that uses the TAK CA.
+      when: ssl_mode != 'custom'
+
+    - name: TLS - read the certificate expiry
+      ansible.builtin.command: "openssl x509 -enddate -noout -in {{ custom_cert_path }}"
+      register: cert_end
+      changed_when: false
+      when: ssl_mode == 'custom'
+
+    # -checkend is the whole test: exit 0 means it is still valid that far out. Doing the
+    # date arithmetic in Jinja is how you end up with a check that silently stops working.
+    - name: TLS - is it valid beyond the warning window
+      ansible.builtin.command: >-
+        openssl x509 -noout -checkend {{ cert_expiry_warn_days | int * 86400 }}
+        -in {{ custom_cert_path }}
+      register: cert_checkend
+      changed_when: false
+      failed_when: false
+      when: ssl_mode == 'custom'
+
+    - name: TLS - assert there is time to renew
+      when: ssl_mode == 'custom'
+      ansible.builtin.assert:
+        that: cert_checkend.rc == 0
+        fail_msg: >-
+          The enterprise PKI certificate expires within {{ cert_expiry_warn_days }} days
+          ({{ cert_end.stdout | trim }}). Guard Dog alerts on this in custom mode too,
+          but nothing RENEWS it - renewal is a manual re-upload, and 8446 stops
+          enrolling devices when it lapses.
+
+    # Native external_db is a supported upstream path, so this is no longer a
+    # deviation - but a console redeploy can still reset it, and the failure is silent.
+    - name: Database - CoreConfig still points at the managed server
+      ansible.builtin.slurp:
+        src: /opt/tak/CoreConfig.xml
+      register: core_raw
+
+    - name: Database - assert the JDBC target
+      ansible.builtin.assert:
+        that: (core_raw.content | b64decode) is search(pg_host ~ ':' ~ (pg_port | string))
+        fail_msg: >-
+          CoreConfig no longer names {{ pg_host }}:{{ pg_port }}. A console redeploy
+          rewrites CoreConfig; TAK may now be pointed at a local database.
+
+    - name: Database - table count
+      ansible.builtin.shell: |
+        set -o pipefail
+        PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
+          -d "{{ pg_db }}" -tAX -c "select count(*) from information_schema.tables where table_schema='public'"
+      args:
+        executable: /bin/bash
+      environment:
+        PGPW: "{{ pg_app_password }}"
+      register: schema_tables
+      changed_when: false
+      no_log: true
+
+    - name: Database - assert the schema is still populated
+      ansible.builtin.assert:
+        that: schema_tables.stdout | trim | int > 40
+        fail_msg: >-
+          The cot database has {{ schema_tables.stdout | trim }} public tables.
+          In external_db mode NOTHING re-runs SchemaManager on a TAK restart, so a
+          half-applied upgrade stays half-applied and silent.
+
+    # Expected PRESENT in the basic build - the inverse of the cluster register's D8.
+    - name: Guard Dog - installed
+      ansible.builtin.stat:
+        path: /opt/tak-guarddog
+      register: guarddog_dir
+
+    - name: Guard Dog - assert it is there
+      ansible.builtin.assert:
+        that: guarddog_dir.stat.isdir | default(false)
+        fail_msg: >-
+          Guard Dog is missing. In this build it is the monitoring, the restart-loop
+          discipline, the boot sequencer and the certificate-expiry alerting.
+
+    - name: infra-TAK - pinned version
+      # The live copy belongs to takwerx; git refuses another owner's repo without this.
+      ansible.builtin.command: git -c safe.directory='*' -C {{ infratak_console_dir }} describe --tags
+      register: infratak_tag
+      changed_when: false
+
+    - name: infra-TAK - assert the pin
+      ansible.builtin.assert:
+        that: infratak_tag.stdout | trim == infratak_version
+        fail_msg: >-
+          infra-TAK is at {{ infratak_tag.stdout | trim }}, pinned at
+          {{ infratak_version }}. Never let the console's Update Now move a life-safety
+          system silently - snapshot, read the release notes, then raise the pin here.
+
+    - name: Disk - /var/lib/docker is still on the data disk
+      ansible.builtin.command: findmnt -n --target /var/lib/docker -o SOURCE
+      register: docker_mount
+      changed_when: false
+
+    - name: Disk - assert it is not the OS disk
+      ansible.builtin.assert:
+        that: "'/dev/sda' not in docker_mount.stdout and '/dev/root' not in docker_mount.stdout"
+        fail_msg: >-
+          /var/lib/docker resolves to {{ docker_mount.stdout }}. Filling the OS disk
+          takes TAK down with it.
+
+    # Forced tunnelling makes this a real failure mode rather than a tidiness check: the
+    # host's route to its own bridge beats the 0.0.0.0/0 route, so an on-prem prefix that
+    # collides with a Docker network is unreachable FROM THIS HOST and nothing says so. The
+    # symptom is "that one system is down", discovered weeks later.
+    #
+    # Overlap, not containment - a Docker /16 can swallow an on-prem /24 or sit inside a
+    # larger one. Done in python because ipaddress.overlaps() is exact, and because the filter
+    # alternatives differ on argument order between collection versions, which is not a thing
+    # to be subtly wrong about in a check nobody reads until the day it fires.
+    - name: Network - Docker bridges against on-prem space
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import ipaddress, json, subprocess, sys
+            ids = subprocess.run(['docker', 'network', 'ls', '-q'],
+                                 capture_output=True, text=True).stdout.split()
+            nets = []
+            if ids:
+                out = subprocess.run(['docker', 'network', 'inspect'] + ids,
+                                     capture_output=True, text=True).stdout
+                for n in json.loads(out or '[]'):
+                    for cfg in (n.get('IPAM') or {}).get('Config') or []:
+                        if cfg.get('Subnet'):
+                            nets.append((n.get('Name', '?'), cfg['Subnet']))
+            print('docker networks: ' + ', '.join(f'{n}={s}' for n, s in nets))
+            onprem = [p for p in sys.argv[1].split() if p]
+            bad = [(o, n, s) for o in onprem for n, s in nets
+                   if ipaddress.ip_network(o).overlaps(ipaddress.ip_network(s))]
+            for o, n, s in bad:
+                print(f'OVERLAP: docker network {n} ({s}) vs on-prem {o}')
+            sys.exit(1 if bad else 0)
+          - "{{ onprem_prefixes | join(' ') }}"
+      register: overlap_check
+      changed_when: false
+      failed_when: false
+
+    - name: Network - report the bridges
+      ansible.builtin.debug:
+        msg: "{{ overlap_check.stdout_lines | default([]) }}"
+
+    - name: Network - assert nothing overlaps
+      ansible.builtin.assert:
+        that: overlap_check.rc == 0
+        fail_msg: >-
+          {{ overlap_check.stdout | trim }}. Everything in that on-prem prefix is unreachable
+          from this host and will stay that way silently - the bridge route beats the
+          0.0.0.0/0 forced-tunnel route. Fix default-address-pools in /etc/docker/daemon.json,
+          then RECREATE the affected networks: changing daemon.json does not move a bridge
+          that already exists.
+      when: onprem_prefixes | length > 0
+
+    - name: Network - say so when the check was skipped
+      ansible.builtin.debug:
+        msg: >-
+          onprem_prefixes is empty, so the Docker/on-prem overlap comparison did NOT run - the
+          bridges above were listed but compared against nothing. Under forced tunnelling this
+          is the check that catches a silent outage; fill it in from IPAM.
+      when: onprem_prefixes | length == 0
+
+    - name: Retention - a policy is configured
+      ansible.builtin.shell: |
+        set -o pipefail
+        PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
+          -d "{{ pg_db }}" -tAX -c "select count(*) from information_schema.tables where table_name = 'retention_policy'"
+      args:
+        executable: /bin/bash
+      environment:
+        PGPW: "{{ pg_app_password }}"
+      register: retention_table
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Retention - report rather than fail
+      ansible.builtin.debug:
+        msg: >-
+          Retention table present: {{ (retention_table.stdout | default('0') | trim) != '0' }}.
+          the existing TAK Server ran with retention off entirely - confirm the periods with your records owner before
+          trusting this, and prove deletion with Guard Dog -> Diagnose -> Run Retention Now.

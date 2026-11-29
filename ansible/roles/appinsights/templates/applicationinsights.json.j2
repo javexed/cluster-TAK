@@ -1,0 +1,24 @@
+{
+  "connectionString": "${APPLICATIONINSIGHTS_CONNECTION_STRING}",
+  "role": {
+    "name": "{{ appinsights_role_name }}",
+    "instance": "{{ inventory_hostname }}"
+  },
+  "sampling": {
+    "percentage": {{ appinsights_sampling_percentage }}
+  },
+  "instrumentation": {
+    "logging": { "level": "{{ appinsights_log_level }}" },
+    "jdbc": { "enabled": true },
+    "micrometer": { "enabled": true }
+  },
+  "preview": {
+    "captureControllerSpans": false,
+    "liveMetrics": { "enabled": true }
+  },
+  "selfDiagnostics": {
+    "destination": "file",
+    "level": "WARN",
+    "file": { "path": "{{ appinsights_dir }}/applicationinsights.log" }
+  }
+}

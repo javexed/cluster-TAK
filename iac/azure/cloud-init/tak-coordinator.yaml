@@ -1,0 +1,90 @@
+#cloud-config
+# TAK cluster coordinator. Control plane only - no client-facing ports, no TAK,
+# no Docker. It holds the one SSH key that can reach the three TAK hosts, runs
+# the Ansible that builds and upgrades them, and executes restart-on-heal for a
+# node that has been segmented out of the Ignite grid.
+package_update: true
+packages:
+  - ansible-core
+  - git
+  - jq
+  - postgresql-client
+  - python3-psycopg2
+  - openssh-client
+
+write_files:
+  - path: /etc/tak-cluster.env
+    permissions: '0644'
+    content: |
+      # Written by Bicep. Read by bootstrap.sh, the inventory generator and tak-heal.
+      CLUSTER_HOSTS="__ALL_IPS__"
+      CLUSTER_PRIMARY=__PRIMARY_IP__
+      KEYVAULT_NAME=__VAULT_NAME__
+      KEYVAULT_SECRET=tak-cluster-ssh-key
+      PG_HOST=__PG_HOST__
+      CERTSTORE_ACCOUNT=__CERTSTORE_ACCOUNT__
+      ADMIN_USER=__ADMIN_USER__
+      SSH_KEY=/root/.ssh/id_ed25519_takcluster
+
+  - path: /usr/local/sbin/tak-fetch-cluster-key
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Fetch the cluster SSH private key from Key Vault using this VM's managed
+      # identity. Retries: the role assignment can land after first boot.
+      #
+      # This is the only machine in the deployment that ever holds this key.
+      set -euo pipefail
+      . /etc/tak-cluster.env
+      KEYFILE="${SSH_KEY:-/root/.ssh/id_ed25519_takcluster}"
+      [ -s "$KEYFILE" ] && { echo "cluster key already present"; exit 0; }
+      [ -n "${KEYVAULT_NAME:-}" ] || { echo "no KEYVAULT_NAME set"; exit 1; }
+
+      TOKEN=$(curl -sf -H Metadata:true --max-time 10 \
+        "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net" \
+        | jq -r .access_token)
+      [ -n "$TOKEN" ] && [ "$TOKEN" != null ] || { echo "no managed-identity token"; exit 1; }
+
+      mkdir -p /root/.ssh && chmod 700 /root/.ssh
+      umask 077
+      curl -sf --max-time 20 -H "Authorization: Bearer $TOKEN" \
+        "https://${KEYVAULT_NAME}.vault.azure.net/secrets/${KEYVAULT_SECRET}?api-version=7.4" \
+        | jq -r .value > "$KEYFILE"
+
+      [ -s "$KEYFILE" ] || { rm -f "$KEYFILE"; echo "empty secret"; exit 1; }
+      grep -q 'PRIVATE KEY' "$KEYFILE" || { rm -f "$KEYFILE"; echo "not a private key"; exit 1; }
+      chmod 600 "$KEYFILE"
+      echo "cluster key written to $KEYFILE"
+
+  - path: /etc/systemd/system/tak-cluster-key.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=Fetch the TAK cluster SSH key from Key Vault
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/tak-fetch-cluster-key
+      Restart=on-failure
+      RestartSec=30
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/ssh/ssh_config.d/10-tak-cluster.conf
+    permissions: '0644'
+    content: |
+      Host 10.* tak-host-*
+        User __ADMIN_USER__
+        IdentityFile /root/.ssh/id_ed25519_takcluster
+        IdentitiesOnly yes
+        StrictHostKeyChecking accept-new
+        ServerAliveInterval 30
+
+runcmd:
+  - [ systemctl, daemon-reload ]
+  - [ systemctl, enable, --now, tak-cluster-key.service ]
+  - mkdir -p /opt/tak-cluster /var/log/tak-cluster

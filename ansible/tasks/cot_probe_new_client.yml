@@ -1,0 +1,25 @@
+---
+# Can a client that is not already connected get in? Separate from continuity, because
+# with LDAP wired on these two can diverge: existing sessions may ride out an identity
+# outage while new connections are refused.
+
+- name: Attempt a fresh authenticated connection
+  ansible.builtin.command: /usr/local/sbin/tak-coherence --probe-connect --fresh
+  become: true
+  register: fresh
+  changed_when: false
+  failed_when: false
+  when: cot_probe_available | default(false) | bool
+
+- name: Record the outcome
+  ansible.builtin.debug:
+    msg: >-
+      {{ scenario }}: new connection
+      {{ 'SUCCEEDED' if (fresh.rc | default(1)) == 0 else 'REFUSED' }}
+      {{ '(expectation: ' ~ expect_failure ~ ')' if expect_failure is defined else '' }}
+  when: cot_probe_available | default(false) | bool
+
+- name: Note the gap
+  ansible.builtin.debug:
+    msg: "{{ scenario }}: not tested - no probe available."
+  when: not (cot_probe_available | default(false) | bool)

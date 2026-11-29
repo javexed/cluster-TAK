@@ -1,0 +1,236 @@
+---
+# Verify what Bicep left behind.
+#
+# The overlay checks run only when cluster_mode is true. In the basic single-box build
+# there is no overlay to be wrong - but the data disk, the install order and egress all
+# still are, so those checks are unconditional.
+
+- name: Collect overlay state
+  when: cluster_mode | bool
+  block:
+    - name: Read the VXLAN forwarding database
+      ansible.builtin.command: bridge fdb show dev vxlan-tak
+      register: fdb
+      changed_when: false
+
+    - name: Read bridge multicast snooping
+      ansible.builtin.slurp:
+        src: /sys/class/net/br-tak/bridge/multicast_snooping
+      register: snooping
+
+    - name: Read interface MTUs
+      ansible.builtin.command: "cat /sys/class/net/{{ item }}/mtu"
+      register: mtus
+      changed_when: false
+      loop: [ vxlan-tak, br-tak ]
+  rescue:
+    - name: Overlay is not present
+      ansible.builtin.fail:
+        msg: >-
+          The VXLAN overlay is missing on {{ inventory_hostname }}. cloud-init should
+          have created it. Check `systemctl status tak-overlay` and
+          `journalctl -u tak-overlay` before going any further.
+
+- name: Overlay service is running
+  ansible.builtin.systemd:
+    name: tak-overlay
+  register: overlay_svc
+  changed_when: false
+  when: cluster_mode | bool
+
+- name: Assert the overlay unit is active
+  ansible.builtin.assert:
+    that: overlay_svc.status.ActiveState == 'active'
+    fail_msg: "tak-overlay is {{ overlay_svc.status.ActiveState }}, expected active."
+  when: cluster_mode | bool
+
+- name: Assert every peer has a head-end replication entry
+  ansible.builtin.assert:
+    that: fdb.stdout is search('00:00:00:00:00:00.*dst ' ~ (item | regex_escape))
+    fail_msg: >-
+      No FDB entry for peer {{ item }}. Multicast will not reach it, so Ignite
+      discovery cannot form a grid. Check PEER_IPS in /etc/tak-overlay.env.
+  loop: "{{ overlay_peers }}"
+  when: cluster_mode | bool
+
+- name: Assert multicast snooping is off
+  ansible.builtin.assert:
+    that: (snooping.content | b64decode | trim) == '0'
+    fail_msg: >-
+      br-tak has multicast snooping enabled and there is no IGMP querier on this
+      segment, so multicast will be dropped rather than flooded.
+  when: cluster_mode | bool
+
+- name: Assert the overlay MTU
+  ansible.builtin.assert:
+    that: item.stdout | int == overlay_mtu
+    fail_msg: >-
+      MTU on {{ item.item }} is {{ item.stdout }}, expected {{ overlay_mtu }}. An MTU
+      mismatch shows up as large messages failing while small ones work - do not
+      continue with this unresolved.
+  loop: "{{ mtus.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: cluster_mode | bool
+
+# By what the disk IS, not what the kernel called it. Azure does not keep SCSI names stable
+# across boots: the data disk is formatted whole and can enumerate as /dev/sda, while the OS
+# disk is always partitioned (sda1, sdb1, ...). A name-based check fails a correct build.
+- name: Read the filesystem under /var/lib/docker and under /
+  ansible.builtin.command: "findmnt -n -o SOURCE,TARGET --target {{ item }}"
+  register: mounts
+  changed_when: false
+  loop: [ /var/lib/docker, / ]
+
+- name: Assert /var/lib/docker is its own filesystem, not the root disk
+  ansible.builtin.assert:
+    that:
+      - (mounts.results[0].stdout.split() | last) == "/var/lib/docker"
+      - (mounts.results[0].stdout.split() | first) != (mounts.results[1].stdout.split() | first)
+    fail_msg: >-
+      /var/lib/docker is not mounted from the data disk - it sits on
+      {{ mounts.results[0].stdout }}, the same filesystem as /. cloud-init should have
+      mounted the data disk there before Docker existed. Run
+      /usr/local/sbin/tak-prepare-data-disk, and check its output in
+      /var/log/cloud-init-output.log.
+
+# On Azure the data disk has a stable name: LUN 0 on the data-disk SCSI controller.
+- name: Resolve the Azure data disk
+  ansible.builtin.command: readlink -f /dev/disk/azure/scsi1/lun0
+  register: azure_lun0
+  changed_when: false
+  failed_when: false
+  when: platform == "azure"
+
+- name: Assert /var/lib/docker is on the Azure data disk
+  ansible.builtin.assert:
+    that: (mounts.results[0].stdout.split() | first) == azure_lun0.stdout
+    fail_msg: >-
+      /var/lib/docker is mounted from {{ mounts.results[0].stdout.split() | first }}, but
+      the data disk (LUN 0) is {{ azure_lun0.stdout | default("missing", true) }}.
+  when: platform == "azure"
+
+# Still worth asserting in the basic build: detect_server_ip() falls back to the first
+# address hostname -I returns, so ANY extra bridge created before install can become
+# server_ip and the console certificate CN.
+- name: Assert the Docker overlay network does NOT exist yet
+  ansible.builtin.command: "docker network inspect {{ docker_network_name }}"
+  register: docker_net
+  changed_when: false
+  failed_when: false
+
+- name: Fail if the Docker network was created too early
+  ansible.builtin.assert:
+    that: docker_net.rc != 0
+    fail_msg: >-
+      The '{{ docker_network_name }}' Docker network already exists. infra-TAK's
+      detect_server_ip() falls back to the first address `hostname -I` returns, so
+      br-tak's gateway address can end up as server_ip and in the console
+      certificate CN. Remove the network, install infra-TAK, then recreate it.
+  when: not infratak_installed | default(false)
+
+# What start.sh pulls from. registry-1.docker.io answers an anonymous request with 401,
+# which still proves the route and the TLS path.
+- name: Verify outbound internet
+  ansible.builtin.uri:
+    url: "{{ item }}"
+    method: HEAD
+    status_code: [ 200, 301, 302, 401 ]
+    timeout: 15
+  loop:
+    - https://github.com
+    - https://download.docker.com
+    - https://registry-1.docker.io/v2/
+  when: preflight_check_egress | bool
+
+# cloud-init seeds the address pools before Docker exists, because Docker's defaults
+# (172.17.0.0/16 onward) can silently shadow on-prem ranges. infra-TAK's daemon.json
+# writer merges rather than replaces, so the pools must be there before start.sh runs.
+- name: Read the Docker daemon config cloud-init seeded
+  ansible.builtin.slurp:
+    src: /etc/docker/daemon.json
+  register: daemon_json
+  failed_when: false
+
+- name: Assert the Docker address pools are seeded
+  ansible.builtin.assert:
+    that:
+      - daemon_json.content is defined
+      - (daemon_json.content | b64decode) is search(docker_pool_base | regex_escape)
+    fail_msg: >-
+      /etc/docker/daemon.json is missing or does not carry {{ docker_pool_base }}.
+      cloud-init should have written it. Fix it before installing infra-TAK - once
+      Docker has created networks on its default ranges they have to be torn down.
+
+# --- the database and the certificate store ------------------------------------
+# Until the privatelink records exist the endpoint names can be pinned in /etc/hosts.
+# An empty private_endpoint_hosts REMOVES the block rather than leaving it, so the pins
+# cannot quietly outlive the DNS records they stand in for.
+- name: Pin private endpoint names in /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} private endpoints - managed by ansible preflight"
+    block: |
+      {% for name, ip in private_endpoint_hosts.items() %}
+      {{ ip }}  {{ name }}
+      {% endfor %}
+    state: "{{ 'present' if private_endpoint_hosts else 'absent' }}"
+
+- name: Assert pg_host is set
+  ansible.builtin.assert:
+    that: pg_host | length > 0
+    fail_msg: >-
+      pg_host is empty. Set it in 90-site.yml: the postgresFqdn output on Azure, the
+      database VM's address on Proxmox.
+
+- name: List the endpoints the build depends on
+  ansible.builtin.set_fact:
+    preflight_endpoints: >-
+      {{ ([] if local_database | bool else [{'name': pg_host, 'port': pg_port | int}])
+         + ([{'name': certstore_account ~ '.file.core.windows.net', 'port': 445}]
+            if platform == 'azure' and certstore_account | length > 0 else []) }}
+
+- name: Resolve each endpoint
+  ansible.builtin.command: "getent hosts {{ item.name }}"
+  register: endpoint_dns
+  changed_when: false
+  failed_when: false
+  loop: "{{ preflight_endpoints }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# A private endpoint name with no privatelink record falls through to public DNS and
+# resolves to a public address that refuses the connection - the classic symptom is a
+# timeout that looks like a firewall problem.
+- name: Assert each endpoint resolves to a private address
+  ansible.builtin.assert:
+    that: item.stdout is match('^(10|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.')
+    fail_msg: >-
+      {{ item.item.name }} resolves to '{{ item.stdout | default('', true) | split | first | default('nothing') }}',
+      not a private address. Either request the privatelink DNS record or pin the
+      name in private_endpoint_hosts, using the address deploy.sh printed.
+  loop: "{{ endpoint_dns.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+
+- name: Assert each endpoint answers on its port
+  ansible.builtin.wait_for:
+    host: "{{ item.name }}"
+    port: "{{ item.port }}"
+    timeout: 10
+    msg: >-
+      {{ item.name }}:{{ item.port }} did not answer within 10 s, though it resolves
+      privately. A private endpoint drops traffic silently when the service behind it is
+      not running - a stopped server, or one restarting after a tier change - or when the
+      endpoint connection is not Approved. Check those before the network: an NSG on the
+      endpoint subnet, or a route.
+  loop: "{{ preflight_endpoints }}"
+  loop_control:
+    label: "{{ item.name }}:{{ item.port }}"
+
+# A warning, not a failure: infra-TAK installs without them, and the takserver role
+# refuses on its own if they are still missing by then.
+- name: Check for the TAK Server files from tak.gov
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/check_tak_bundle.yml"
+  vars:
+    bundle_check_fatal: false

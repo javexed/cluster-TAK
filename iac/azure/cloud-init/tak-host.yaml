@@ -1,0 +1,119 @@
+#cloud-config
+# infra-TAK cluster host. Lays down the VXLAN overlay and Docker prerequisites.
+# infra-TAK is installed by the coordinator over SSH - nothing is cloned here by hand.
+package_update: true
+packages:
+  - bridge-utils
+  - xfsprogs
+  - cifs-utils
+  - jq
+  - nftables
+
+write_files:
+  - path: /etc/tak-overlay.env
+    permissions: '0644'
+    content: |
+      VXLAN_ID=__VXLAN_ID__
+      VXLAN_DEV=vxlan-tak
+      BRIDGE_DEV=br-tak
+      SELF_IP=__SELF_IP__
+      PEER_IPS="__PEER_IPS__"
+      OVERLAY_MTU=1450
+
+  - path: /usr/local/sbin/tak-overlay-up
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Idempotent VXLAN overlay in unicast mode. BUM traffic is replicated to each
+      # peer as ordinary UDP, so Azure never has to carry multicast.
+      set -euo pipefail
+      . /etc/tak-overlay.env
+
+      ip link show "$BRIDGE_DEV" >/dev/null 2>&1 || ip link add "$BRIDGE_DEV" type bridge
+      ip link set "$BRIDGE_DEV" mtu "$OVERLAY_MTU" up
+
+      if ! ip link show "$VXLAN_DEV" >/dev/null 2>&1; then
+        ip link add "$VXLAN_DEV" type vxlan id "$VXLAN_ID" dstport 4789 local "$SELF_IP" nolearning
+      fi
+      ip link set "$VXLAN_DEV" mtu "$OVERLAY_MTU" up
+      ip link set "$VXLAN_DEV" master "$BRIDGE_DEV"
+
+      # Head-end replication: one all-zeros FDB entry per peer.
+      for peer in $PEER_IPS; do
+        bridge fdb append 00:00:00:00:00:00 dev "$VXLAN_DEV" dst "$peer" 2>/dev/null || true
+      done
+
+      # No IGMP querier exists on this segment, so flood multicast rather than snoop it.
+      echo 0 > "/sys/class/net/$BRIDGE_DEV/bridge/multicast_snooping"
+      echo "overlay up: $VXLAN_DEV on $BRIDGE_DEV, peers: $PEER_IPS"
+
+
+  - path: /usr/local/sbin/tak-prepare-data-disk
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      # Put /var/lib/docker on the Premium SSD v2 data disk, BEFORE Docker is installed.
+      # Images, container layers and TAK logs all land there; the OS disk is 128 GB.
+      set -euo pipefail
+      DEV=/dev/disk/azure/scsi1/lun0
+      MNT=/var/lib/docker
+
+      [ -e "$DEV" ] || { echo "no data disk at $DEV"; exit 0; }
+      if findmnt -n "$MNT" >/dev/null 2>&1; then echo "$MNT already mounted"; exit 0; fi
+
+      if ! blkid "$DEV" >/dev/null 2>&1; then
+        mkfs.xfs -f "$DEV"
+      fi
+      UUID=$(blkid -s UUID -o value "$DEV")
+      mkdir -p "$MNT"
+      grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
+      mount -a
+      echo "data disk mounted at $MNT"
+
+
+  - path: /etc/tak-cluster.env
+    permissions: '0644'
+    content: |
+      # Written by Bicep, read by the coordinator's Ansible run. This host holds no
+      # credentials for its peers: the only key that reaches it is the coordinator's
+      # PUBLIC half, in /root/.ssh/authorized_keys. Compromising this host gives an
+      # attacker nothing with which to reach the other two.
+      CLUSTER_HOSTS="__ALL_IPS__"
+      CLUSTER_SELF=__SELF_IP__
+      CLUSTER_PRIMARY=__PRIMARY_IP__
+      COORDINATOR_IP=__COORDINATOR_IP__
+      PG_HOST=__PG_HOST__
+      CERTSTORE_ACCOUNT=__CERTSTORE_ACCOUNT__
+      DOCKER_IP_RANGE=__DOCKER_IP_RANGE__
+
+  - path: /etc/systemd/system/tak-overlay.service
+    permissions: '0644'
+    content: |
+      [Unit]
+      Description=TAK cluster VXLAN overlay
+      After=network-online.target
+      Wants=network-online.target
+      Before=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/tak-overlay-up
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/sysctl.d/99-tak-overlay.conf
+    permissions: '0644'
+    content: |
+      net.bridge.bridge-nf-call-iptables = 0
+      net.bridge.bridge-nf-call-ip6tables = 0
+      net.ipv4.ip_forward = 1
+
+runcmd:
+  - [ /usr/local/sbin/tak-prepare-data-disk ]
+  - [ systemctl, daemon-reload ]
+  - [ systemctl, enable, --now, tak-overlay.service ]
+  - [ sysctl, --system ]
+  - mkdir -p /mnt/takcerts /etc/smbcredentials
+  - chmod 700 /etc/smbcredentials
