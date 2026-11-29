@@ -193,8 +193,11 @@
          + ([{'name': certstore_account ~ '.file.core.windows.net', 'port': 445}]
             if platform == 'azure' and certstore_account | length > 0 else []) }}
 
+# ahostsv4, not hosts: for an address literal (pg_host on Proxmox is an IP) `hosts` does
+# a reverse lookup and returns nothing without a PTR record, while ahostsv4 returns the
+# address itself. For a name it returns IPv4 only, which is what the check below matches.
 - name: Resolve each endpoint
-  ansible.builtin.command: "getent hosts {{ item.name }}"
+  ansible.builtin.command: "getent ahostsv4 {{ item.name }}"
   register: endpoint_dns
   changed_when: false
   failed_when: false
