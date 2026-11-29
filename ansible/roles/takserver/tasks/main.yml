@@ -89,6 +89,25 @@
     - takserver_provision_db | bool
     - not (provision.json.success | default(false))
 
+# TAK 5.8 dropped CREATE EXTENSION from its migrations (it moved to db-utils/setup.sql,
+# which only a local install runs). infra-TAK's provision step makes up for that, but only
+# when it detects Azure or RDS (`if is_rds or is_azure:`). A self-hosted PostgreSQL - the
+# Proxmox database VM, or local_database - gets nothing, and SchemaManager then dies at V7
+# with "function addgeometrycolumn does not exist". Same list as setup.sql and infra-TAK:
+# postgis and pgcrypto, not fuzzystrmatch / postgis_topology, which TAK drops anyway.
+- name: Create the extensions TAK's schema needs on a self-hosted database
+  become: true
+  become_user: postgres
+  delegate_to: "{{ groups['tak_db'][0] if (groups['tak_db'] | default([])) else inventory_hostname }}"
+  community.postgresql.postgresql_ext:
+    name: "{{ item }}"
+    db: "{{ pg_db }}"
+    state: present
+  loop: [ postgis, pgcrypto ]
+  when:
+    - takserver_provision_db | bool
+    - platform == 'proxmox' or local_database | bool
+
 - name: Test the database connection
   ansible.builtin.uri:
     url: "{{ console_url }}/api/takserver/external-db/test-connection"
