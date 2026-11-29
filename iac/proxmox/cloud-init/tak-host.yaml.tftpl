@@ -38,14 +38,49 @@ write_files:
       #
       # by-path rather than /dev/sdb: the kernel does not promise naming order, and
       # scsi1 on the Proxmox side is always this path.
+      #
+      # The data disk is found by what it IS, not what it is called: scsi1 shows up as /dev/sdb,
+      # VirtIO Block as /dev/vdb, SATA as /dev/sdb again but in a different order. It is the one
+      # whole disk that is not the disk / lives on, has no partitions and is not mounted. More
+      # than one such disk is refused rather than guessed at.
+      # (No brace-style shell expansions in here: this file is an OpenTofu template.)
       set -euo pipefail
-      DEV=/dev/disk/by-path/pci-0000:00:05.0-scsi-0:0:0:1
-      [ -e "$DEV" ] || DEV=/dev/sdb
       MNT=/var/lib/docker
 
-      [ -e "$DEV" ] || { echo "no data disk found"; exit 0; }
       if findmnt -n "$MNT" >/dev/null 2>&1; then echo "$MNT already mounted"; exit 0; fi
 
+      # The whole disk under /, walking up through partitions, LVM or crypt layers.
+      # sed: btrfs reports a subvolume as /dev/x[/@].
+      ROOT_DISK=$(lsblk -no PKNAME "$(findmnt -n -o SOURCE / | sed 's/\[.*//')" | head -n1)
+      while [ -n "$ROOT_DISK" ] && [ "$(lsblk -dno TYPE "/dev/$ROOT_DISK")" != "disk" ]; do
+        ROOT_DISK=$(lsblk -no PKNAME "/dev/$ROOT_DISK" | head -n1)
+      done
+
+      # -e 1,7,11: skip ram, loop and the cloud-init CD-ROM.
+      CANDIDATES=$(lsblk -dno NAME,TYPE -e 1,7,11 | while read -r name type; do
+        [ "$type" = "disk" ] || continue
+        case "$name" in zram*|fd*|sr*) continue ;; esac              # swap, floppy, CD
+        [ "$(lsblk -dbno SIZE "/dev/$name")" -gt 0 ] || continue               # empty slot
+        [ "$name" = "$ROOT_DISK" ] && continue
+        [ "$(lsblk -no NAME "/dev/$name" | wc -l)" -eq 1 ] || continue           # partitioned
+        [ -z "$(lsblk -no MOUNTPOINT "/dev/$name" | tr -d '[:space:]')" ] || continue  # in use
+        echo "/dev/$name"
+      done)
+      COUNT=$(printf '%s' "$CANDIDATES" | grep -c . || true)
+
+      if [ "$COUNT" -eq 0 ]; then
+        echo "no data disk found - $MNT stays on the OS disk, and preflight will refuse it"
+        exit 0
+      fi
+      if [ "$COUNT" -gt 1 ]; then
+        echo "more than one candidate data disk, refusing to guess:" $CANDIDATES
+        exit 1
+      fi
+      DEV=$CANDIDATES
+      echo "data disk is $DEV"
+
+      # Only ever format a disk with nothing on it. A disk that already carries a filesystem
+      # (a re-run, or a reattached disk) is mounted as it is.
       if ! blkid "$DEV" >/dev/null 2>&1; then
         mkfs.xfs -f "$DEV"
       fi
@@ -53,7 +88,7 @@ write_files:
       mkdir -p "$MNT"
       grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
       mount -a
-      echo "data disk mounted at $MNT"
+      echo "data disk $DEV mounted at $MNT"
 
   - path: /etc/docker/daemon.json
     permissions: '0644'
