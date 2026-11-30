@@ -39,6 +39,21 @@ for c in tofu terraform; do command -v "$c" >/dev/null 2>&1 && { TOFU="$c"; brea
 say "TAK on Proxmox - variable builder"
 if [[ -n "$TOFU" ]]; then good "Found $TOFU."; else warn "Neither tofu nor terraform is on PATH."; fi
 
+server_ip_help() {
+  note "infra-TAK puts this address in the TAK connection links and profiles, the console"
+  note "certificate and TAK Server's own certificate. Upstream picks it on every console"
+  note "start: cloud metadata, then api.ipify.org / ifconfig.me, then the host's own address."
+  echo
+  note "upstream  - leave detection alone. Behind NAT with open internet egress (the usual"
+  note "            on-prem case) that is your site's WAN address. Right when clients reach"
+  note "            TAK through a port forward on that address."
+  note "this host - point those two lookup services at 127.0.0.1 in /etc/hosts on the TAK"
+  note "            host, so detection falls through to its LAN address ($TAK_IP). Right when"
+  note "            clients reach TAK on the LAN or over a VPN. infra-TAK itself is unchanged."
+  echo
+  note "Not sure? If no port forward points at this host, choose 'this host'."
+}
+
 say "1. Proxmox"
 ask PVE_ENDPOINT "API endpoint" "${PVE_ENDPOINT:-https://pve01.example.com:8006/}"
 ask PVE_NODE     "Node name the VMs go on" "${PVE_NODE:-}"
@@ -62,6 +77,13 @@ ask NETMASK "Prefix length" "${NETMASK:-24}"
 ask DNS1    "First resolver" "${DNS1:-}"
 ask DNS2    "Second resolver (blank for none)" "${DNS2:-}"
 ask SEARCH  "Search domain" "${SEARCH:-example.com}"
+
+SIP_UPSTREAM="upstream - whatever infra-TAK detects (its default)"
+SIP_LOCAL="this host - its LAN address, $TAK_IP"
+[[ "${SERVER_IP_MODE:-upstream}" == local ]] && SERVER_IP_CHOICE="$SIP_LOCAL" || SERVER_IP_CHOICE="$SIP_UPSTREAM"
+ask_explained SERVER_IP_CHOICE "Which address should infra-TAK advertise to TAK clients?" server_ip_help \
+  "$SIP_UPSTREAM" "$SIP_LOCAL"
+[[ "$SERVER_IP_CHOICE" == "$SIP_LOCAL" ]] && SERVER_IP_MODE=local || SERVER_IP_MODE=upstream
 
 say "3. Access"
 ask ADMIN_USER "Admin username on both VMs" "${ADMIN_USER:-takadmin}"
@@ -118,6 +140,7 @@ PG_CORES='$PG_CORES'
 PG_MEM='$PG_MEM'
 PG_DATA='$PG_DATA'
 DOCKER_POOL='$DOCKER_POOL'
+SERVER_IP_MODE='$SERVER_IP_MODE'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -171,6 +194,12 @@ if [[ -n "$TOFU" ]]; then
   if "$TOFU" fmt -check "$OUT" >/dev/null 2>&1 || "$TOFU" fmt "$OUT" >/dev/null 2>&1; then
     good "Formatted."
   fi
+fi
+
+if [[ "$SERVER_IP_MODE" == local ]]; then
+  set_site_var infratak_block_ip_echo true
+else
+  set_site_var infratak_block_ip_echo false
 fi
 
 say "Still needed before you apply"

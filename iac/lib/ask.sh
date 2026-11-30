@@ -193,3 +193,21 @@ set_ansible_platform() {
     good "ansible/inventory/group_vars/all/90-site.yml: platform: $p"
   fi
 }
+
+# set_site_var KEY VALUE
+#
+# Set one top-level key in 90-site.yml: replace the line, uncomment a commented-out
+# example of it, or append it. Seeds the file from the example first, as
+# set_ansible_platform does.
+set_site_var() {
+  local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  local k="$1" v="$2" f="$root/ansible/inventory/group_vars/all/90-site.yml"
+  [[ -f "$f" || ! -f "$f.example" ]] || cp -- "$f.example" "$f"
+  [[ -f "$f" ]] || { warn "No 90-site.yml to write $k to."; return 0; }
+  if grep -qE "^#? ?$k:" "$f"; then
+    sed -i -E "0,/^#? ?$k:.*/s//$k: $v/" "$f"
+  else
+    printf '\n%s: %s\n' "$k" "$v" >> "$f"
+  fi
+  good "ansible/inventory/group_vars/all/90-site.yml: $k: $v"
+}

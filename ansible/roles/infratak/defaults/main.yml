@@ -1,7 +1,5 @@
 ---
 infratak_unattended: true
 infratak_console_wait_seconds: 300
-# Point the public-IP echo services infra-TAK uses at loopback so server_ip stays the
-# private address. Only turn this off for a box that genuinely serves clients on a public
-# address it does not own (a NAT with port forwarding) - then set infratak_server_ip to it.
-infratak_block_ip_echo: true
+# Off = upstream behaviour. Documented in inventory/group_vars/all/10-defaults.yml.
+infratak_block_ip_echo: false

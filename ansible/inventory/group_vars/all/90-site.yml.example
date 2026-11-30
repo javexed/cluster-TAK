@@ -13,6 +13,10 @@
 # azure | proxmox. configure.sh writes this for you when you pick a platform.
 platform: azure
 
+# Behind NAT (Proxmox, on-prem): keep infra-TAK from advertising the WAN address.
+# Off = upstream behaviour. See 10-defaults.yml.
+# infratak_block_ip_echo: true
+
 # --- the service name -------------------------------------------------------
 # What devices connect to, and the SAN the TAK server certificate must carry.
 # On Azure this is the Bicep takServiceFqdn output. Split horizon is normal: a

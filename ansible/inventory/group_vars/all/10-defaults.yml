@@ -34,6 +34,14 @@ console_port: 5001
 # NAT or firewall egress address - once, at startup. The infratak role pins this value
 # and marks that migration done so it never runs.
 infratak_server_ip: "{{ overlay_self_ip }}"
+
+# Off by default, so infra-TAK detects its address the way upstream does. Upstream's
+# selfheal_ip.py asks api.ipify.org / ifconfig.me on every console start, and behind NAT
+# with open egress (Proxmox, any on-prem LAN) that answer is the site's WAN address. It
+# overwrites the pin above and ends up in the console and TAK Server certificates; verify.yml
+# D11 reports it. Set this to true in 90-site.yml to point those two names at loopback
+# in /etc/hosts, which keeps server_ip private. On Azure the egress firewall already does that.
+infratak_block_ip_echo: false
 console_url: "https://{{ overlay_self_ip }}:{{ console_port }}"
 
 # v10.3.12+ applies a CSRF baseline to every state-changing /api/ call: the request must

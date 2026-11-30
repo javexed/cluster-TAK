@@ -41,7 +41,8 @@
           fqdn={{ console_settings.fqdn | default('unset') }}. Expected
           {{ overlay_self_ip }} and {{ tak_service_fqdn }}. selfheal_ip.py rewrites
           these on console start; with no public IP its detection falls back to the
-          first address `hostname -I` returns.
+          first address `hostname -I` returns. Behind NAT with open egress it picks the
+          WAN address instead - set infratak_block_ip_echo true in 90-site.yml.
 
     # TAK Server's certificate is issued once, at deploy, for whatever server_ip was
     # then. A wrong address there survives every later repin and needs a redeploy.
@@ -55,8 +56,9 @@
         that: ('IP Address:' ~ overlay_self_ip ~ ',') in (takserver_san.stdout ~ ',')
         fail_msg: >-
           takserver.pem was issued for {{ takserver_san.stdout_lines[-1] | trim }}, not
-          {{ overlay_self_ip }}. server_ip was wrong when TAK Server deployed - fix it,
-          then uninstall and redeploy TAK Server so the certificate is reissued.
+          {{ overlay_self_ip }}. server_ip was wrong when TAK Server deployed - fix it
+          (behind NAT: infratak_block_ip_echo true in 90-site.yml), then uninstall and
+          redeploy TAK Server so the certificate is reissued.
 
     # Caddy's ACME is HTTP and TLS-ALPN only, so behind a private endpoint an
     # enterprise PKI certificate is the only option. One upload serves the console and
