@@ -25,6 +25,7 @@ iac/proxmox/.terraform/
 iac/proxmox/*.tfstate
 iac/proxmox/*.tfstate.*
 iac/proxmox/terraform.tfvars
+iac/proxmox/terraform.tfvars.bak
 iac/proxmox/*.auto.tfvars
 iac/*/.configure.answers
 

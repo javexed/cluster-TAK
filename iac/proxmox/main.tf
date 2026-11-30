@@ -68,6 +68,11 @@ resource "proxmox_virtual_environment_vm" "tak" {
   vm_id     = var.tak_vm_id
   tags      = var.tags
 
+  # One VM at a time. Both import the cloud image onto the same datastore, and on a
+  # busy ZFS pool two concurrent imports made `zfs create` time out ("scsi0: unable to
+  # parse volume ID"), leaving this VM tainted. Costs about a minute and a half.
+  depends_on = [proxmox_virtual_environment_vm.pg]
+
   # The guest agent is what lets Proxmox report the VM's address and shut it down
   # cleanly. cloud-init installs qemu-guest-agent; without it, `tofu apply` waits for an
   # IP that never arrives and times out after ten minutes.
