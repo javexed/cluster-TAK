@@ -12,6 +12,8 @@
 #   --on-host     run Ansible ON the TAK host (the default when there is none here)
 #   --from-here   run Ansible here, over SSH (the default when ansible-playbook exists)
 #
+# Unattended: export ANSIBLE_VAULT_PASSWORD_FILE=<file> and name the stage; no prompt.
+#
 # Every run regenerates the inventory from the deployment outputs first, so a host that
 # came back from a deallocate with a new address is picked up rather than missed.
 #
@@ -227,7 +229,15 @@ fi
 ARGS="ansible-playbook site.yml"
 [[ "$STAGE" != "all" ]] && ARGS+=" --tags $STAGE"
 if have_vault; then
-  ARGS+=" --ask-vault-pass"
+  # Unattended: Ansible reads ANSIBLE_VAULT_PASSWORD_FILE on its own, and adding
+  # --ask-vault-pass on top would still prompt. Only here - on --on-host the file
+  # would have to exist on the TAK host, and a secret should live in one place.
+  if [[ "$WHERE" == "here" && -n "${ANSIBLE_VAULT_PASSWORD_FILE:-}" ]]; then
+    [[ -r "$ANSIBLE_VAULT_PASSWORD_FILE" ]] || { bad "ANSIBLE_VAULT_PASSWORD_FILE is set but unreadable: $ANSIBLE_VAULT_PASSWORD_FILE"; exit 1; }
+    note "Vault password from ANSIBLE_VAULT_PASSWORD_FILE."
+  else
+    ARGS+=" --ask-vault-pass"
+  fi
 elif [[ "$STAGE" != "preflight" ]]; then
   bad "Stage '$STAGE' needs the vault file - console and database passwords - and there is none."
   note "Create it first: ./provision.sh secrets"
