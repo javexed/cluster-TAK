@@ -67,6 +67,18 @@ takserver_bundle_src: "files/takserver_5.8-RELEASE105_all.deb"   # sha256 80b508
 takserver_core_src:     "files/takserver-core_5.8-RELEASE105_all.deb"
 takserver_database_src: "files/takserver-database_5.8-RELEASE105_all.deb"
 
+# The TAK release being installed, read from the package name above, and the PostgreSQL
+# major each release needs. 5.8 requires 18 (its packages depend on postgresql-18); 5.7
+# requires 15 and does not run on 18. The postgres role installs the major for the
+# release, and verify.yml checks the server it finds. A release missing here stops the
+# build in preflight: add it once its packages' PostgreSQL dependency is known.
+tak_version: >-
+  {{ ((takserver_core_src if tak_db_mode == 'two_server' else takserver_bundle_src) | basename
+      | regex_search('[_-](\d+\.\d+)-RELEASE', '\1') | default([''], true) | first) }}
+tak_pg_majors:
+  "5.7": 15
+  "5.8": 18
+
 # Uploaded alongside the package so infra-TAK reports has_verification: true.
 #
 # Upload the key AS IT COMES from tak.gov - ASCII-armored, under its own name. infra-TAK
@@ -150,7 +162,7 @@ pg_port: 5432
 
 # How the TAK database is installed. Set it in 90-site.yml (configure.sh asks).
 #
-#   external_db  (default) this repo builds PostgreSQL 18 + PostGIS on the database VM (the
+#   external_db  (default) this repo builds PostgreSQL + PostGIS on the database VM (the
 #                postgres role), or Azure builds Flexible Server, and infra-TAK connects to
 #                it: "External database" in the console.
 #   two_server   the database VM is left bare apart from SSH, and infra-TAK installs tak.gov's

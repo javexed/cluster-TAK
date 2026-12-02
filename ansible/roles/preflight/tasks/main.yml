@@ -189,6 +189,14 @@
       needs a separate database VM (not Azure, not local_database) and a single TAK host
       (cluster_mode false).
 
+- name: Assert the TAK release has a known PostgreSQL major
+  ansible.builtin.assert:
+    that: tak_version in tak_pg_majors
+    fail_msg: >-
+      Cannot tell which PostgreSQL the TAK package needs. Release read from its name:
+      "{{ tak_version }}"; known: {{ tak_pg_majors | list | join(', ') }}. Check the package
+      name, or add the release to tak_pg_majors in 10-defaults.yml.
+
 - name: Assert pg_host is set
   ansible.builtin.assert:
     that: pg_host | length > 0

@@ -80,6 +80,15 @@ installed natively against an **external** PostgreSQL 18 database. The Proxmox b
 its own database VM rather than infra-TAK's bundled `takserver_db` container precisely so
 that the install path is identical on both — one path to verify, one set of Ansible logic.
 
+The PostgreSQL major follows the TAK package: 18 for 5.8, 15 for 5.7 (`tak_pg_majors` in
+`10-defaults.yml`, read from the package's file name). On Azure, set the matching
+PostgreSQL version when you build. infra-TAK's 5.8 update does not upgrade an external
+database: it refuses to start until the server already reports 18. So moving an existing
+install from 5.7 to 5.8 is two steps — upgrade the database server to 18 in place, then
+run infra-TAK's update. Re-running `site.yml` with the new package stops rather than
+install a second, empty PostgreSQL. (In `two_server` infra-TAK owns Server One and
+migrates it itself.)
+
 The split is by layer, not by cloud. `ansible/` is shared; `platform: azure|proxmox` in
 `inventory/group_vars/all/90-site.yml` gates the only two roles that differ (`certstore`, Azure
 Files only; `postgres`, Proxmox only).

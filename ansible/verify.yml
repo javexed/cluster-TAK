@@ -155,6 +155,26 @@
           In external_db mode NOTHING re-runs SchemaManager on a TAK restart, so a
           half-applied upgrade stays half-applied and silent.
 
+    - name: Database - server version
+      ansible.builtin.shell: |
+        set -o pipefail
+        PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
+          -d "{{ pg_db }}" -tAX -c "show server_version_num"
+      args:
+        executable: /bin/bash
+      environment:
+        PGPW: "{{ verify_db_password }}"
+      register: pg_version_num
+      changed_when: false
+      no_log: true
+
+    - name: Database - assert the PostgreSQL major matches the TAK release
+      ansible.builtin.assert:
+        that: (pg_version_num.stdout | trim | int // 10000) == tak_pg_majors[tak_version] | int
+        fail_msg: >-
+          TAK {{ tak_version }} needs PostgreSQL {{ tak_pg_majors[tak_version] }}; the server
+          is {{ pg_version_num.stdout | trim | int // 10000 }}.
+
     # Expected PRESENT in the basic build - the inverse of the cluster register's D8.
     - name: Guard Dog - installed
       ansible.builtin.stat:

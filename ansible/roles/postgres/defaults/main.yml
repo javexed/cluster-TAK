@@ -2,7 +2,8 @@
 # The Proxmox database VM, or - with local_database - the TAK host itself. On Azure the
 # database is otherwise Flexible Server, and Bicep builds it.
 
-postgres_major: 18
+# Follows the TAK release (tak_pg_majors in 10-defaults.yml).
+postgres_major: "{{ tak_pg_majors[tak_version] }}"
 postgres_data_dir: /var/lib/postgresql
 
 # Who may reach 5432. The TAK host, and nothing else: this server has no business
