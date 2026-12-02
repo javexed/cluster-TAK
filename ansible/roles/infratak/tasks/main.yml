@@ -194,6 +194,11 @@
     follow_redirects: none
   no_log: true
   register: login_before
+  # The port opens before the app finishes its startup migrations, so a POST in that
+  # window gets a reset - hidden by no_log - rather than an answer. Retry until it answers.
+  retries: 12
+  delay: 5
+  until: login_before.status | default(-1) in [200, 302, 401, 403]
 
 # From the LIVE copy: the script refuses any other, because writing the stale clone's
 # auth.json would report success and change nothing the console reads.
