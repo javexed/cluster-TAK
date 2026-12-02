@@ -30,3 +30,9 @@ certstore_key: "change-me"
 tak_webadmin_password: ""
 authentik_db_password:  ""   # role password for the Authentik database
 appinsights_connection_string: ""   # Bicep output appInsightsConnectionString
+# Patroni (pg_ha: patroni): replication, pg_rewind and Patroni's REST API.
+pg_replication_password: "change-me"
+pg_rewind_password: "change-me"
+patroni_restapi_password: "change-me"
+# nuthatch on the witness (witness_monitoring): the web interface's admin login.
+nuthatch_admin_password: "change-me"

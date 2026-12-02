@@ -217,6 +217,11 @@ local_database: false
 # build needs a third machine for the third member.
 pg_ha: none
 
+# A two-database Patroni cluster's witness also runs checkd and nuthatch (monitoring
+# role): the TAK hosts and the database cluster, at https://<witness>:7780/. Its admin
+# password is nuthatch_admin_password in the vault.
+witness_monitoring: true
+
 # Hosts that reach the database besides the TAK hosts, such as the load balancers in front
 # of a Patroni cluster: HAProxy passes TCP through, so the connection arrives from them.
 postgres_extra_allowed_hosts: []

@@ -17,14 +17,16 @@
   loop_control:
     label: "{{ item.0 }} from {{ item.1 }}"
 
-# The routing in front of the cluster asks each member's API who the leader is.
-- name: Firewall - Patroni's API to the hosts routing to the leader
+# The routing in front of the cluster asks each member's API who the leader is, and the
+# witness's monitoring reads it too.
+- name: Firewall - Patroni's API to the hosts routing to the leader, and the witness
   community.general.ufw:
     rule: allow
     port: "{{ patroni_restapi_port | string }}"
     proto: tcp
     src: "{{ item }}"
-  loop: "{{ postgres_extra_allowed_hosts }}"
+  loop: "{{ postgres_extra_allowed_hosts
+            + (groups['pg_witness'] | default([]) | map('extract', hostvars, 'ansible_host') | list) }}"
 
 # etcd itself is set up by etcd.yml, from its own play in site.yml, on the database
 # members and the witness together. Patroni needs it whole before it starts.

@@ -1,0 +1,14 @@
+# Managed by Ansible (monitoring role). checkd's main config.
+cfg_dir=/etc/checkd/objects
+cfg_dir=/etc/checkd/managed
+resource_file=/etc/checkd/resource.cfg
+check_external_commands=1
+command_file=/run/checkd/checkd.cmd
+lock_file=/run/checkd/checkd.pid
+log_file=/var/lib/checkd/checkd.log
+retain_state_information=1
+state_retention_file=/var/lib/checkd/retention.dat
+temp_path=/var/lib/checkd
+# checkd answers Livestatus itself, at the socket this line names (nuthatch reads it);
+# the module path is Naemon's and is not loaded.
+broker_module=/usr/lib/naemon/naemon-livestatus/livestatus.so /run/checkd/live

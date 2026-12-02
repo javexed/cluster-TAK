@@ -1,0 +1,269 @@
+---
+# checkd and nuthatch on the witness. Watched from here, the TAK hosts and the database
+# cluster are seen from outside both - though not from outside the witness's own node.
+
+- name: Packages the build and the checks need
+  ansible.builtin.apt:
+    name: [git, ca-certificates, curl, gnupg, openssl]
+    update_cache: true
+    state: present
+
+# --- checkd ----------------------------------------------------------------------
+- name: checkd, the release binary (checksum-verified)
+  ansible.builtin.get_url:
+    url: "{{ checkd_url }}"
+    dest: /usr/local/bin/checkd
+    checksum: "sha256:{{ checkd_sha256 }}"
+    mode: '0755'
+  notify: reload checkd
+
+- name: The checkd user
+  ansible.builtin.user:
+    name: checkd
+    system: true
+    home: /var/lib/checkd
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: checkd's config directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: checkd
+    group: checkd
+    mode: '0755'
+  loop: [/etc/checkd, /etc/checkd/objects]
+
+- name: checkd's main config
+  ansible.builtin.template:
+    src: naemon.cfg.j2
+    dest: /etc/checkd/naemon.cfg
+    owner: checkd
+    group: checkd
+    mode: '0644'
+  notify: reload checkd
+
+- name: checkd's resource file
+  ansible.builtin.copy:
+    dest: /etc/checkd/resource.cfg
+    content: "$USER1$=/usr/lib/monitoring-plugins\n"
+    owner: checkd
+    group: checkd
+    mode: '0644'
+
+- name: The checks, from the inventory
+  ansible.builtin.template:
+    src: tak.cfg.j2
+    dest: /etc/checkd/objects/tak.cfg
+    owner: checkd
+    group: checkd
+    mode: '0644'
+  notify: reload checkd
+
+- name: checkd service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/checkd.service
+    mode: '0644'
+    content: |
+      # As checkd's contrib/systemd/checkd.service.
+      [Unit]
+      Description=checkd monitoring engine
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=checkd
+      Group=checkd
+      ExecStartPre=/usr/local/bin/checkd verify --quiet /etc/checkd/naemon.cfg
+      ExecStart=/usr/local/bin/checkd run /etc/checkd/naemon.cfg
+      ExecReload=/usr/local/bin/checkd verify --quiet /etc/checkd/naemon.cfg
+      ExecReload=/bin/kill -HUP $MAINPID
+      Restart=on-failure
+      RestartSec=2s
+      KillMode=mixed
+      TimeoutStopSec=30s
+      StateDirectory=checkd
+      LogsDirectory=checkd
+      RuntimeDirectory=checkd
+      RuntimeDirectoryMode=0750
+      RuntimeDirectoryPreserve=yes
+      ProtectSystem=full
+      PrivateTmp=yes
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+  register: checkd_unit
+
+# --- Node and nuthatch -------------------------------------------------------------
+- name: NodeSource's signing key
+  ansible.builtin.get_url:
+    url: https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key
+    dest: /etc/apt/keyrings/nodesource.asc
+    mode: '0644'
+
+- name: NodeSource's Node {{ nodejs_major }} repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/nodesource.list
+    content: "deb [signed-by=/etc/apt/keyrings/nodesource.asc] https://deb.nodesource.com/node_{{ nodejs_major }}.x nodistro main\n"
+    mode: '0644'
+  register: nodesource_repo
+
+- name: Node
+  ansible.builtin.apt:
+    name: nodejs
+    update_cache: "{{ nodesource_repo is changed }}"
+    state: present
+
+- name: Node is new enough (22.18 or later)
+  ansible.builtin.command: node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)'
+  changed_when: false
+
+- name: The nuthatch user, in checkd's group for the Livestatus socket
+  ansible.builtin.user:
+    name: nuthatch
+    system: true
+    home: /var/lib/nuthatch
+    create_home: false
+    shell: /usr/sbin/nologin
+    groups: checkd
+    append: true
+
+# nuthatch's Config page writes here, and checkd reads it.
+- name: The directory nuthatch's Config page writes
+  ansible.builtin.file:
+    path: /etc/checkd/managed
+    state: directory
+    owner: nuthatch
+    group: checkd
+    mode: '0775'
+
+- name: nuthatch {{ nuthatch_version }}
+  ansible.builtin.git:
+    repo: "{{ nuthatch_repo }}"
+    dest: "{{ nuthatch_dir }}"
+    version: "{{ nuthatch_version }}"
+  register: nuthatch_src
+
+- name: Build nuthatch
+  ansible.builtin.shell: |
+    set -e
+    corepack enable
+    pnpm install --frozen-lockfile
+    pnpm build
+  args:
+    chdir: "{{ nuthatch_dir }}"
+    executable: /bin/bash
+  environment:
+    COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  when: nuthatch_src is changed
+  notify: restart nuthatch
+
+- name: nuthatch's config directory
+  ansible.builtin.file:
+    path: /etc/nuthatch
+    state: directory
+    owner: root
+    group: nuthatch
+    mode: '0750'
+
+- name: nuthatch's config
+  ansible.builtin.template:
+    src: nuthatch.toml.j2
+    dest: /etc/nuthatch/nuthatch.toml
+    owner: root
+    group: nuthatch
+    mode: '0640'
+  notify: restart nuthatch
+
+# Written once. To change the password: change it in the vault, delete the file, rerun.
+- name: Is the login there
+  ansible.builtin.stat:
+    path: /etc/nuthatch/htpasswd
+  register: htpasswd_file
+
+- name: The admin login (SHA-512 crypt, as nuthatch's quick start makes it)
+  ansible.builtin.shell: |
+    set -o pipefail
+    umask 027
+    printf '%s:%s\n' "{{ nuthatch_admin_user }}" "$(printf '%s\n' "$PW" | openssl passwd -6 -stdin)" > /etc/nuthatch/htpasswd
+    chgrp nuthatch /etc/nuthatch/htpasswd
+  args:
+    executable: /bin/bash
+  environment:
+    PW: "{{ nuthatch_admin_password }}"
+  no_log: true
+  when: not htpasswd_file.stat.exists
+  notify: restart nuthatch
+
+- name: nuthatch service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/nuthatch.service
+    mode: '0644'
+    content: |
+      # As nuthatch's contrib/systemd/nuthatch.service, writing /etc/checkd/managed.
+      [Unit]
+      Description=nuthatch web interface
+      After=network-online.target checkd.service
+      Wants=network-online.target
+
+      [Service]
+      Type=simple
+      User=nuthatch
+      Group=nuthatch
+      WorkingDirectory={{ nuthatch_dir }}
+      ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning server/src/main.ts /etc/nuthatch/nuthatch.toml
+      Restart=on-failure
+      RestartSec=2s
+      StateDirectory=nuthatch
+      NoNewPrivileges=yes
+      ProtectSystem=full
+      ReadWritePaths=-/etc/checkd/managed
+      RuntimeDirectory=nuthatch
+      RuntimeDirectoryMode=0750
+      ProtectHome=yes
+      PrivateTmp=yes
+
+      [Install]
+      WantedBy=multi-user.target
+  register: nuthatch_unit
+
+- name: Firewall - nuthatch
+  community.general.ufw:
+    rule: allow
+    port: "{{ nuthatch_port | string }}"
+    proto: tcp
+    src: "{{ item }}"
+  loop: "{{ nuthatch_allowed_from if nuthatch_allowed_from else ['any'] }}"
+
+- name: checkd and nuthatch running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: "{{ checkd_unit is changed or nuthatch_unit is changed }}"
+  loop: [checkd, nuthatch]
+
+- name: Apply changed config before checking
+  ansible.builtin.meta: flush_handlers
+
+- name: nuthatch answers
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ nuthatch_port }}/"
+    validate_certs: false
+    status_code: [200, 302, 401]
+  register: nh
+  until: nh.status in [200, 302, 401]
+  retries: 30
+  delay: 3
+
+- name: The certificate fingerprint to accept in a browser
+  ansible.builtin.shell: journalctl -u nuthatch --no-pager | grep -i fingerprint | tail -1
+  register: nh_fp
+  changed_when: false
+  failed_when: false
+
+- name: Where it is
+  ansible.builtin.debug:
+    msg: "nuthatch: https://{{ ansible_host }}:{{ nuthatch_port }}/ (user {{ nuthatch_admin_user }}). {{ nh_fp.stdout | default('') }}"

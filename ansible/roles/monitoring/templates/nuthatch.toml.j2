@@ -1,0 +1,24 @@
+# Managed by Ansible (monitoring role).
+listen = "0.0.0.0:{{ nuthatch_port }}"
+web_root = "{{ nuthatch_dir }}/web/dist"
+store = "/var/lib/nuthatch/nuthatch.sqlite"
+htpasswd = "/etc/nuthatch/htpasswd"
+
+[roles]
+{% for r in ['all_hosts', 'all_services', 'all_host_commands', 'all_service_commands', 'system_commands', 'system_information', 'configuration_information', 'config_edit'] %}
+authorized_for_{{ r }} = ["{{ nuthatch_admin_user }}"]
+{% endfor %}
+
+[[backend]]
+name = "checkd"
+livestatus = "unix:/run/checkd/live"
+
+[backend.config]
+dir = "/etc/checkd/managed"
+main = "/etc/checkd/naemon.cfg"
+verify = ["/usr/local/bin/checkd", "verify", "--quiet", "{main}"]
+
+# No proxy on the witness: nuthatch serves HTTPS with a certificate it makes, naming this
+# machine; its SHA-256 fingerprint is in `journalctl -u nuthatch`.
+[tls]
+self_signed = true
