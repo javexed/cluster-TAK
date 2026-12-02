@@ -12,11 +12,14 @@
 # beats the default route. infra-TAK's own daemon.json writer merges rather than
 # overwrites, so this key survives its updates.
 hostname: ${hostname}
+# EL cloud-init sets the hostname from the FQDN (prefer_fqdn_over_hostname), and with
+# none given it picks "localhost". Name it outright so both families get the same name.
+fqdn: ${hostname}
 preserve_hostname: false
 
 users:
   - name: ${username}
-    groups: [ sudo ]
+    groups: [ ${admin_group} ]
     shell: /bin/bash
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     ssh_authorized_keys:
@@ -88,6 +91,9 @@ write_files:
       mkdir -p "$MNT"
       grep -q "$UUID" /etc/fstab || echo "UUID=$UUID $MNT xfs defaults,nofail 0 2" >> /etc/fstab
       mount -a
+      # SELinux (EL): a fresh filesystem has no labels. Docker's own type rules arrive
+      # with container-selinux when Docker is installed, which relabels again.
+      if command -v restorecon >/dev/null 2>&1; then restorecon -R "$MNT"; fi
       echo "data disk $DEV mounted at $MNT"
 
   - path: /etc/docker/daemon.json

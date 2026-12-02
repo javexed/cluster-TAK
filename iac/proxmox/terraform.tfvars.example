@@ -19,6 +19,10 @@ datastore = "local-lvm"
 snippets_datastore = "local"
 
 name_prefix    = "org-dev-tak"
+
+# OS of the TAK host: "ubuntu" (default) or "almalinux9". AlmaLinux needs the TAK Server
+# .rpm in ansible/files/. The database VM is Ubuntu either way.
+# tak_os = "almalinux9"
 network_bridge = "vmbr0"
 vlan_id        = null
 

@@ -10,6 +10,10 @@
 locals {
   tak_name = "${var.name_prefix}-host-1"
   pg_name  = "${var.name_prefix}-pg-1"
+
+  tak_image_id = var.tak_os == "almalinux9" ? proxmox_download_file.almalinux9[0].id : proxmox_download_file.ubuntu.id
+  # The group that grants sudo: sudo on Ubuntu, wheel on EL.
+  tak_admin_group = var.tak_os == "almalinux9" ? "wheel" : "sudo"
 }
 
 # The provider imports this once and both VMs clone from it. file_id is referenced by the
@@ -20,6 +24,19 @@ resource "proxmox_download_file" "ubuntu" {
   node_name    = var.pve_node
   url          = var.ubuntu_image_url
   file_name    = "ubuntu-cloudimg-${var.name_prefix}.img"
+  overwrite    = false
+}
+
+# Only when the TAK host runs AlmaLinux. The image is qcow2; the iso content type wants an
+# .img or .iso name, and the import reads the format from the file, not the name.
+resource "proxmox_download_file" "almalinux9" {
+  count = var.tak_os == "almalinux9" ? 1 : 0
+
+  content_type = "iso"
+  datastore_id = var.snippets_datastore
+  node_name    = var.pve_node
+  url          = var.almalinux9_image_url
+  file_name    = "almalinux9-cloudimg-${var.name_prefix}.img"
   overwrite    = false
 }
 
@@ -38,6 +55,7 @@ resource "proxmox_virtual_environment_file" "tak_user_data" {
     data = templatefile("${path.module}/cloud-init/tak-host.yaml.tftpl", {
       hostname         = local.tak_name
       username         = var.admin_username
+      admin_group      = local.tak_admin_group
       ssh_key          = var.admin_public_key
       docker_pool_base = var.docker_pool_base
       pg_host          = var.pg_ip
@@ -94,7 +112,7 @@ resource "proxmox_virtual_environment_vm" "tak" {
 
   disk {
     datastore_id = var.datastore
-    file_id      = proxmox_download_file.ubuntu.id
+    file_id      = local.tak_image_id
     interface    = "scsi0"
     size         = var.tak_os_disk_gb
     discard      = "on"

@@ -94,6 +94,11 @@ VMs, point the package names in `90-site.yml` at the new release, then run
 `ansible-playbook upgrade.yml -e upgrade_confirm=true` and `verify.yml`. It counts TAK's
 missions, users, feeds and stored CoT before and after, and fails if any table lost rows.
 
+On Proxmox the TAK host can run **AlmaLinux 9** instead (`tak_os = "almalinux9"`, asked by
+`configure.sh`). infra-TAK supports the EL9 family with dnf, firewalld and SELinux
+enforcing; TAK Server then installs from the `.rpm`, which goes in `ansible/files/` next to
+the `.deb`. The database VM stays on Ubuntu.
+
 The split is by layer, not by cloud. `ansible/` is shared; `platform: azure|proxmox` in
 `inventory/group_vars/all/90-site.yml` gates the only two roles that differ (`certstore`, Azure
 Files only; `postgres`, Proxmox only).

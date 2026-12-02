@@ -70,6 +70,12 @@ UBU_NOBLE="24.04 LTS (noble)"
 [[ "${UBUNTU:-jammy}" == noble ]] && UBUNTU_CHOICE="$UBU_NOBLE" || UBUNTU_CHOICE="$UBU_JAMMY"
 ask_choice UBUNTU_CHOICE "Ubuntu release for both VMs" "$UBU_JAMMY" "$UBU_NOBLE"
 [[ "$UBUNTU_CHOICE" == "$UBU_NOBLE" ]] && UBUNTU=noble || UBUNTU=jammy
+OS_UBUNTU="Ubuntu, as the database VM"
+OS_ALMA9="AlmaLinux 9"
+[[ "${TAK_OS:-ubuntu}" == almalinux9 ]] && TAK_OS_CHOICE="$OS_ALMA9" || TAK_OS_CHOICE="$OS_UBUNTU"
+ask_choice TAK_OS_CHOICE "OS for the TAK host" "$OS_UBUNTU" "$OS_ALMA9"
+[[ "$TAK_OS_CHOICE" == "$OS_ALMA9" ]] && TAK_OS=almalinux9 || TAK_OS=ubuntu
+[[ "$TAK_OS" == almalinux9 ]] && note "AlmaLinux 9 needs the TAK Server .rpm in ansible/files/, not the .deb."
 ask DATASTORE "Datastore for VM disks" "${DATASTORE:-local-lvm}"
 ask SNIPPETS  "Datastore for cloud-init snippets" "${SNIPPETS:-local}"
 note "That datastore MUST have the Snippets content type enabled:"
@@ -155,6 +161,7 @@ PVE_NODE='$PVE_NODE'
 PVE_INSECURE='$PVE_INSECURE'
 NAME_PREFIX='$NAME_PREFIX'
 UBUNTU='$UBUNTU'
+TAK_OS='$TAK_OS'
 TAK_VMID='$TAK_VMID'
 PG_VMID='$PG_VMID'
 DATASTORE='$DATASTORE'
@@ -212,6 +219,7 @@ snippets_datastore = "$SNIPPETS"
 
 name_prefix = "$NAME_PREFIX"
 ubuntu_image_url = "https://cloud-images.ubuntu.com/$UBUNTU/current/$UBUNTU-server-cloudimg-amd64.img"
+tak_os           = "$TAK_OS"
 $tak_vmid_line
 $pg_vmid_line
 

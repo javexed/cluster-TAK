@@ -48,6 +48,27 @@ variable "ubuntu_image_url" {
   default     = "https://cloud-images.ubuntu.com/jammy/current/jammy-server-cloudimg-amd64.img"
 }
 
+variable "tak_os" {
+  description = <<-EOT
+    OS of the TAK host: ubuntu (ubuntu_image_url, as the database VM) or almalinux9.
+    infra-TAK supports the EL9 family (Rocky, RHEL, Alma) with dnf, firewalld and SELinux
+    enforcing. The database VM stays on Ubuntu either way.
+  EOT
+  type        = string
+  default     = "ubuntu"
+
+  validation {
+    condition     = contains(["ubuntu", "almalinux9"], var.tak_os)
+    error_message = "tak_os is ubuntu or almalinux9."
+  }
+}
+
+variable "almalinux9_image_url" {
+  description = "AlmaLinux 9 cloud image, used when tak_os is almalinux9."
+  type        = string
+  default     = "https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2"
+}
+
 # --- naming and network -------------------------------------------------------
 
 variable "name_prefix" {

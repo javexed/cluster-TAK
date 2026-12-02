@@ -10,7 +10,7 @@
 # test T4 is what confirms it is also safe.
 
 - name: Install the SMB client
-  ansible.builtin.apt:
+  ansible.builtin.package:
     name: cifs-utils
     state: present
 

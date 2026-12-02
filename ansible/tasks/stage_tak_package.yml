@@ -1,7 +1,7 @@
 ---
 # Put the TAK package(s), tak.gov's signing key and the policy in infra-TAK's upload
-# directory. Used by the takserver role and by upgrade.yml. Leaves infratak_console_dir
-# and infratak_console_user set.
+# directory, and check the rpm's signature on EL. Used by the takserver role and by
+# upgrade.yml. Leaves infratak_console_dir and infratak_console_user set.
 
 - name: Find where the console runs
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
@@ -27,7 +27,24 @@
     owner: "{{ infratak_console_user }}"
     group: "{{ infratak_console_user }}"
     mode: '0644'
-  loop:
-    - "{{ takserver_gpg_key_src }}"
-    - "{{ takserver_policy_src }}"
+  # No policy on EL: debsig is .deb only.
+  loop: "{{ [takserver_gpg_key_src, takserver_policy_src] | select | list }}"
   when: (takserver_gpg_key_src | default('')) | length > 0
+
+# EL only: infra-TAK installs the rpm without checking it (dnf does not check a local
+# package), so check it here against tak.gov's key. rpmkeys -K prints "digests signatures
+# OK" only when the signature verifies against an imported key.
+- name: Check the TAK rpm's signature (EL)
+  when: ansible_os_family == 'RedHat'
+  block:
+    - name: Import tak.gov's signing key into the rpm database
+      ansible.builtin.rpm_key:
+        key: "{{ infratak_console_dir }}/uploads/{{ takserver_gpg_key_src | basename }}"
+        state: present
+
+    - name: Verify the rpm
+      ansible.builtin.command:
+        argv: [rpmkeys, -K, "{{ infratak_console_dir }}/uploads/{{ takserver_bundle_src | basename }}"]
+      register: rpm_sig
+      changed_when: false
+      failed_when: rpm_sig.rc != 0 or 'signatures OK' not in rpm_sig.stdout
