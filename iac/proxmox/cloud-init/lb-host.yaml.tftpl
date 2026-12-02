@@ -1,0 +1,22 @@
+#cloud-config
+# Load balancer in front of a TAK Server cluster (cluster work; none by default).
+#
+# cloud-init only prepares the account and the guest agent. HAProxy and keepalived are
+# configured by Ansible, so the backend list and the floating address live in one place.
+hostname: ${hostname}
+preserve_hostname: false
+
+users:
+  - name: ${username}
+    groups: [ sudo ]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${ssh_key}
+
+package_update: true
+packages:
+  - qemu-guest-agent
+
+runcmd:
+  - [ systemctl, enable, --now, qemu-guest-agent ]

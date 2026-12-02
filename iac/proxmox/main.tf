@@ -8,8 +8,21 @@
 # ansible/ tree, which does not care that these are Proxmox guests.
 
 locals {
-  tak_name = "${var.name_prefix}-host-1"
-  pg_name  = "${var.name_prefix}-pg-1"
+  tak_name            = "${var.name_prefix}-host-1"
+  pg_name             = "${var.name_prefix}-pg-1"
+  tak_secondary_names = [for i in range(length(var.tak_secondary_ips)) : "${var.name_prefix}-host-${i + 2}"]
+  lb_names            = [for i in range(length(var.lb_ips)) : "${var.name_prefix}-lb-${i + 1}"]
+
+  # Node of each secondary and load balancer (pve_node unless placed elsewhere).
+  tak_secondary_nodes = [for i in range(length(var.tak_secondary_ips)) : length(var.tak_secondary_nodes) > 0 ? var.tak_secondary_nodes[i] : var.pve_node]
+  lb_nodes            = [for i in range(length(var.lb_ips)) : length(var.lb_nodes) > 0 ? var.lb_nodes[i] : var.pve_node]
+
+  # A VM imports its disk from an image on its own node, so every node in use gets a copy.
+  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes)), [var.pve_node])
+  image_ids = merge(
+    { (var.pve_node) = proxmox_download_file.ubuntu.id },
+    { for n, f in proxmox_download_file.ubuntu_extra : n => f.id },
+  )
 
   tak_image_id = var.tak_os == "almalinux9" ? proxmox_download_file.almalinux9[0].id : proxmox_download_file.ubuntu.id
   # The group that grants sudo: sudo on Ubuntu, wheel on EL.
@@ -40,6 +53,17 @@ resource "proxmox_download_file" "almalinux9" {
   overwrite    = false
 }
 
+resource "proxmox_download_file" "ubuntu_extra" {
+  for_each = local.extra_image_nodes
+
+  content_type = "iso"
+  datastore_id = var.snippets_datastore
+  node_name    = each.key
+  url          = var.ubuntu_image_url
+  file_name    = "ubuntu-cloudimg-${var.name_prefix}.img"
+  overwrite    = false
+}
+
 # --- cloud-init -----------------------------------------------------------------
 
 # Rendered as snippets rather than passed through the provider's user_account block,
@@ -56,6 +80,28 @@ resource "proxmox_virtual_environment_file" "tak_user_data" {
       hostname         = local.tak_name
       username         = var.admin_username
       admin_group      = local.tak_admin_group
+      ssh_key          = var.admin_public_key
+      docker_pool_base = var.docker_pool_base
+      pg_host          = var.pg_ip
+    })
+  }
+}
+
+resource "proxmox_virtual_environment_file" "tak_secondary_user_data" {
+  count = length(var.tak_secondary_ips)
+
+  # On the VM's own node: the snippets datastore is per node. Same file name everywhere,
+  # so a VM that moves keeps the same user_data_file_id.
+  content_type = "snippets"
+  datastore_id = var.snippets_datastore
+  node_name    = local.tak_secondary_nodes[count.index]
+
+  source_raw {
+    file_name = "${local.tak_secondary_names[count.index]}-user-data.yaml"
+    data = templatefile("${path.module}/cloud-init/tak-host.yaml.tftpl", {
+      hostname         = local.tak_secondary_names[count.index]
+      username         = var.admin_username
+      admin_group      = "sudo" # secondaries are built from the Ubuntu image
       ssh_key          = var.admin_public_key
       docker_pool_base = var.docker_pool_base
       pg_host          = var.pg_ip
@@ -161,6 +207,171 @@ resource "proxmox_virtual_environment_vm" "tak" {
     # The downloaded image gets a new id when the URL's content changes upstream, and
     # Ubuntu republishes `current` constantly. Without this, a routine plan wants to
     # rebuild the VM from scratch.
+    ignore_changes = [disk[0].file_id]
+  }
+}
+
+# --- additional TAK hosts (cluster work; none by default) ------------------------------
+
+resource "proxmox_virtual_environment_vm" "tak_secondary" {
+  count     = length(var.tak_secondary_ips)
+  name      = local.tak_secondary_names[count.index]
+  node_name = local.tak_secondary_nodes[count.index]
+  vm_id     = length(var.tak_secondary_vm_ids) > 0 ? var.tak_secondary_vm_ids[count.index] : null
+  tags      = var.tags
+
+  # A node change moves the VM, disks included, instead of destroying and rebuilding it.
+  migrate = true
+
+  # After the primary, for the same reason the primary waits for the database. Several
+  # secondaries still import in parallel with each other.
+  depends_on = [proxmox_virtual_environment_vm.tak, proxmox_virtual_environment_file.tak_secondary_user_data]
+
+  agent {
+    enabled = true
+  }
+
+  cpu {
+    cores = var.tak_cores
+    type  = "host"
+  }
+
+  memory {
+    dedicated = length(var.tak_secondary_memory_mb) > 0 ? var.tak_secondary_memory_mb[count.index] : var.tak_memory_mb
+  }
+
+  disk {
+    datastore_id = var.datastore
+    file_id      = local.image_ids[local.tak_secondary_nodes[count.index]]
+    interface    = "scsi0"
+    size         = var.tak_os_disk_gb
+    discard      = "on"
+    ssd          = true
+  }
+
+  disk {
+    datastore_id = var.datastore
+    interface    = "scsi1"
+    size         = var.tak_data_disk_gb
+    discard      = "on"
+    ssd          = true
+    file_format  = "raw"
+  }
+
+  network_device {
+    bridge  = var.network_bridge
+    vlan_id = var.vlan_id
+  }
+
+  initialization {
+    # user_data_file_id is written out rather than taken from the snippet resource: when
+    # the VM moves node the snippet is recreated there under the same id, and an id that is
+    # "known after apply" would force this VM to be rebuilt instead of migrated.
+    # depends_on keeps the order.
+    datastore_id      = var.datastore
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.tak_secondary_names[count.index]}-user-data.yaml"
+
+    ip_config {
+      ipv4 {
+        address = "${var.tak_secondary_ips[count.index]}/${var.netmask}"
+        gateway = var.gateway
+      }
+    }
+
+    dns {
+      servers = var.nameservers
+      domain  = var.search_domain
+    }
+  }
+
+  operating_system {
+    type = "l26"
+  }
+
+  lifecycle {
+    ignore_changes = [disk[0].file_id]
+  }
+}
+
+# --- load balancers (cluster work; none by default) ------------------------------------
+
+resource "proxmox_virtual_environment_file" "lb_user_data" {
+  count = length(var.lb_ips)
+
+  content_type = "snippets"
+  datastore_id = var.snippets_datastore
+  node_name    = local.lb_nodes[count.index]
+
+  source_raw {
+    file_name = "${local.lb_names[count.index]}-user-data.yaml"
+    data = templatefile("${path.module}/cloud-init/lb-host.yaml.tftpl", {
+      hostname = local.lb_names[count.index]
+      username = var.admin_username
+      ssh_key  = var.admin_public_key
+    })
+  }
+}
+
+resource "proxmox_virtual_environment_vm" "lb" {
+  count     = length(var.lb_ips)
+  name      = local.lb_names[count.index]
+  node_name = local.lb_nodes[count.index]
+  vm_id     = length(var.lb_vm_ids) > 0 ? var.lb_vm_ids[count.index] : null
+  tags      = var.tags
+  migrate   = true
+
+  # After the TAK hosts, for the same cloud-image import reason as the others.
+  depends_on = [proxmox_virtual_environment_vm.tak_secondary, proxmox_virtual_environment_file.lb_user_data]
+
+  agent {
+    enabled = true
+  }
+
+  cpu {
+    cores = var.lb_cores
+    type  = "host"
+  }
+
+  memory {
+    dedicated = var.lb_memory_mb
+  }
+
+  disk {
+    datastore_id = var.datastore
+    file_id      = local.image_ids[local.lb_nodes[count.index]]
+    interface    = "scsi0"
+    size         = var.lb_os_disk_gb
+    discard      = "on"
+    ssd          = true
+  }
+
+  network_device {
+    bridge  = var.network_bridge
+    vlan_id = var.vlan_id
+  }
+
+  initialization {
+    datastore_id      = var.datastore
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.lb_names[count.index]}-user-data.yaml"
+
+    ip_config {
+      ipv4 {
+        address = "${var.lb_ips[count.index]}/${var.netmask}"
+        gateway = var.gateway
+      }
+    }
+
+    dns {
+      servers = var.nameservers
+      domain  = var.search_domain
+    }
+  }
+
+  operating_system {
+    type = "l26"
+  }
+
+  lifecycle {
     ignore_changes = [disk[0].file_id]
   }
 }
