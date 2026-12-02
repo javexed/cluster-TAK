@@ -10,35 +10,22 @@
   vars:
     bundle_check_fatal: true
 
-- name: Find where the console runs
-  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
-
-# The console's own uploads directory, owned by the user it runs as - the stale clone's
-# would be invisible to it.
-- name: Stage the TAK package in infra-TAK's upload directory
-  ansible.builtin.copy:
-    src: "{{ takserver_bundle_src }}"
-    dest: "{{ infratak_console_dir }}/uploads/{{ takserver_bundle_src | basename }}"
-    owner: "{{ infratak_console_user }}"
-    group: "{{ infratak_console_user }}"
-    mode: '0644'
-
-# Without both of these the upload endpoint reports has_verification: false and the
-# package is installed unverified.
-- name: Stage the package signing key and policy
-  ansible.builtin.copy:
-    src: "{{ item }}"
-    dest: "{{ infratak_console_dir }}/uploads/{{ item | basename }}"
-    owner: "{{ infratak_console_user }}"
-    group: "{{ infratak_console_user }}"
-    mode: '0644'
-  loop:
-    - "{{ takserver_gpg_key_src }}"
-    - "{{ takserver_policy_src }}"
-  when: (takserver_gpg_key_src | default('')) | length > 0
+- name: Stage the TAK package, its signing key and policy
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/stage_tak_package.yml"
 
 - name: Log in to the console
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+# Before the database steps: in two_server, Deploy Server Two installs the core package,
+# which writes CoreConfig.xml before the TAK deploy proper has run.
+- name: Check whether TAK Server is already deployed
+  ansible.builtin.stat:
+    path: /opt/tak/CoreConfig.xml
+  register: coreconfig
+
+- name: Have infra-TAK install the database on Server One, and the core here
+  ansible.builtin.include_tasks: two_server.yml
+  when: tak_db_mode == 'two_server'
 
 - name: Save the external-database deployment config
   ansible.builtin.uri:
@@ -58,6 +45,7 @@
     validate_certs: false
     status_code: 200
   no_log: true
+  when: tak_db_mode == 'external_db'
 
 - name: Provision the database role and grants
   ansible.builtin.uri:
@@ -80,12 +68,15 @@
     timeout: 300
   no_log: true
   register: provision
-  when: takserver_provision_db | bool
+  when:
+    - tak_db_mode == 'external_db'
+    - takserver_provision_db | bool
 
 - name: Fail with infra-TAK's own diagnosis if provisioning did not succeed
   ansible.builtin.fail:
     msg: "{{ provision.json.error | default('Provision failed') }}"
   when:
+    - tak_db_mode == 'external_db'
     - takserver_provision_db | bool
     - not (provision.json.success | default(false))
 
@@ -105,6 +96,7 @@
     state: present
   loop: [ postgis, pgcrypto ]
   when:
+    - tak_db_mode == 'external_db'
     - takserver_provision_db | bool
     - platform == 'proxmox' or local_database | bool
 
@@ -120,18 +112,16 @@
     timeout: 120
   no_log: true
   register: dbtest
+  when: tak_db_mode == 'external_db'
 
 # A 200 only means the console answered. The body says whether PostgreSQL accepted us -
 # a bad password, a TLS failure or a pg_hba refusal all come back as 200 success:false.
 - name: Fail with infra-TAK's own diagnosis if the database test did not pass
   ansible.builtin.fail:
     msg: "Database connection test failed: {{ dbtest.json.error | default(dbtest.json.message | default('no detail returned')) }}"
-  when: not (dbtest.json.success | default(false))
-
-- name: Check whether TAK Server is already deployed
-  ansible.builtin.stat:
-    path: /opt/tak/CoreConfig.xml
-  register: coreconfig
+  when:
+    - tak_db_mode == 'external_db'
+    - not (dbtest.json.success | default(false))
 
 - name: Deploy TAK Server
   when: not coreconfig.stat.exists
@@ -143,7 +133,7 @@
         headers: "{{ console_headers }}"
         body_format: json
         body:
-          deployment_mode: external_db
+          deployment_mode: "{{ tak_db_mode }}"
           # amd64 defaults to 'native' inside infra-TAK. Without this we get a .deb install.
           install_method: "{{ takserver_install_method }}"
           cert_country: "{{ tak_cert_country }}"
@@ -195,6 +185,11 @@
     update_cache: true
     cache_valid_time: 3600
 
+# two_server: Server One generated martiuser's password; TAK's own copy is in CoreConfig.
+- name: Read the database password TAK uses
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/coreconfig_db_password.yml"
+  when: tak_db_mode == 'two_server'
+
 - name: Confirm the schema actually exists
   ansible.builtin.shell: |
     set -o pipefail
@@ -203,7 +198,7 @@
   args:
     executable: /bin/bash
   environment:
-    PGPW: "{{ pg_app_password }}"
+    PGPW: "{{ coreconfig_db_password if tak_db_mode == 'two_server' else pg_app_password }}"
   register: schema_tables
   changed_when: false
   no_log: true

@@ -213,6 +213,10 @@ only thing standing between you and a schemaless server.
   given name, so creating duplicates of the central privatelink zones and linking them to
   the spoke fails outright. Set the `*DnsZoneId` params if the platform team hands ids
   across, and the endpoints register themselves.
+- **`tak_db_mode` (Ansible)** — `external_db` (default): this repo builds the database
+  (Flexible Server, or the Proxmox database VM) and infra-TAK connects to it. `two_server`:
+  Proxmox only; infra-TAK installs tak.gov's `takserver-database` package on a bare database
+  VM and owns it from then on. See `iac/proxmox/README.md`.
 - **`ssl_mode` (Ansible)** — `self-signed` until an enterprise PKI certificate exists, then
   `custom`. An in-place switch. Never `fqdn`: that is the ACME path, and Caddy's ACME
   cannot validate a privately resolving name. **8089 is unaffected either way** — client

@@ -97,6 +97,23 @@ ask_explained SERVER_IP_CHOICE "Which address should infra-TAK advertise to TAK 
   "$SIP_UPSTREAM" "$SIP_LOCAL"
 [[ "$SERVER_IP_CHOICE" == "$SIP_LOCAL" ]] && SERVER_IP_MODE=local || SERVER_IP_MODE=upstream
 
+db_mode_help() {
+  note "external database - this repo installs PostgreSQL 18 + PostGIS on the database VM"
+  note "                    and infra-TAK connects to it (the console's 'External database')."
+  note "                    Needs the full takserver .deb."
+  note "two server        - the database VM is left bare and infra-TAK installs tak.gov's"
+  note "                    takserver-database package on it over SSH (the console's 'Two"
+  note "                    server'). The console then owns that database: TLS, firewall,"
+  note "                    health agent, and the 5.8 PostgreSQL upgrade. Needs the"
+  note "                    takserver-core and takserver-database .debs instead of the full one."
+}
+DBM_EXT="external database - this repo builds PostgreSQL"
+DBM_TWO="two server - infra-TAK installs takserver-database"
+[[ "${DB_MODE:-external_db}" == two_server ]] && DB_MODE_CHOICE="$DBM_TWO" || DB_MODE_CHOICE="$DBM_EXT"
+ask_explained DB_MODE_CHOICE "How should the TAK database be installed on the database VM?" db_mode_help \
+  "$DBM_EXT" "$DBM_TWO"
+[[ "$DB_MODE_CHOICE" == "$DBM_TWO" ]] && DB_MODE=two_server || DB_MODE=external_db
+
 say "3. Access"
 ask ADMIN_USER "Admin username on both VMs" "${ADMIN_USER:-takadmin}"
 ask SSH_KEY_FILE "Path to the admin SSH public key" "${SSH_KEY_FILE:-$HOME/.ssh/id_ed25519.pub}"
@@ -116,6 +133,10 @@ ask TAK_MEM    "TAK host memory (MB)" "${TAK_MEM:-32768}"
 ask TAK_DATA   "TAK host data disk (GB, mounted at /var/lib/docker)" "${TAK_DATA:-512}"
 ask PG_CORES   "Database cores" "${PG_CORES:-4}"
 ask PG_MEM     "Database memory (MB)" "${PG_MEM:-16384}"
+while [[ "$DB_MODE" == two_server && "$PG_MEM" =~ ^[0-9]+$ ]] && (( PG_MEM < 4096 )); do
+  note "Two server needs at least 4096: tak.gov's database package sets shared_buffers = 2560MB."
+  ask PG_MEM "Database memory (MB)" "4096"
+done
 ask PG_DATA    "Database data disk (GB, mounted at /var/lib/postgresql)" "${PG_DATA:-512}"
 
 say "5. Docker"
@@ -157,6 +178,7 @@ PG_MEM='$PG_MEM'
 PG_DATA='$PG_DATA'
 DOCKER_POOL='$DOCKER_POOL'
 SERVER_IP_MODE='$SERVER_IP_MODE'
+DB_MODE='$DB_MODE'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -230,6 +252,8 @@ if [[ "$SERVER_IP_MODE" == local ]]; then
 else
   set_site_var infratak_block_ip_echo false
 fi
+set_site_var tak_db_mode "$DB_MODE"
+[[ "$DB_MODE" == two_server ]] && note "Two server: put takserver-core_*.deb and takserver-database_*.deb in ansible/files/."
 
 say "Still needed before you apply"
 note "export TF_VAR_pve_api_token='user@realm!tokenid=<uuid>'"

@@ -1,0 +1,49 @@
+---
+# infra-TAK debsig-verifies only the core package (Step 3 of its deploy). The database
+# package goes to Server One unchecked, so check it here, the same way: tak.gov's key,
+# dearmored into the keyring the policy names, and debsig-verify against the policy.
+- name: Check the takserver-database package's signature
+  when: ansible_os_family == 'Debian'
+  block:
+    - name: debsig-verify
+      ansible.builtin.apt:
+        name: debsig-verify
+        state: present
+
+    - name: Read the policy's origin id
+      ansible.builtin.slurp:
+        src: "{{ infratak_console_dir }}/uploads/{{ takserver_policy_src | basename }}"
+      register: tak_policy
+
+    - name: Policy id
+      ansible.builtin.set_fact:
+        tak_policy_id: "{{ (tak_policy.content | b64decode | regex_search('id=\"([0-9A-Fa-f]{16})\"', '\\1') | first) }}"
+
+    - name: Keyring and policy directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /usr/share/debsig/keyrings/{{ tak_policy_id }}
+        - /etc/debsig/policies/{{ tak_policy_id }}
+
+    - name: tak.gov's key, dearmored
+      ansible.builtin.command:
+        argv: [gpg, --batch, --yes, --dearmor, -o, "/usr/share/debsig/keyrings/{{ tak_policy_id }}/debsig.gpg",
+               "{{ infratak_console_dir }}/uploads/{{ takserver_gpg_key_src | basename }}"]
+        creates: /usr/share/debsig/keyrings/{{ tak_policy_id }}/debsig.gpg
+
+    - name: The policy
+      ansible.builtin.copy:
+        remote_src: true
+        src: "{{ infratak_console_dir }}/uploads/{{ takserver_policy_src | basename }}"
+        dest: /etc/debsig/policies/{{ tak_policy_id }}/debsig.pol
+        mode: '0644'
+
+    - name: Verify the database package
+      ansible.builtin.command:
+        argv: [debsig-verify, "{{ infratak_console_dir }}/uploads/{{ takserver_database_src | basename }}"]
+      register: db_sig
+      changed_when: false
+      failed_when: db_sig.rc != 0 or 'Verified package' not in db_sig.stdout

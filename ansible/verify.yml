@@ -126,6 +126,14 @@
           CoreConfig no longer names {{ pg_host }}:{{ pg_port }}. A console redeploy
           rewrites CoreConfig; TAK may now be pointed at a local database.
 
+    # two_server: Server One generated martiuser's password; CoreConfig holds TAK's copy.
+    - name: Database - the password TAK logs in with
+      ansible.builtin.set_fact:
+        verify_db_password: >-
+          {{ (core_raw.content | b64decode | regex_search('<connection[^>]*password="([^"]*)"', '\1') | first)
+             if tak_db_mode == 'two_server' else pg_app_password }}
+      no_log: true
+
     - name: Database - table count
       ansible.builtin.shell: |
         set -o pipefail
@@ -134,7 +142,7 @@
       args:
         executable: /bin/bash
       environment:
-        PGPW: "{{ pg_app_password }}"
+        PGPW: "{{ verify_db_password }}"
       register: schema_tables
       changed_when: false
       no_log: true
@@ -269,7 +277,7 @@
       args:
         executable: /bin/bash
       environment:
-        PGPW: "{{ pg_app_password }}"
+        PGPW: "{{ verify_db_password }}"
       register: retention_table
       changed_when: false
       failed_when: false

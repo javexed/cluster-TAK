@@ -18,7 +18,9 @@
   tags: [database]
   gather_facts: true
   roles:
-    - postgres
+    # two_server: infra-TAK installs the database itself, on a bare VM.
+    - role: postgres
+      when: tak_db_mode != 'two_server'
 
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts

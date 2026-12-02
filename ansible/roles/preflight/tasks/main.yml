@@ -179,6 +179,16 @@
       {% endfor %}
     state: "{{ 'present' if private_endpoint_hosts else 'absent' }}"
 
+- name: Refuse database modes this build does not support
+  ansible.builtin.assert:
+    that:
+      - tak_db_mode in ['external_db', 'two_server']
+      - tak_db_mode != 'two_server' or (platform != 'azure' and not local_database | bool and not cluster_mode | bool)
+    fail_msg: >-
+      tak_db_mode is {{ tak_db_mode }}. It must be external_db or two_server, and two_server
+      needs a separate database VM (not Azure, not local_database) and a single TAK host
+      (cluster_mode false).
+
 - name: Assert pg_host is set
   ansible.builtin.assert:
     that: pg_host | length > 0
@@ -189,7 +199,8 @@
 - name: List the endpoints the build depends on
   ansible.builtin.set_fact:
     preflight_endpoints: >-
-      {{ ([] if local_database | bool else [{'name': pg_host, 'port': pg_port | int}])
+      {{ ([] if local_database | bool else
+          [{'name': pg_host, 'port': 22 if tak_db_mode == 'two_server' else pg_port | int}])
          + ([{'name': certstore_account ~ '.file.core.windows.net', 'port': 445}]
             if platform == 'azure' and certstore_account | length > 0 else []) }}
 
