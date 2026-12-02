@@ -89,7 +89,13 @@
 - name: Create the extensions TAK's schema needs on a self-hosted database
   become: true
   become_user: postgres
-  delegate_to: "{{ groups['tak_db'][0] if (groups['tak_db'] | default([])) else inventory_hostname }}"
+  # pg_ha: patroni - the leader the postgres role found, as a standby is read-only.
+  delegate_to: >-
+    {{ (groups['tak_db'] | map('extract', hostvars) | selectattr('ansible_host', 'eq', pg_leader_ip)
+        | map(attribute='inventory_hostname') | list + [groups['tak_db'][0]]) | first
+       if (groups['tak_db'] | default([])) else inventory_hostname }}
+  vars:
+    pg_leader_ip: "{{ hostvars[groups['tak_db'][0]].patroni_leader | default('') if (groups['tak_db'] | default([])) else '' }}"
   community.postgresql.postgresql_ext:
     name: "{{ item }}"
     db: "{{ pg_db }}"

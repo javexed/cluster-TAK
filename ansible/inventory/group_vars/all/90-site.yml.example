@@ -41,6 +41,12 @@ tak_int_ca_name:  "ORG-TAK-INT-CA-01"
 # OpenTofu outputs into 91-infra.yml, which loads after this file and wins over it.
 # Setting them here as well is how the two drift.
 
+# Proxmox: PostgreSQL under Patroni on every tak_db host (pg_replica_ips in tofu). See
+# pg_ha in 10-defaults.yml. With the load balancers in front, list them here too: the
+# connections reach PostgreSQL from their addresses.
+# pg_ha: patroni
+# postgres_extra_allowed_hosts: ["192.0.2.24", "192.0.2.26"]
+
 # --- forced tunnelling ------------------------------------------------------
 # Prefixes reachable over your private circuits. verify.yml asserts that no
 # Docker bridge on the host overlaps any of them: a collision is silent,

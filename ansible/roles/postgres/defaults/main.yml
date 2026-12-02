@@ -9,9 +9,25 @@ postgres_data_dir: /var/lib/postgresql
 # Who may reach 5432. The TAK host, and nothing else: this server has no business
 # being reachable from the rest of the network.
 # On the TAK host itself, only the loopback.
-postgres_allowed_hosts: "{{ ['127.0.0.1'] if local_database | bool else groups['tak_hosts'] | map('extract', hostvars, 'ansible_host') | list }}"
+postgres_allowed_hosts: "{{ ['127.0.0.1'] if local_database | bool else (groups['tak_hosts'] | map('extract', hostvars, 'ansible_host') | list) + postgres_extra_allowed_hosts }}"
 
 # Ubuntu ships 14 on 22.04 and 16 on 24.04; TAK Server 5.8 wants 18, so the PGDG
 # repository is not optional here.
 postgres_pgdg_repo: "deb http://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main"
 postgres_pgdg_key_url: "https://www.postgresql.org/media/keys/ACCC4CF8.asc"
+
+# --- pg_ha: patroni -----------------------------------------------------------
+# The members, in inventory order. The first is the one whose data the cluster starts from.
+patroni_members: "{{ groups['tak_db'] | map('extract', hostvars, 'ansible_host') | list }}"
+patroni_first: "{{ inventory_hostname == groups['tak_db'][0] }}"
+patroni_scope: tak
+patroni_restapi_port: 8008
+patroni_restapi_user: patroni
+patroni_replication_user: replicator
+patroni_rewind_user: rewind_user
+# Each commit waits for one standby to have it, so a failover loses nothing that was
+# acknowledged. Not strict: with every standby down the leader carries on alone rather
+# than stop TAK writing.
+patroni_synchronous_mode: true
+etcd_client_port: 2379
+etcd_peer_port: 2380

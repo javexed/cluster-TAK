@@ -52,11 +52,13 @@
           - not (local_database | default(false) | bool)
           - not (cluster_mode | default(false) | bool) or tak_db_mode == 'external_db'
           - tak_version in tak_pg_majors
+          - pg_ha | default('none') == 'none'
         fail_msg: >-
           upgrade.yml needs -e upgrade_confirm=true, given only after every VM is
           snapshotted. It handles TAK with the Proxmox database VM (not Azure, not
           local_database; a cluster with external_db only), to a release listed in
-          tak_pg_majors (read "{{ tak_version }}" from the package names).
+          tak_pg_majors (read "{{ tak_version }}" from the package names). Not yet with
+          pg_ha: patroni.
 
     - name: Read the installed TAK release
       ansible.builtin.command:

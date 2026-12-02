@@ -30,7 +30,8 @@ ansible/
       91-infra.yml            generated from Bicep / OpenTofu outputs - wins over 90
       99-vault.yml            secrets, ansible-vault encrypted (copy the .example)
   roles/
-    postgres/                 Proxmox (or local_database) only: PostgreSQL 18 + PostGIS
+    postgres/                 Proxmox (or local_database) only: PostgreSQL + PostGIS;
+                              with pg_ha: patroni, a Patroni + etcd cluster
     preflight/                data disk, egress, overlay (cluster) - fails loudly
     infratak/                 unattended install, pinned to a tested release
     takserver/                console API: provision, test, deploy, verify schema
