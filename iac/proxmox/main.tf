@@ -13,6 +13,8 @@ locals {
   tak_secondary_names = [for i in range(length(var.tak_secondary_ips)) : "${var.name_prefix}-host-${i + 2}"]
   lb_names            = [for i in range(length(var.lb_ips)) : "${var.name_prefix}-lb-${i + 1}"]
   pg_replica_names    = [for i in range(length(var.pg_replica_ips)) : "${var.name_prefix}-pg-${i + 2}"]
+  witness_name        = "${var.name_prefix}-witness"
+  witness_node        = var.pg_witness_node != "" ? var.pg_witness_node : var.pve_node
 
   # Node of each secondary and load balancer (pve_node unless placed elsewhere).
   tak_secondary_nodes = [for i in range(length(var.tak_secondary_ips)) : length(var.tak_secondary_nodes) > 0 ? var.tak_secondary_nodes[i] : var.pve_node]
@@ -20,7 +22,7 @@ locals {
   pg_replica_nodes    = [for i in range(length(var.pg_replica_ips)) : length(var.pg_replica_nodes) > 0 ? var.pg_replica_nodes[i] : var.pve_node]
 
   # A VM imports its disk from an image on its own node, so every node in use gets a copy.
-  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes, local.pg_replica_nodes)), [var.pve_node])
+  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes, local.pg_replica_nodes, var.pg_witness_ip != "" ? [local.witness_node] : [])), [var.pve_node])
   image_ids = merge(
     { (var.pve_node) = proxmox_download_file.ubuntu.id },
     { for n, f in proxmox_download_file.ubuntu_extra : n => f.id },
@@ -522,6 +524,88 @@ resource "proxmox_virtual_environment_vm" "pg_replica" {
     ip_config {
       ipv4 {
         address = "${var.pg_replica_ips[count.index]}/${var.netmask}"
+        gateway = var.gateway
+      }
+    }
+
+    dns {
+      servers = var.nameservers
+      domain  = var.search_domain
+    }
+  }
+
+  operating_system {
+    type = "l26"
+  }
+
+  lifecycle {
+    ignore_changes = [disk[0].file_id]
+  }
+}
+
+# --- the witness (a two-database Patroni cluster's third etcd member) ---------------
+
+resource "proxmox_virtual_environment_file" "witness_user_data" {
+  count = var.pg_witness_ip != "" ? 1 : 0
+
+  content_type = "snippets"
+  datastore_id = var.snippets_datastore
+  node_name    = local.witness_node
+
+  source_raw {
+    file_name = "${local.witness_name}-user-data.yaml"
+    data = templatefile("${path.module}/cloud-init/witness-host.yaml.tftpl", {
+      hostname = local.witness_name
+      username = var.admin_username
+      ssh_key  = var.admin_public_key
+    })
+  }
+}
+
+resource "proxmox_virtual_environment_vm" "witness" {
+  count     = var.pg_witness_ip != "" ? 1 : 0
+  name      = local.witness_name
+  node_name = local.witness_node
+  vm_id     = var.pg_witness_vm_id
+  tags      = var.tags
+  migrate   = true
+
+  depends_on = [proxmox_virtual_environment_vm.pg, proxmox_virtual_environment_file.witness_user_data]
+
+  agent {
+    enabled = true
+  }
+
+  cpu {
+    cores = var.pg_witness_cores
+    type  = "host"
+  }
+
+  memory {
+    dedicated = var.pg_witness_memory_mb
+  }
+
+  disk {
+    datastore_id = var.datastore
+    file_id      = local.image_ids[local.witness_node]
+    interface    = "scsi0"
+    size         = var.pg_witness_os_disk_gb
+    discard      = "on"
+    ssd          = true
+  }
+
+  network_device {
+    bridge  = var.network_bridge
+    vlan_id = var.vlan_id
+  }
+
+  initialization {
+    datastore_id      = var.datastore
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.witness_name}-user-data.yaml"
+
+    ip_config {
+      ipv4 {
+        address = "${var.pg_witness_ip}/${var.netmask}"
         gateway = var.gateway
       }
     }

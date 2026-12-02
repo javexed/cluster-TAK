@@ -38,6 +38,7 @@ locals {
     for i, ip in var.tak_secondary_ips :
     "\n            ${local.tak_secondary_names[i]}:\n              ansible_host: ${ip}\n              overlay_self_ip: ${ip}"
   ])
+  witness_inventory = var.pg_witness_ip == "" ? " {}" : "\n        ${local.witness_name}:\n          ansible_host: ${var.pg_witness_ip}"
   pg_replica_inventory = join("", [
     for i, ip in var.pg_replica_ips :
     "\n        ${local.pg_replica_names[i]}:\n          ansible_host: ${ip}"
@@ -65,6 +66,11 @@ output "ansible_inventory" {
           hosts:
             ${proxmox_virtual_environment_vm.pg.name}:
               ansible_host: ${var.pg_ip}${local.pg_replica_inventory}
+          vars:
+            ansible_user: ${var.admin_username}
+            ansible_become: true
+        pg_witness:
+          hosts:${local.witness_inventory}
           vars:
             ansible_user: ${var.admin_username}
             ansible_become: true

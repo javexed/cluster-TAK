@@ -22,7 +22,7 @@ ctl:
 
 etcd3:
   hosts:
-{% for m in patroni_members %}
+{% for m in etcd_members %}
     - {{ m }}:{{ etcd_client_port }}
 {% endfor %}
 

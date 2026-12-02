@@ -120,6 +120,69 @@ ask_explained DB_MODE_CHOICE "How should the TAK database be installed on the da
   "$DBM_EXT" "$DBM_TWO"
 [[ "$DB_MODE_CHOICE" == "$DBM_TWO" ]] && DB_MODE=two_server || DB_MODE=external_db
 
+pg_ha_help() {
+  note "one VM  - a single database VM. If it fails, TAK's database is down until the VM is"
+  note "          repaired or restored from backup."
+  note "Patroni - PostgreSQL on several VMs, one leader and the rest standing by, with"
+  note "          etcd deciding who leads. A failed leader is replaced in about half a"
+  note "          minute; with synchronous replication nothing acknowledged is lost."
+  note "          vip-manager keeps a floating address on the leader for TAK to connect to."
+  echo
+  note "Spread the VMs over Proxmox nodes: HA only survives what the VMs do not share."
+}
+pg_count_help() {
+  note "etcd needs a majority of an odd number of members to choose a leader."
+  note "2 - two database VMs and a small witness VM that runs only etcd (the third vote)."
+  note "    Cheapest. The witness only adds fault tolerance where it fails separately"
+  note "    from the database VMs - ideally a third physical machine."
+  note "3 - three database VMs, no witness. Each holds a full copy of the data."
+}
+PG_HA_ONE="one VM"
+PG_HA_PAT="Patroni HA cluster"
+PG_REPLICA_IPS=(${PG_REPLICA_IPS:-}); PG_REPLICA_VMIDS=(${PG_REPLICA_VMIDS:-}); PG_REPLICA_NODES=(${PG_REPLICA_NODES:-})
+if [[ "$DB_MODE" == external_db ]]; then
+  [[ "${PG_HA:-none}" == patroni ]] && PG_HA_CHOICE="$PG_HA_PAT" || PG_HA_CHOICE="$PG_HA_ONE"
+  ask_explained PG_HA_CHOICE "One database VM, or a Patroni HA cluster?" pg_ha_help "$PG_HA_ONE" "$PG_HA_PAT"
+  [[ "$PG_HA_CHOICE" == "$PG_HA_PAT" ]] && PG_HA=patroni || PG_HA=none
+else
+  PG_HA=none
+fi
+if [[ "$PG_HA" == patroni ]]; then
+  PG_COUNT_CHOICE="${PG_COUNT:-3}"
+  ask_explained PG_COUNT_CHOICE "How many database VMs?" pg_count_help "2" "3"
+  PG_COUNT="$PG_COUNT_CHOICE"
+  note "The first database VM is the one above ($PG_IP)."
+  for (( i = 2; i <= PG_COUNT; i++ )); do
+    k=$(( i - 2 ))
+    # ask keeps a variable's current value on an empty answer, so start each VM clean.
+    ip=""; vmid=""; node=""
+    [[ "${PG_REPLICA_VMIDS[$k]:-}" == - ]] && PG_REPLICA_VMIDS[$k]=""
+    ask ip "Address for database VM $i" "${PG_REPLICA_IPS[$k]:-}"
+    while ! valid_ip "$ip"; do note "Not an IPv4 address."; ask ip "Address for database VM $i" ""; done
+    ask vmid "VM ID for database VM $i (blank: Proxmox picks)" "${PG_REPLICA_VMIDS[$k]:-}"
+    while [[ -n "$vmid" && ! "$vmid" =~ ^[0-9]+$ ]]; do note "A number, or blank."; ask vmid "VM ID for database VM $i (blank: Proxmox picks)" ""; done
+    ask node "Proxmox node for database VM $i" "${PG_REPLICA_NODES[$k]:-$PVE_NODE}"
+    PG_REPLICA_IPS[$k]="$ip"; PG_REPLICA_VMIDS[$k]="${vmid:--}"; PG_REPLICA_NODES[$k]="$node"
+  done
+  PG_REPLICA_IPS=("${PG_REPLICA_IPS[@]:0:PG_COUNT-1}"); PG_REPLICA_VMIDS=("${PG_REPLICA_VMIDS[@]:0:PG_COUNT-1}")
+  PG_REPLICA_NODES=("${PG_REPLICA_NODES[@]:0:PG_COUNT-1}")
+  if (( PG_COUNT == 2 )); then
+    note "Two database VMs need a witness, the third etcd vote."
+    ask WITNESS_IP "Address for the witness VM" "${WITNESS_IP:-}"
+    while ! valid_ip "$WITNESS_IP"; do note "Not an IPv4 address."; ask WITNESS_IP "Address for the witness VM" ""; done
+    ask WITNESS_VMID "VM ID for the witness (blank: Proxmox picks)" "${WITNESS_VMID:-}"
+    while [[ -n "$WITNESS_VMID" && ! "$WITNESS_VMID" =~ ^[0-9]+$ ]]; do note "A number, or blank."; ask WITNESS_VMID "VM ID for the witness (blank: Proxmox picks)" ""; done
+    ask WITNESS_NODE "Proxmox node for the witness" "${WITNESS_NODE:-$PVE_NODE}"
+  else
+    WITNESS_IP=""; WITNESS_VMID=""; WITNESS_NODE=""
+  fi
+  ask PG_VIP "Floating address for the database (on the leader; TAK connects to it)" "${PG_VIP:-}"
+  while ! valid_ip "$PG_VIP"; do note "Not an IPv4 address."; ask PG_VIP "Floating address for the database" ""; done
+else
+  PG_COUNT=1; PG_REPLICA_IPS=(); PG_REPLICA_VMIDS=(); PG_REPLICA_NODES=()
+  WITNESS_IP=""; WITNESS_VMID=""; WITNESS_NODE=""; PG_VIP=""
+fi
+
 say "3. Access"
 ask ADMIN_USER "Admin username on both VMs" "${ADMIN_USER:-takadmin}"
 ask SSH_KEY_FILE "Path to the admin SSH public key" "${SSH_KEY_FILE:-$HOME/.ssh/id_ed25519.pub}"
@@ -186,6 +249,15 @@ PG_DATA='$PG_DATA'
 DOCKER_POOL='$DOCKER_POOL'
 SERVER_IP_MODE='$SERVER_IP_MODE'
 DB_MODE='$DB_MODE'
+PG_HA='$PG_HA'
+PG_COUNT='$PG_COUNT'
+PG_REPLICA_IPS='${PG_REPLICA_IPS[*]}'
+PG_REPLICA_VMIDS='${PG_REPLICA_VMIDS[*]}'
+PG_REPLICA_NODES='${PG_REPLICA_NODES[*]}'
+WITNESS_IP='$WITNESS_IP'
+WITNESS_VMID='$WITNESS_VMID'
+WITNESS_NODE='$WITNESS_NODE'
+PG_VIP='$PG_VIP'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -197,6 +269,25 @@ insecure="false"
 [[ "$PVE_INSECURE" == "yes" ]] && insecure="true"
 tak_vmid_line="tak_vm_id = ${TAK_VMID:-null}"
 pg_vmid_line="pg_vm_id  = ${PG_VMID:-null}"
+
+# Patroni: the other database VMs, the witness and the floating address. VM IDs are
+# written only when every one was given ("-" marks a blank).
+ha_block=""
+if [[ "$PG_HA" == patroni ]]; then
+  q() { local o="" x; for x in "$@"; do o="${o:+$o, }\"$x\""; done; printf '[%s]' "$o"; }
+  ha_block=$'\n# Patroni HA: the other database VMs, and the address vip-manager keeps on the leader.\n'
+  ha_block+="pg_replica_ips   = $(q "${PG_REPLICA_IPS[@]}")"$'\n'
+  ha_block+="pg_replica_nodes = $(q "${PG_REPLICA_NODES[@]}")"$'\n'
+  if [[ " ${PG_REPLICA_VMIDS[*]} " != *" - "* ]]; then
+    ha_block+="pg_replica_vm_ids = [$(IFS=,; echo "${PG_REPLICA_VMIDS[*]}" | sed 's/,/, /g')]"$'\n'
+  fi
+  ha_block+="pg_address       = \"$PG_VIP\""$'\n'
+  if [[ -n "$WITNESS_IP" ]]; then
+    ha_block+="pg_witness_ip    = \"$WITNESS_IP\""$'\n'
+    ha_block+="pg_witness_node  = \"$WITNESS_NODE\""$'\n'
+    ha_block+="pg_witness_vm_id = ${WITNESS_VMID:-null}"$'\n'
+  fi
+fi
 
 # "Edit freely" means a rerun must not silently throw those edits away.
 if [[ -f "$OUT" ]]; then
@@ -246,6 +337,7 @@ pg_data_disk_gb  = $PG_DATA
 # Docker's default is 172.17.0.0/12; anything on-prem inside it becomes unreachable
 # from the TAK host, silently.
 docker_pool_base = "$DOCKER_POOL"
+$ha_block
 TFEOF
 
 say "Wrote $OUT"
@@ -261,13 +353,19 @@ else
   set_site_var infratak_block_ip_echo false
 fi
 set_site_var tak_db_mode "$DB_MODE"
+set_site_var pg_ha "$PG_HA"
+if [[ "$PG_HA" == patroni ]]; then
+  set_site_var patroni_vip_manager true
+else
+  set_site_var patroni_vip_manager false
+fi
 [[ "$DB_MODE" == two_server ]] && note "Two server: put takserver-core_*.deb and takserver-database_*.deb in ansible/files/."
 
 say "Still needed before you apply"
 note "export TF_VAR_pve_api_token='user@realm!tokenid=<uuid>'"
 note "The token needs PVEVMAdmin on /vms and Datastore.AllocateSpace on $DATASTORE."
-note "Set pg_host: $PG_IP in ansible/inventory/group_vars/all/90-site.yml after apply,"
-note "or take it from: tofu output -raw ansible_inventory"
+note "After apply, ansible/inventory-from-outputs.sh proxmox writes the inventory and pg_host"
+note "(${PG_VIP:-$PG_IP}) from tofu's outputs."
 
 if [[ "$RUN_PLAN" == "yes" ]]; then
   [[ -n "$TOFU" ]] || { bad "No tofu/terraform on PATH."; exit 1; }

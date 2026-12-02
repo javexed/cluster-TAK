@@ -1,0 +1,136 @@
+---
+# pg_ha: patroni - etcd, the store Patroni keeps the cluster's state and its leader lock
+# in, on every database member and on the witness when there is one (pg_witness). Run
+# from its own play in site.yml, on all of them at once: a member starting a new etcd
+# cluster waits for the others, so they must start together.
+#
+# No TLS and no authentication: etcd listens on the members' own addresses, and the
+# firewall admits only the other members. Production wants etcd's peer and client TLS -
+# the store decides who is leader.
+
+- name: Fail unless the members can outvote each other
+  ansible.builtin.assert:
+    that:
+      - groups['tak_db'] | length >= 2
+      - etcd_hosts | length >= 3
+      - etcd_hosts | length is odd
+    fail_msg: >-
+      etcd has {{ etcd_hosts | length }} member(s) ({{ etcd_hosts | join(', ') }}). It needs
+      an odd number, at least three: three or more database VMs (pg_replica_ips), or two
+      and a witness (pg_witness_ip). With an even number, losing half stops the cluster.
+  run_once: true
+
+- name: Wait for cloud-init before installing
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
+
+- name: Keep cloud-init's instance across snippet changes
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cloud_init_keep_instance.yml"
+
+- name: Install etcd
+  ansible.builtin.apt:
+    name: [etcd-server, etcd-client]
+    update_cache: true
+    state: present
+
+- name: Firewall - etcd between the members
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.0 }}"
+    proto: tcp
+    src: "{{ item.1 }}"
+  loop: "{{ [etcd_client_port, etcd_peer_port] | map('string')
+            | product(etcd_members | reject('eq', ansible_host)) | list }}"
+  loop_control:
+    label: "{{ item.0 }} from {{ item.1 }}"
+
+# The database members enable it in main.yml; the witness has nothing else that would.
+- name: Allow SSH before the firewall goes on (witness)
+  community.general.ufw:
+    rule: allow
+    name: OpenSSH
+  when: inventory_hostname not in groups['tak_db']
+
+- name: Enable the firewall (witness)
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming
+  when: inventory_hostname not in groups['tak_db']
+
+# The package starts a one-member etcd of its own on install. A member that has not yet
+# joined this cluster is reset before it does; the marker is what says it has.
+- name: Has this member joined the etcd cluster
+  ansible.builtin.stat:
+    path: /var/lib/etcd/.tak-cluster
+  register: etcd_joined
+
+- name: Stop the package's own etcd
+  ansible.builtin.systemd:
+    name: etcd
+    state: stopped
+  when: not etcd_joined.stat.exists
+
+- name: Clear the package's one-member data
+  ansible.builtin.shell: find /var/lib/etcd -mindepth 1 -delete
+  changed_when: true
+  when: not etcd_joined.stat.exists
+
+# No TLS and no authentication: etcd listens on the members' own addresses, and the
+# firewall above admits only the other members. Production wants etcd's peer and client
+# TLS - the store decides who is leader.
+- name: etcd configuration
+  ansible.builtin.copy:
+    dest: /etc/default/etcd
+    mode: '0644'
+    content: |
+      # Managed by Ansible (postgres role, pg_ha: patroni).
+      ETCD_NAME="{{ inventory_hostname }}"
+      ETCD_DATA_DIR="/var/lib/etcd/default"
+      ETCD_LISTEN_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
+      ETCD_LISTEN_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
+      ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
+      ETCD_ADVERTISE_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }}"
+      ETCD_INITIAL_CLUSTER="{% for h in etcd_hosts %}{{ h }}=http://{{ hostvars[h].ansible_host }}:{{ etcd_peer_port }}{{ ',' if not loop.last }}{% endfor %}"
+      ETCD_INITIAL_CLUSTER_TOKEN="{{ patroni_scope }}-etcd"
+      # Read only when the member first forms the cluster: etcd ignores it once it has
+      # data, so it stays as it was then rather than change, and restart etcd, on a rerun.
+      ETCD_INITIAL_CLUSTER_STATE="new"
+  register: etcd_conf
+
+# Without --no-block a first member waits for the others, which this loop has not
+# started yet.
+- name: Start etcd
+  ansible.builtin.command: systemctl start --no-block etcd
+  changed_when: true
+  when: not etcd_joined.stat.exists
+
+- name: Restart etcd for a changed configuration
+  ansible.builtin.systemd:
+    name: etcd
+    state: restarted
+  when: etcd_joined.stat.exists and etcd_conf is changed
+
+- name: Wait for etcd to have every member healthy
+  ansible.builtin.command: >-
+    etcdctl --endpoints={{ etcd_members | map('regex_replace', '^(.*)$', 'http://\1:' ~ etcd_client_port) | join(',') }}
+    endpoint health
+  environment:
+    ETCDCTL_API: "3"
+  register: etcd_health
+  until: etcd_health.rc == 0
+  retries: 30
+  delay: 5
+  changed_when: false
+
+- name: Mark this member as joined
+  ansible.builtin.file:
+    path: /var/lib/etcd/.tak-cluster
+    state: touch
+    modification_time: preserve
+    access_time: preserve
+
+- name: Start etcd at boot
+  ansible.builtin.systemd:
+    name: etcd
+    enabled: true
+
