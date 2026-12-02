@@ -41,8 +41,9 @@ patroni_rewind_user: rewind_user
 patroni_synchronous_mode: true
 etcd_client_port: 2379
 etcd_peer_port: 2380
-# Hold pg_host (pg_address in tofu) on the leader with vip-manager. False when something
-# else routes it to the leader, such as HAProxy checking Patroni's /primary.
+# Hold pg_host (pg_address in tofu) on the leader with vip-manager. Dormant: a Patroni
+# cluster comes with a TAK cluster, whose load balancers route pg_host to the leader
+# (HAProxy checking Patroni's /primary). False switches vip-manager off if it was on.
 patroni_vip_manager: false
 # The address vip-manager holds: pg_host, which is what TAK connects to.
 patroni_vip: "{{ pg_host }}"
