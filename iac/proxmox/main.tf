@@ -89,7 +89,7 @@ resource "proxmox_virtual_environment_vm" "tak" {
   # One VM at a time. Both import the cloud image onto the same datastore, and on a
   # busy ZFS pool two concurrent imports made `zfs create` time out ("scsi0: unable to
   # parse volume ID"), leaving this VM tainted. Costs about a minute and a half.
-  depends_on = [proxmox_virtual_environment_vm.pg]
+  depends_on = [proxmox_virtual_environment_vm.pg, proxmox_virtual_environment_file.tak_user_data]
 
   # The guest agent is what lets Proxmox report the VM's address and shut it down
   # cleanly. cloud-init installs qemu-guest-agent; without it, `tofu apply` waits for an
@@ -134,8 +134,11 @@ resource "proxmox_virtual_environment_vm" "tak" {
   }
 
   initialization {
+    # Written out rather than taken from the snippet resource: an edit to the cloud-init
+    # template replaces the snippet, and its "known after apply" id would then rebuild
+    # this running VM - for a file read only at first boot. depends_on keeps the order.
     datastore_id      = var.datastore
-    user_data_file_id = proxmox_virtual_environment_file.tak_user_data.id
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.tak_name}-user-data.yaml"
 
     ip_config {
       ipv4 {
@@ -169,6 +172,8 @@ resource "proxmox_virtual_environment_vm" "pg" {
   node_name = var.pve_node
   vm_id     = var.pg_vm_id
   tags      = var.tags
+
+  depends_on = [proxmox_virtual_environment_file.pg_user_data]
 
   agent {
     enabled = true
@@ -207,8 +212,9 @@ resource "proxmox_virtual_environment_vm" "pg" {
   }
 
   initialization {
+    # Written out, as for the TAK host: a template edit must not rebuild the database VM.
     datastore_id      = var.datastore
-    user_data_file_id = proxmox_virtual_environment_file.pg_user_data.id
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.pg_name}-user-data.yaml"
 
     ip_config {
       ipv4 {
