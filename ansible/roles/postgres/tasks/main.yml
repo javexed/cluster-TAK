@@ -37,6 +37,10 @@
 - name: Wait for cloud-init before touching the data disk
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
 
+- name: Keep cloud-init's instance across snippet changes
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cloud_init_keep_instance.yml"
+  when: not local_database | bool
+
 # Before the install: installing creates the cluster wherever the directory sits.
 - name: Confirm the data directory is on its own disk
   ansible.builtin.command: "findmnt -n -o SOURCE --target {{ postgres_data_dir }}"
