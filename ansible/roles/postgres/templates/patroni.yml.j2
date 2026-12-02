@@ -44,8 +44,8 @@ bootstrap:
       use_pg_rewind: true
       use_slots: true
       parameters:
-        # As the standalone server had them; a standby needs at least the leader's.
-        max_connections: 100
+        # A standby needs at least the leader's, so it is the cluster's, in etcd.
+        max_connections: {{ postgres_max_connections }}
         max_wal_senders: 10
         max_replication_slots: 10
         wal_level: replica
@@ -83,6 +83,8 @@ postgresql:
     ssl_cert_file: /etc/ssl/certs/ssl-cert-snakeoil.pem
     ssl_key_file: /etc/ssl/private/ssl-cert-snakeoil.key
     password_encryption: scram-sha-256
+    # Per member: it follows the member's own memory.
+    shared_buffers: {{ postgres_shared_buffers_mb }}MB
   # Patroni writes pg_hba.conf from this, on every member alike: whichever is leader
   # takes TAK's connections.
   pg_hba:

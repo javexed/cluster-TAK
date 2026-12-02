@@ -213,6 +213,30 @@
   retries: 120
   delay: 10
 
+# --- settings that need a restart ------------------------------------------------
+# bootstrap.dcs only seeds a new cluster: an existing one gets max_connections through
+# etcd. Then restart whoever reports pending_restart, without stopping writes for longer
+# than a switchover.
+- name: The cluster-wide settings in etcd
+  ansible.builtin.command: patronictl -c /etc/patroni/config.yml show-config
+  become_user: postgres
+  register: dcs_config
+  changed_when: false
+  run_once: true
+
+- name: max_connections for the cluster
+  ansible.builtin.command:
+    argv: [patronictl, -c, /etc/patroni/config.yml, edit-config, --force,
+           -p, "max_connections={{ postgres_max_connections }}"]
+  become_user: postgres
+  run_once: true
+  when: >-
+    ((dcs_config.stdout | from_yaml).postgresql.parameters.max_connections | default(0) | int)
+    != (postgres_max_connections | int)
+
+- name: Restart members whose settings need it, standbys first
+  ansible.builtin.include_tasks: patroni_rolling_restart.yml
+
 # --- the floating address (patroni_vip_manager) ---------------------------------
 # vip-manager holds patroni_vip (pg_host) on whichever member holds Patroni's leader key in etcd, so TAK
 # reaches the leader without anything in front of the cluster. Off when something else

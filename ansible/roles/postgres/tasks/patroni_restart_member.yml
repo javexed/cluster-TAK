@@ -1,0 +1,17 @@
+---
+# One member's restart through Patroni, waited on until it is streaming again.
+- name: Restart {{ restart_member }}
+  ansible.builtin.command:
+    argv: [patronictl, -c, /etc/patroni/config.yml, restart, "{{ patroni_scope }}", "{{ restart_member }}", --force]
+  become_user: postgres
+  changed_when: true
+  run_once: true
+
+- name: Wait for {{ restart_member }} to be back
+  ansible.builtin.uri:
+    url: "http://{{ hostvars[restart_member].ansible_host }}:{{ patroni_restapi_port }}/health"
+  register: member_back
+  until: member_back.status == 200
+  retries: 60
+  delay: 5
+  run_once: true

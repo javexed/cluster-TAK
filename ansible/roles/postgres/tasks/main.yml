@@ -175,6 +175,18 @@
           {% endfor %}
       notify: restart postgresql
 
+    - name: Connections and shared buffers, as tak.gov sizes them
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
+        regexp: '^#?{{ item.0 }}\s*='
+        line: "{{ item.0 }} = {{ item.1 }}"
+      loop:
+        - [max_connections, "{{ postgres_max_connections }}"]
+        - [shared_buffers, "{{ postgres_shared_buffers_mb }}MB"]
+      loop_control:
+        label: "{{ item.0 }}"
+      notify: restart postgresql
+
     - name: Require scram, not md5
       ansible.builtin.lineinfile:
         path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
