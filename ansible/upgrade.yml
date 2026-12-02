@@ -52,13 +52,11 @@
           - not (local_database | default(false) | bool)
           - not (cluster_mode | default(false) | bool) or tak_db_mode == 'external_db'
           - tak_version in tak_pg_majors
-          - pg_ha | default('none') == 'none'
         fail_msg: >-
           upgrade.yml needs -e upgrade_confirm=true, given only after every VM is
           snapshotted. It handles TAK with the Proxmox database VM (not Azure, not
           local_database; a cluster with external_db only), to a release listed in
-          tak_pg_majors (read "{{ tak_version }}" from the package names). Not yet with
-          pg_ha: patroni.
+          tak_pg_majors (read "{{ tak_version }}" from the package names).
 
     - name: Read the installed TAK release
       ansible.builtin.command:
@@ -160,6 +158,17 @@
     - name: Nothing to do here (two_server - infra-TAK upgrades Server One itself)
       ansible.builtin.meta: end_play
       when: target_major | length == 0 or tak_db_mode == 'two_server'
+
+    # pg_ha: patroni - every member, through Patroni, not pg_upgradecluster per host.
+    - name: Upgrade the Patroni cluster
+      ansible.builtin.include_role:
+        name: postgres
+        tasks_from: patroni_upgrade
+      when: pg_ha | default('none') == 'patroni'
+
+    - name: Done (Patroni)
+      ansible.builtin.meta: end_play
+      when: pg_ha | default('none') == 'patroni'
 
     - name: Read the clusters on this host
       ansible.builtin.command: pg_lsclusters --no-header

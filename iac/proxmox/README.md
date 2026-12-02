@@ -105,8 +105,11 @@ stops writes - the remaining member stays read-only rather than risk two leaders
 one of the others is back. Production needs a third machine, even a small one, for the
 third member.
 
-`upgrade.yml` does not handle a Patroni cluster yet: a major PostgreSQL upgrade under
-Patroni is a separate procedure.
+`upgrade.yml` moves a Patroni cluster to a new PostgreSQL major as part of a TAK
+upgrade: Patroni stops (standbys first), `pg_upgrade` copies the leader's data into a
+cluster of the new major, Patroni's state in etcd is cleared and Patroni starts the
+leader on the new major, and the standbys are copied from it afresh. The old major's data
+stays on every member, stopped; on the leader it is the way back.
 
 ## Gotchas worth knowing before you hit them
 
