@@ -1,0 +1,13 @@
+---
+# Stop every TAK process on a cluster member: the full service and the per-role units, and
+# any JVM left behind (TAK's init script leaks retention JVMs). Fails if one survives.
+- name: Stop TAK and clear leftover JVMs
+  ansible.builtin.shell: |
+    systemctl stop takserver 2>/dev/null
+    systemctl stop takserver-messaging takserver-api takserver-config takserver-retention 2>/dev/null
+    pkill -u tak java 2>/dev/null; sleep 5
+    pkill -9 -u tak java 2>/dev/null; sleep 2
+    pgrep -u tak java | wc -l
+  register: tak_left
+  changed_when: true
+  failed_when: tak_left.stdout | int != 0

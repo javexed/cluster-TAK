@@ -24,11 +24,21 @@
 #     database VM and TAK's running state to it;
 #   - checks the installed release, the PostgreSQL major, the schema and the row counts.
 #
-# Single TAK host, Proxmox database VM (external_db or two_server). A cluster needs a
-# rolling upgrade; Azure upgrades Flexible Server's major in Azure.
+# Proxmox database VM, external_db or two_server; Azure upgrades Flexible Server's major in
+# Azure. A cluster (cluster_mode, external_db) is upgraded as a planned outage, never one
+# host at a time: members of different releases cannot share the database, and 5.7 does
+# not run on PostgreSQL 18. Every member stops, the database is upgraded once, infra-TAK
+# updates the primary (which migrates the schema) and then each secondary, and every member
+# is left STOPPED: infra-TAK's update starts full TAK, and a cluster needs its ordered start
+# (one config node, then messaging + api on the rest).
+# Take the members out of the load balancers for the outage: each one serves on its own for
+# a minute or so between infra-TAK's update and the stop that follows it. And infra-TAK's
+# update waits for TAK to come up, so a member must be standalone while it runs: a 5.8 TAK
+# joining a grid of the old release's Ignite servers (5.7 ships Ignite 2.17, 5.8 2.18) hangs
+# at startup. Those servers move to the new release's Ignite before the ordered start.
 
-- name: Upgrade - check and prepare the TAK host
-  hosts: tak_primary
+- name: Upgrade - check and prepare the TAK hosts
+  hosts: tak_hosts
   gather_facts: true
   vars:
     # two_server installs the core package only on this host.
@@ -39,14 +49,14 @@
         that:
           - upgrade_confirm | default(false) | bool
           - platform == 'proxmox'
-          - not (cluster_mode | default(false) | bool)
           - not (local_database | default(false) | bool)
+          - not (cluster_mode | default(false) | bool) or tak_db_mode == 'external_db'
           - tak_version in tak_pg_majors
         fail_msg: >-
-          upgrade.yml needs -e upgrade_confirm=true, given only after both VMs are
-          snapshotted. It handles a single TAK host with the Proxmox database VM (not Azure,
-          not cluster_mode, not local_database), to a release listed in tak_pg_majors
-          (read "{{ tak_version }}" from the package names).
+          upgrade.yml needs -e upgrade_confirm=true, given only after every VM is
+          snapshotted. It handles TAK with the Proxmox database VM (not Azure, not
+          local_database; a cluster with external_db only), to a release listed in
+          tak_pg_majors (read "{{ tak_version }}" from the package names).
 
     - name: Read the installed TAK release
       ansible.builtin.command:
@@ -67,6 +77,15 @@
         fail_msg: >-
           Installed TAK {{ tak_installed.stdout }} -> package {{ tak_version }}. Only an
           upgrade between releases listed in tak_pg_majors is handled.
+
+    - name: Every member runs the same release
+      ansible.builtin.assert:
+        that: groups['tak_hosts'] | map('extract', hostvars, 'tak_from') | unique | length == 1
+        fail_msg: >-
+          The TAK hosts run different releases:
+          {{ dict(groups['tak_hosts'] | zip(groups['tak_hosts'] | map('extract', hostvars, 'tak_from'))) }}.
+          Bring them to one release first.
+      run_once: true
 
     - name: Nothing to do
       ansible.builtin.meta: end_play
@@ -89,10 +108,12 @@
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/verify_database_deb.yml"
       when: tak_db_mode == 'two_server'
 
+    # The database is shared, so its rows are counted once, from the primary.
     - name: The PostgreSQL client for the checks
       ansible.builtin.package:
         name: "{{ 'postgresql' if ansible_os_family == 'RedHat' else 'postgresql-client' }}"
         state: present
+      when: inventory_hostname == groups['tak_primary'][0]
 
     - name: The password TAK logs in with (two_server)
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/coreconfig_db_password.yml"
@@ -100,10 +121,12 @@
 
     - name: Count the rows TAK's data lives in
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/tak_data_counts.yml"
+      when: inventory_hostname == groups['tak_primary'][0]
 
     - name: Keep the counts from before
       ansible.builtin.set_fact:
         counts_before: "{{ tak_data_counts }}"
+      when: inventory_hostname == groups['tak_primary'][0]
 
     - name: Hold Guard Dog's alerts for the upgrade
       ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 180 TAK {{ tak_from }} to {{ tak_version }} upgrade
@@ -117,8 +140,13 @@
         name: takserver
         state: stopped
       when:
+        - not (cluster_mode | default(false) | bool)
         - tak_db_mode == 'external_db'
         - tak_pg_majors[tak_from] != tak_pg_majors[tak_version]
+
+    - name: Stop TAK on every cluster member
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/stop_tak_member.yml"
+      when: cluster_mode | default(false) | bool
 
 - name: Upgrade - PostgreSQL on the database VM
   hosts: tak_db
@@ -236,8 +264,11 @@
       become_user: postgres
       changed_when: false
 
+# One host at a time, the primary first: its update runs SchemaManager on the shared schema.
 - name: Upgrade - TAK Server through infra-TAK
-  hosts: tak_primary
+  hosts: tak_primary:tak_secondary
+  serial: 1
+  order: inventory
   gather_facts: false
   tasks:
     - name: Nothing to do
@@ -319,8 +350,14 @@
                 and (tak_update_log.json.entries | default([]) | select('search', 'nothing to carry') | list)
              else '' }}
 
+    # infra-TAK's update has started full TAK here. A cluster runs one config node and only
+    # messaging + api on the rest, started in order, so leave this member stopped.
+    - name: Stop TAK again on a cluster member
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/stop_tak_member.yml"
+      when: cluster_mode | default(false) | bool
+
 - name: Upgrade - check the result
-  hosts: tak_primary
+  hosts: tak_hosts
   gather_facts: false
   vars:
     tak_pkg_name: "{{ 'takserver-core' if tak_db_mode == 'two_server' else 'takserver' }}"
@@ -336,6 +373,11 @@
       register: tak_installed_after
       changed_when: false
 
+    - name: The release is installed
+      ansible.builtin.assert:
+        that: tak_installed_after.stdout is match('^' ~ (tak_version | regex_escape) ~ '-')
+        fail_msg: "Installed {{ tak_installed_after.stdout }}, expected {{ tak_version }}."
+
     # two_server: the database package's upgrade may generate a new password.
     - name: The password TAK logs in with now (two_server)
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/coreconfig_db_password.yml"
@@ -343,11 +385,12 @@
 
     - name: Count the rows again
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/tak_data_counts.yml"
+      when: inventory_hostname == groups['tak_primary'][0]
 
-    - name: The release is installed and no data went missing
+    - name: No data went missing
+      when: inventory_hostname == groups['tak_primary'][0]
       ansible.builtin.assert:
         that:
-          - tak_installed_after.stdout is match('^' ~ (tak_version | regex_escape) ~ '-')
           - tak_data_counts['_pg_major'] | int == upgrade_target_major | int
           - tak_data_counts['_schema_tables'] | int > 40
           - lost | length == 0
@@ -361,6 +404,7 @@
              set _ = l.append(k ~ ' ' ~ v ~ ' -> ' ~ tak_data_counts.get(k, 0)) %}{% endfor %}{{ l }}
 
     - name: Rows before and after
+      when: inventory_hostname == groups['tak_primary'][0]
       ansible.builtin.debug:
         msg: >-
           {% set d = {} %}{% for k, v in counts_before.items() %}{%
@@ -371,3 +415,12 @@
       args:
         removes: /opt/tak-guarddog/gd-quiet.sh
       changed_when: true
+
+    - name: The cluster is stopped
+      ansible.builtin.debug:
+        msg: >-
+          TAK {{ tak_version }} is installed on every member and TAK is stopped on all of
+          them. Start the cluster in order: the primary first (it is the config node), then
+          messaging and api on each secondary.
+      when: cluster_mode | default(false) | bool
+      run_once: true
