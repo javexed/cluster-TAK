@@ -1,0 +1,67 @@
+---
+# Restart the members Patroni reports as pending_restart: each standby, then - if the
+# leader needs it too - a switchover to the synchronous standby and a restart of the old
+# leader as a standby. Writes stop only for the switchover (about 2 s with vip-manager).
+# Run on every tak_db host; the work happens once, through patronictl on one member.
+
+# Patroni notices a changed setting at its next cycle (loop_wait, 10 s).
+- name: Let Patroni pick up the new settings
+  ansible.builtin.pause:
+    seconds: 15
+  run_once: true
+
+- name: Which members need a restart
+  ansible.builtin.uri:
+    url: "http://{{ hostvars[item].ansible_host }}:{{ patroni_restapi_port }}/patroni"
+    return_content: true
+  loop: "{{ groups['tak_db'] }}"
+  register: member_state
+  run_once: true
+
+- name: Work out the plan
+  ansible.builtin.set_fact:
+    restart_standbys: "{{ member_state.results | rejectattr('json.role', 'eq', 'primary') | selectattr('json.pending_restart', 'defined') | selectattr('json.pending_restart') | map(attribute='item') | list }}"
+    restart_leader: "{{ member_state.results | selectattr('json.role', 'eq', 'primary') | selectattr('json.pending_restart', 'defined') | selectattr('json.pending_restart') | map(attribute='item') | list }}"
+  run_once: true
+
+- name: Restart each standby that needs it
+  ansible.builtin.include_tasks: patroni_restart_member.yml
+  loop: "{{ restart_standbys }}"
+  loop_control:
+    loop_var: restart_member
+
+- name: The leader
+  when: restart_leader | length > 0
+  run_once: true
+  block:
+    # A standby just restarted is named synchronous again only at Patroni's next cycle,
+    # and only the synchronous standby may take over.
+    - name: The synchronous standby to hand over to
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/cluster"
+        return_content: true
+      register: cluster_now
+      until: cluster_now.json.members | selectattr('role', 'eq', 'sync_standby') | list | length > 0
+      retries: 30
+      delay: 2
+
+    - name: Switch over to it
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/config.yml, switchover, --force,
+               --leader, "{{ restart_leader[0] }}",
+               --candidate, "{{ (cluster_now.json.members | selectattr('role', 'eq', 'sync_standby') | first).name }}"]
+      become_user: postgres
+      changed_when: true
+
+    - name: Wait for the new leader
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[(cluster_now.json.members | selectattr('role', 'eq', 'sync_standby') | first).name].ansible_host }}:{{ patroni_restapi_port }}/primary"
+      register: new_primary
+      until: new_primary.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Restart the old leader, now a standby
+      ansible.builtin.include_tasks: patroni_restart_member.yml
+      vars:
+        restart_member: "{{ restart_leader[0] }}"

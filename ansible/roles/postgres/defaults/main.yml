@@ -6,6 +6,13 @@
 postgres_major: "{{ tak_pg_majors[tak_version] }}"
 postgres_data_dir: /var/lib/postgresql
 
+# Sized as tak.gov's own database package sets them (takserver-database's
+# db-utils/postgresql.conf, which two-server mode installs): 2100 connections - every TAK
+# process keeps a pool, and every TAK host adds its own - and 2560 MB of shared buffers,
+# here capped at a quarter of the machine's memory so a small VM still starts.
+postgres_max_connections: 2100
+postgres_shared_buffers_mb: "{{ [2560, (ansible_memtotal_mb * 0.25) | int] | min }}"
+
 # Who may reach 5432. The TAK host, and nothing else: this server has no business
 # being reachable from the rest of the network.
 # On the TAK host itself, only the loopback.
@@ -34,8 +41,9 @@ patroni_rewind_user: rewind_user
 patroni_synchronous_mode: true
 etcd_client_port: 2379
 etcd_peer_port: 2380
-# Hold pg_host (pg_address in tofu) on the leader with vip-manager. False when something
-# else routes it to the leader, such as HAProxy checking Patroni's /primary.
+# Hold pg_host (pg_address in tofu) on the leader with vip-manager. Dormant: a Patroni
+# cluster comes with a TAK cluster, whose load balancers route pg_host to the leader
+# (HAProxy checking Patroni's /primary). False switches vip-manager off if it was on.
 patroni_vip_manager: false
 # The address vip-manager holds: pg_host, which is what TAK connects to.
 patroni_vip: "{{ pg_host }}"

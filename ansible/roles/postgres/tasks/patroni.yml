@@ -213,10 +213,67 @@
   retries: 120
   delay: 10
 
+# --- settings that need a restart ------------------------------------------------
+# bootstrap.dcs only seeds a new cluster: an existing one gets max_connections through
+# etcd. Then restart whoever reports pending_restart, without stopping writes for longer
+# than a switchover.
+- name: The cluster-wide settings in etcd
+  ansible.builtin.command: patronictl -c /etc/patroni/config.yml show-config
+  become_user: postgres
+  register: dcs_config
+  changed_when: false
+  run_once: true
+
+- name: max_connections for the cluster
+  ansible.builtin.command:
+    argv: [patronictl, -c, /etc/patroni/config.yml, edit-config, --force,
+           -p, "max_connections={{ postgres_max_connections }}"]
+  become_user: postgres
+  run_once: true
+  when: >-
+    ((dcs_config.stdout | from_yaml).postgresql.parameters.max_connections | default(0) | int)
+    != (postgres_max_connections | int)
+
+- name: Restart members whose settings need it, standbys first
+  ansible.builtin.include_tasks: patroni_rolling_restart.yml
+
 # --- the floating address (patroni_vip_manager) ---------------------------------
 # vip-manager holds patroni_vip (pg_host) on whichever member holds Patroni's leader key in etcd, so TAK
 # reaches the leader without anything in front of the cluster. Off when something else
-# routes pg_host to the leader (HAProxy checking /primary).
+# routes pg_host to the leader (HAProxy checking /primary) - which is how a cluster is
+# built; vip-manager is a dormant option, not offered by configure.sh.
+# Off: stopped and disabled if an earlier run turned it on, so the address it held goes.
+- name: Is vip-manager installed
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system/vip-manager.service
+  register: vip_unit
+  when: not patroni_vip_manager | bool
+
+- name: vip-manager off
+  ansible.builtin.systemd:
+    name: vip-manager
+    state: stopped
+    enabled: false
+  when: not patroni_vip_manager | bool and vip_unit.stat.exists
+
+# Stopping it leaves the address on whichever member held it. The address is the one
+# vip-manager was given, not patroni_vip now.
+- name: Release the address vip-manager held
+  ansible.builtin.shell: |
+    set -o pipefail
+    [ -f /etc/default/vip-manager ] || exit 0
+    vip=$(sed -n 's/^VIP_IP="\{0,1\}\([0-9.]*\)"\{0,1\}$/\1/p' /etc/default/vip-manager)
+    iface=$(sed -n 's/^VIP_IFACE="\{0,1\}\([A-Za-z0-9._-]*\)"\{0,1\}$/\1/p' /etc/default/vip-manager)
+    [ -n "$vip" ] && [ -n "$iface" ] || exit 0
+    addr=$(ip -o -4 addr show dev "$iface" | awk -v v="$vip" '{split($4, a, "/"); if (a[1] == v) print $4}')
+    [ -n "$addr" ] || exit 0
+    ip addr del "$addr" dev "$iface" && echo "released $addr"
+  args:
+    executable: /bin/bash
+  register: vip_release
+  changed_when: "'released' in vip_release.stdout"
+  when: not patroni_vip_manager | bool and vip_unit.stat.exists
+
 - name: vip-manager
   when: patroni_vip_manager | bool
   block:
