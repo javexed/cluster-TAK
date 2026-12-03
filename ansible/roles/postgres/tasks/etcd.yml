@@ -64,51 +64,54 @@
     path: /var/lib/etcd/.tak-cluster
   register: etcd_joined
 
-- name: Stop the package's own etcd
-  ansible.builtin.systemd:
-    name: etcd
-    state: stopped
-  when: not etcd_joined.stat.exists
+- name: Which members have joined
+  ansible.builtin.set_fact:
+    etcd_joined_hosts: "{{ ansible_play_hosts | select('in', etcd_hosts) | map('extract', hostvars, ['etcd_joined', 'stat', 'exists']) | zip(ansible_play_hosts | select('in', etcd_hosts)) | selectattr(0) | map(attribute=1) | list }}"
+  run_once: true
 
-- name: Clear the package's one-member data
-  ansible.builtin.shell: find /var/lib/etcd -mindepth 1 -delete
-  changed_when: true
-  when: not etcd_joined.stat.exists
+# --- a new cluster: no member has joined yet -------------------------------------
+- name: Form a new cluster
+  when: etcd_joined_hosts | length == 0
+  block:
+    - name: Stop the package's own etcd
+      ansible.builtin.systemd:
+        name: etcd
+        state: stopped
 
-# No TLS and no authentication: etcd listens on the members' own addresses, and the
-# firewall above admits only the other members. Production wants etcd's peer and client
-# TLS - the store decides who is leader.
-- name: etcd configuration
-  ansible.builtin.copy:
-    dest: /etc/default/etcd
-    mode: '0644'
-    content: |
-      # Managed by Ansible (postgres role, pg_ha: patroni).
-      ETCD_NAME="{{ inventory_hostname }}"
-      ETCD_DATA_DIR="/var/lib/etcd/default"
-      ETCD_LISTEN_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
-      ETCD_LISTEN_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
-      ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
-      ETCD_ADVERTISE_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }}"
-      ETCD_INITIAL_CLUSTER="{% for h in etcd_hosts %}{{ h }}=http://{{ hostvars[h].ansible_host }}:{{ etcd_peer_port }}{{ ',' if not loop.last }}{% endfor %}"
-      ETCD_INITIAL_CLUSTER_TOKEN="{{ patroni_scope }}-etcd"
-      # Read only when the member first forms the cluster: etcd ignores it once it has
-      # data, so it stays as it was then rather than change, and restart etcd, on a rerun.
-      ETCD_INITIAL_CLUSTER_STATE="new"
-  register: etcd_conf
+    - name: Clear the package's one-member data
+      ansible.builtin.shell: find /var/lib/etcd -mindepth 1 -delete
+      changed_when: true
 
-# Without --no-block a first member waits for the others, which this loop has not
-# started yet.
-- name: Start etcd
-  ansible.builtin.command: systemctl start --no-block etcd
-  changed_when: true
-  when: not etcd_joined.stat.exists
+    # No TLS and no authentication: etcd listens on the members' own addresses, and the
+    # firewall above admits only the other members. Production wants etcd's peer and
+    # client TLS - the store decides who is leader.
+    - name: etcd configuration
+      ansible.builtin.template:
+        src: etcd.default.j2
+        dest: /etc/default/etcd
+        mode: '0644'
+      vars:
+        etcd_initial_cluster: "{% for h in etcd_hosts %}{{ h }}=http://{{ hostvars[h].ansible_host }}:{{ etcd_peer_port }}{{ ',' if not loop.last }}{% endfor %}"
+        etcd_initial_state: new
 
-- name: Restart etcd for a changed configuration
-  ansible.builtin.systemd:
-    name: etcd
-    state: restarted
-  when: etcd_joined.stat.exists and etcd_conf is changed
+    # Without --no-block a first member waits for the others, which this loop has not
+    # started yet.
+    - name: Start etcd
+      ansible.builtin.command: systemctl start --no-block etcd
+      changed_when: true
+
+# --- a running cluster: add the members that have not joined, one at a time ---------
+# etcd takes one new member at a time: announced to the cluster (member add), then
+# started with the current member list and the state "existing", then healthy, then the
+# next. A joined member's own config is left as it is: etcd reads the INITIAL_* settings
+# only when a member first starts, and restarting members together loses the quorum.
+- name: Add each new member to the running cluster
+  ansible.builtin.include_tasks: etcd_join_member.yml
+  loop: "{{ etcd_hosts | select('in', ansible_play_hosts) | reject('in', etcd_joined_hosts) | list }}"
+  loop_control:
+    loop_var: etcd_new_member
+  when: etcd_joined_hosts | length > 0
+  run_once: true
 
 - name: Wait for etcd to have every member healthy
   ansible.builtin.command: >-

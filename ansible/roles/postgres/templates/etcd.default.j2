@@ -1,0 +1,11 @@
+# Managed by Ansible (postgres role, pg_ha: patroni). The INITIAL_* settings are read only
+# when this member first starts; afterwards etcd keeps its membership in its data.
+ETCD_NAME="{{ etcd_member_name | default(inventory_hostname) }}"
+ETCD_DATA_DIR="/var/lib/etcd/default"
+ETCD_LISTEN_PEER_URLS="http://{{ etcd_member_ip | default(ansible_host) }}:{{ etcd_peer_port }}"
+ETCD_LISTEN_CLIENT_URLS="http://{{ etcd_member_ip | default(ansible_host) }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
+ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ etcd_member_ip | default(ansible_host) }}:{{ etcd_peer_port }}"
+ETCD_ADVERTISE_CLIENT_URLS="http://{{ etcd_member_ip | default(ansible_host) }}:{{ etcd_client_port }}"
+ETCD_INITIAL_CLUSTER="{{ etcd_initial_cluster }}"
+ETCD_INITIAL_CLUSTER_TOKEN="{{ patroni_scope }}-etcd"
+ETCD_INITIAL_CLUSTER_STATE="{{ etcd_initial_state }}"

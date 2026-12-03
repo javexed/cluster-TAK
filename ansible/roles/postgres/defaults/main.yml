@@ -39,6 +39,10 @@ patroni_rewind_user: rewind_user
 # acknowledged. Not strict: with every standby down the leader carries on alone rather
 # than stop TAK writing.
 patroni_synchronous_mode: true
+# How many standbys each commit waits for. With 1, losing the leader and its synchronous
+# standby together leaves no member that is sure to have every commit, and Patroni promotes
+# none. With 2 (four or more database members), any two can be lost together.
+patroni_synchronous_node_count: 1
 etcd_client_port: 2379
 etcd_peer_port: 2380
 # Hold pg_host (pg_address in tofu) on the leader with vip-manager. Dormant: a Patroni
