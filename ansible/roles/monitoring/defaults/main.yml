@@ -7,9 +7,8 @@ checkd_version: 0.1.0
 checkd_sha256: 25729e9e4ecfec80fd2b56a1e48ebcf415483e003a0d1cabf6cb1568353f81dc
 checkd_url: "https://github.com/javexed/checkd/releases/download/v{{ checkd_version }}/checkd-{{ checkd_version }}-linux-x86_64"
 
-# A commit, not a release: v0.1.0 listens on localhost only and needs a proxy for HTTPS;
-# serving HTTPS itself ([tls] self_signed) came after it. Move to the next release tag.
-nuthatch_version: 8bae043405c1fa554eac11bc9fb2b362002aa7a5
+# 0.2.0 or later: serving HTTPS itself ([tls] self_signed) came after 0.1.0.
+nuthatch_version: v0.2.0
 nuthatch_repo: https://github.com/javexed/nuthatch.git
 nuthatch_dir: /opt/nuthatch
 # nuthatch needs Node 22.18 or later; Ubuntu ships older.
