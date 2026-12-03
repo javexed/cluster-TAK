@@ -8,6 +8,9 @@
 - name: Wait for cloud-init before checking what it built
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
 
+- name: Keep cloud-init's instance across snippet changes
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cloud_init_keep_instance.yml"
+
 - name: Collect overlay state
   when: cluster_mode | bool
   block:

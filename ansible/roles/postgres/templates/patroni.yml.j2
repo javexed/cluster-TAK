@@ -1,0 +1,107 @@
+# Managed by Ansible (postgres role, pg_ha: patroni). Holds passwords: 0600 postgres.
+scope: {{ patroni_scope }}
+name: {{ inventory_hostname }}
+
+log:
+  type: plain
+  level: INFO
+
+restapi:
+  listen: {{ ansible_host }}:{{ patroni_restapi_port }}
+  connect_address: {{ ansible_host }}:{{ patroni_restapi_port }}
+  # Reads (/primary, /health, /cluster) stay open for the routing in front; anything that
+  # changes the cluster needs these.
+  authentication:
+    username: {{ patroni_restapi_user }}
+    password: "{{ patroni_restapi_password }}"
+
+ctl:
+  authentication:
+    username: {{ patroni_restapi_user }}
+    password: "{{ patroni_restapi_password }}"
+
+etcd3:
+  hosts:
+{% for m in patroni_members %}
+    - {{ m }}:{{ etcd_client_port }}
+{% endfor %}
+
+# Written to etcd once, when the cluster is first set up; change it later with
+# `patronictl edit-config`, not here.
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    # A standby more than this far behind does not take over.
+    maximum_lag_on_failover: 1048576
+    synchronous_mode: {{ patroni_synchronous_mode | bool | lower }}
+    synchronous_mode_strict: false
+    synchronous_node_count: 1
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        # As the standalone server had them; a standby needs at least the leader's.
+        max_connections: 100
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_level: replica
+        hot_standby: "on"
+        # pg_rewind needs it, as data checksums are off.
+        wal_log_hints: "on"
+        wal_keep_size: 1GB
+
+postgresql:
+  listen: "*:{{ pg_port }}"
+  connect_address: {{ ansible_host }}:{{ pg_port }}
+  data_dir: {{ postgres_data_dir }}/{{ postgres_major }}/main
+  config_dir: /etc/postgresql/{{ postgres_major }}/main
+  bin_dir: /usr/lib/postgresql/{{ postgres_major }}/bin
+  pgpass: /var/lib/postgresql/.pgpass_patroni
+  # Patroni talks to its own server over the socket, as postgres, by peer authentication.
+  use_unix_socket: true
+  authentication:
+    superuser:
+      username: postgres
+    replication:
+      username: {{ patroni_replication_user }}
+      password: "{{ pg_replication_password }}"
+      sslmode: require
+    rewind:
+      username: {{ patroni_rewind_user }}
+      password: "{{ pg_rewind_password }}"
+      sslmode: require
+  # The standalone server's settings, which every member needs to be the same. On the
+  # first member they are also in postgresql.base.conf, Debian's file that Patroni keeps
+  # and includes.
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+    ssl: "on"
+    ssl_cert_file: /etc/ssl/certs/ssl-cert-snakeoil.pem
+    ssl_key_file: /etc/ssl/private/ssl-cert-snakeoil.key
+    password_encryption: scram-sha-256
+  # Patroni writes pg_hba.conf from this, on every member alike: whichever is leader
+  # takes TAK's connections.
+  pg_hba:
+    - local all postgres peer
+    - local all all peer
+    - host all all 127.0.0.1/32 scram-sha-256
+    - host all all ::1/128 scram-sha-256
+{% for h in postgres_allowed_hosts %}
+    - hostssl all all {{ h }}/32 scram-sha-256
+{% endfor %}
+{% for m in patroni_members %}
+    - hostssl replication {{ patroni_replication_user }} {{ m }}/32 scram-sha-256
+    - hostssl postgres {{ patroni_rewind_user }} {{ m }}/32 scram-sha-256
+{% endfor %}
+
+# A watchdog fences a hung leader; not set up in the lab.
+watchdog:
+  mode: "off"
+
+tags:
+  nofailover: false
+  noloadbalance: false
+  clonefrom: false
+  nosync: false

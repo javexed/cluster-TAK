@@ -201,6 +201,25 @@ two_server_ssh_user: "{{ hostvars[groups['tak_db'][0]].ansible_user | default('t
 # Moving to the real database later is a re-provision against the new host - the data in
 # the local one stays behind.
 local_database: false
+
+# High availability for the Proxmox database (external_db only). Set it in 90-site.yml.
+#
+#   none     (default) one database VM.
+#   patroni  every host in tak_db (the database VM and pg_replica_ips) runs PostgreSQL under
+#            Patroni, with etcd beside it on the same hosts as the consensus store. The
+#            first host's existing data is taken over, the rest are copied from the leader.
+#            pg_host must then be an address routed to the current leader - HAProxy checking
+#            Patroni's REST API (port 8008, /primary) - set as pg_address in tofu. That
+#            routing is not built here.
+#
+# Three hosts tolerate one failure. With only two Proxmox nodes, one node carries two of
+# them, and losing that node stops the database (read-only, not split): a production
+# build needs a third machine for the third member.
+pg_ha: none
+
+# Hosts that reach the database besides the TAK hosts, such as the load balancers in front
+# of a Patroni cluster: HAProxy passes TCP through, so the connection arrives from them.
+postgres_extra_allowed_hosts: []
 pg_db:   "cot"
 pg_app_user: "martiuser"
 

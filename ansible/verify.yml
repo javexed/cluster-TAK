@@ -175,6 +175,30 @@
           TAK {{ tak_version }} needs PostgreSQL {{ tak_pg_majors[tak_version] }}; the server
           is {{ pg_version_num.stdout | trim | int // 10000 }}.
 
+    # pg_ha: patroni - pg_host must lead to the leader, the one writable member.
+    - name: Database - where pg_host leads
+      ansible.builtin.shell: |
+        set -o pipefail
+        PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
+          -d "{{ pg_db }}" -tAX -c "select pg_is_in_recovery()"
+      args:
+        executable: /bin/bash
+      environment:
+        PGPW: "{{ verify_db_password }}"
+      register: pg_recovery
+      changed_when: false
+      no_log: true
+      when: pg_ha | default('none') == 'patroni'
+
+    - name: Database - assert pg_host reaches the Patroni leader
+      ansible.builtin.assert:
+        that: pg_recovery.stdout | trim == 'f'
+        fail_msg: >-
+          {{ pg_host }}:{{ pg_port }} reaches a standby (read-only), not the leader. The
+          routing in front of the cluster must send this port to the member whose Patroni
+          API answers 200 on /primary.
+      when: pg_ha | default('none') == 'patroni'
+
     # Expected PRESENT in the basic build - the inverse of the cluster register's D8.
     - name: Guard Dog - installed
       ansible.builtin.stat:
@@ -309,3 +333,55 @@
           Retention table present: {{ (retention_table.stdout | default('0') | trim) != '0' }}.
           the existing TAK Server ran with retention off entirely - confirm the periods with your records owner before
           trusting this, and prove deletion with Guard Dog -> Diagnose -> Run Retention Now.
+
+- name: Deviation register - Patroni
+  hosts: tak_db
+  gather_facts: false
+  tasks:
+    - name: Nothing to check without pg_ha patroni
+      ansible.builtin.meta: end_play
+      when: pg_ha | default('none') != 'patroni'
+
+    - name: etcd - every member healthy
+      ansible.builtin.command: >-
+        etcdctl --endpoints={{ groups['tak_db'] | map('extract', hostvars, 'ansible_host')
+        | map('regex_replace', '^(.*)$', 'http://\1:2379') | join(',') }} endpoint health
+      environment:
+        ETCDCTL_API: "3"
+      register: etcd_health
+      changed_when: false
+      run_once: true
+
+    - name: Patroni - read the cluster
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:8008/cluster"
+        return_content: true
+      register: patroni_cluster
+      run_once: true
+
+    - name: Patroni - assert one leader, every member there and caught up
+      vars:
+        members: "{{ patroni_cluster.json.members }}"
+        standbys: "{{ members | rejectattr('role', 'eq', 'leader') | list }}"
+      ansible.builtin.assert:
+        that:
+          - members | length == groups['tak_db'] | length
+          - members | selectattr('role', 'eq', 'leader') | list | length == 1
+          - standbys | rejectattr('state', 'eq', 'streaming') | list | length == 0
+          - standbys | map(attribute='lag') | map('int') | max | default(0) < 1048576
+          - (members | selectattr('role', 'eq', 'sync_standby') | list | length == 1)
+            or not (patroni_synchronous_mode | default(true) | bool)
+        fail_msg: >-
+          The Patroni cluster is not whole:
+          {{ members | map(attribute='name') | zip(members | map(attribute='role'),
+             members | map(attribute='state'), members | map(attribute='lag', default='-')) | list }}.
+          Expected {{ groups['tak_db'] | length }} members, one leader, a sync standby, and
+          every standby streaming within 1 MB. `patronictl -c /etc/patroni/config.yml list`.
+      run_once: true
+
+    - name: Patroni - the cluster
+      ansible.builtin.debug:
+        msg: >-
+          {% for m in patroni_cluster.json.members %}{{ m.name }} {{ m.role }} {{ m.state }}
+          lag={{ m.lag | default('-') }}; {% endfor %}
+      run_once: true

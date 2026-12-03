@@ -21,7 +21,7 @@ output "postgres_host_name" {
 # Feeds pg_host in ansible/inventory/group_vars/all/91-infra.yml (inventory-from-outputs.sh). On Proxmox this is an address,
 # where on Azure it is the Flexible Server FQDN; everything downstream treats it the same.
 output "postgres_host" {
-  value = var.pg_ip
+  value = var.pg_address != "" ? var.pg_address : var.pg_ip
 }
 
 # Feeds docker_pool_base in 91-infra.yml. preflight checks /etc/docker/daemon.json against
@@ -37,6 +37,10 @@ locals {
   tak_secondary_inventory = length(var.tak_secondary_ips) == 0 ? " {}" : join("", [
     for i, ip in var.tak_secondary_ips :
     "\n            ${local.tak_secondary_names[i]}:\n              ansible_host: ${ip}\n              overlay_self_ip: ${ip}"
+  ])
+  pg_replica_inventory = join("", [
+    for i, ip in var.pg_replica_ips :
+    "\n        ${local.pg_replica_names[i]}:\n          ansible_host: ${ip}"
   ])
 }
 
@@ -60,7 +64,7 @@ output "ansible_inventory" {
         tak_db:
           hosts:
             ${proxmox_virtual_environment_vm.pg.name}:
-              ansible_host: ${var.pg_ip}
+              ansible_host: ${var.pg_ip}${local.pg_replica_inventory}
           vars:
             ansible_user: ${var.admin_username}
             ansible_become: true

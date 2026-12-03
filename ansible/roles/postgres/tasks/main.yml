@@ -23,8 +23,23 @@
       "{{ tak_version }}"; known: {{ tak_pg_majors | list | join(', ') }}. Check the package
       name, or add the release to tak_pg_majors in 10-defaults.yml.
 
+- name: Fail unless pg_ha fits this build
+  ansible.builtin.assert:
+    that:
+      - pg_ha in ['none', 'patroni']
+      - pg_ha == 'none' or (tak_db_mode == 'external_db' and not local_database | bool
+        and groups['tak_db'] | length >= 3)
+    fail_msg: >-
+      pg_ha is {{ pg_ha }}. It must be none or patroni, and patroni needs external_db, its
+      own database VMs (not local_database) and at least three of them in tak_db - set
+      pg_replica_ips in tofu. Two members cannot outvote each other.
+
 - name: Wait for cloud-init before touching the data disk
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
+
+- name: Keep cloud-init's instance across snippet changes
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cloud_init_keep_instance.yml"
+  when: not local_database | bool
 
 # Before the install: installing creates the cluster wherever the directory sits.
 - name: Confirm the data directory is on its own disk
@@ -88,76 +103,105 @@
   vars:
     majors: "{{ pg_existing.stdout_lines | map('split') | map('first') | unique | list }}"
 
+- name: Look for Patroni's configuration
+  ansible.builtin.stat:
+    path: /etc/patroni/config.yml
+  register: patroni_cfg
+
+# Configured once, standalone, before Patroni takes over the first host; after that,
+# PostgreSQL's settings and pg_hba are Patroni's, and the replicas never have their own.
+- name: Work out whether to configure PostgreSQL standalone
+  ansible.builtin.set_fact:
+    postgres_standalone: "{{ pg_ha != 'patroni' or (patroni_first | bool and not patroni_cfg.stat.exists) }}"
+
+# The package creates and starts a "main" cluster on install. A replica's data directory
+# must be empty for Patroni to copy the leader into it, so do not let it make one.
+- name: No cluster created on install (Patroni replica)
+  when: pg_ha == 'patroni' and not patroni_first | bool
+  block:
+    - name: The createcluster.d directory
+      ansible.builtin.file:
+        path: /etc/postgresql-common/createcluster.d
+        state: directory
+        mode: '0755'
+
+    - name: Do not create a main cluster
+      ansible.builtin.copy:
+        dest: /etc/postgresql-common/createcluster.d/no-main-cluster.conf
+        content: "# Patroni replica: the data is copied from the leader.\ncreate_main_cluster = false\n"
+        mode: '0644'
+
 - name: Install PostgreSQL and PostGIS
   ansible.builtin.apt:
-    name:
-      - "postgresql-{{ postgres_major }}"
-      - "postgresql-{{ postgres_major }}-postgis-3"
-      - python3-psycopg2
-      - acl
+    name: "{{ ['postgresql-' ~ postgres_major, 'postgresql-' ~ postgres_major ~ '-postgis-3',
+              'python3-psycopg2', 'acl']
+              + (['patroni', 'etcd-server', 'etcd-client'] if pg_ha == 'patroni' else []) }}"
     update_cache: true
     state: present
 
-# Co-located, nothing off the box has any business reaching it.
-- name: Listen on the network, or only on the loopback when co-located
-  ansible.builtin.lineinfile:
-    path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
-    regexp: '^#?listen_addresses'
-    line: "listen_addresses = '{{ 'localhost' if local_database | bool else '*' }}'"
-  notify: restart postgresql
+- name: Configure PostgreSQL standalone
+  when: postgres_standalone | bool
+  block:
+    # Co-located, nothing off the box has any business reaching it.
+    - name: Listen on the network, or only on the loopback when co-located
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
+        regexp: '^#?listen_addresses'
+        line: "listen_addresses = '{{ 'localhost' if local_database | bool else '*' }}'"
+      notify: restart postgresql
 
-# TLS on by default with the snakeoil certificate the Debian package generates. It is
-# self-signed, so the JDBC URL uses sslmode=require rather than verify-full: the traffic
-# is encrypted but the server is not authenticated. On a flat LAN segment that is a real
-# limitation - replace the pair with an enterprise PKI certificate if this ever carries live
-# traffic, and move the client to verify-full.
-- name: Turn TLS on
-  ansible.builtin.lineinfile:
-    path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
-    regexp: '^#?ssl\s*='
-    line: "ssl = on"
-  notify: restart postgresql
+    # TLS on by default with the snakeoil certificate the Debian package generates. It is
+    # self-signed, so the JDBC URL uses sslmode=require rather than verify-full: the traffic
+    # is encrypted but the server is not authenticated. On a flat LAN segment that is a real
+    # limitation - replace the pair with an enterprise PKI certificate if this ever carries live
+    # traffic, and move the client to verify-full.
+    - name: Turn TLS on
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
+        regexp: '^#?ssl\s*='
+        line: "ssl = on"
+      notify: restart postgresql
 
-# Co-located, the loopback never leaves the box, so TLS is not required there - a client
-# that does not attempt it would otherwise be refused for nothing.
-- name: Allow the TAK host in, over TLS, and nobody else
-  ansible.builtin.blockinfile:
-    path: "/etc/postgresql/{{ postgres_major }}/main/pg_hba.conf"
-    marker: "# {mark} ANSIBLE MANAGED - TAK"
-    block: |
-      {% for h in postgres_allowed_hosts %}
-      {{ "host" if local_database | bool else "hostssl" }} all all {{ h }}/32 scram-sha-256
-      {% endfor %}
-  notify: restart postgresql
+    # Co-located, the loopback never leaves the box, so TLS is not required there - a client
+    # that does not attempt it would otherwise be refused for nothing.
+    - name: Allow the TAK host in, over TLS, and nobody else
+      ansible.builtin.blockinfile:
+        path: "/etc/postgresql/{{ postgres_major }}/main/pg_hba.conf"
+        marker: "# {mark} ANSIBLE MANAGED - TAK"
+        block: |
+          {% for h in postgres_allowed_hosts %}
+          {{ "host" if local_database | bool else "hostssl" }} all all {{ h }}/32 scram-sha-256
+          {% endfor %}
+      notify: restart postgresql
 
-- name: Require scram, not md5
-  ansible.builtin.lineinfile:
-    path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
-    regexp: '^#?password_encryption'
-    line: "password_encryption = scram-sha-256"
-  notify: restart postgresql
+    - name: Require scram, not md5
+      ansible.builtin.lineinfile:
+        path: "/etc/postgresql/{{ postgres_major }}/main/postgresql.conf"
+        regexp: '^#?password_encryption'
+        line: "password_encryption = scram-sha-256"
+      notify: restart postgresql
 
-- name: Apply configuration before creating roles
-  ansible.builtin.meta: flush_handlers
+    - name: Apply configuration before creating roles
+      ansible.builtin.meta: flush_handlers
 
-- name: Start PostgreSQL
-  ansible.builtin.service:
-    name: postgresql
-    state: started
-    enabled: true
+    - name: Start PostgreSQL
+      ansible.builtin.service:
+        name: postgresql
+        state: started
+        enabled: true
 
-# SUPERUSER because infra-TAK's provisioning step runs CREATE EXTENSION postgis, which
-# an ordinary owner cannot do. This is the counterpart of Azure's administratorLogin,
-# which gets the same ability through the azure_pg_admin role.
-- name: Create the administrator login
-  become: true
-  become_user: postgres
-  community.postgresql.postgresql_user:
-    name: "{{ pg_admin_user }}"
-    password: "{{ pg_admin_password }}"
-    role_attr_flags: SUPERUSER,LOGIN
-    state: present
-  no_log: true
+    # SUPERUSER because infra-TAK's provisioning step runs CREATE EXTENSION postgis, which
+    # an ordinary owner cannot do. This is the counterpart of Azure's administratorLogin,
+    # which gets the same ability through the azure_pg_admin role.
+    - name: Create the administrator login
+      become: true
+      become_user: postgres
+      community.postgresql.postgresql_user:
+        name: "{{ pg_admin_user }}"
+        password: "{{ pg_admin_password }}"
+        role_attr_flags: SUPERUSER,LOGIN
+        state: present
+      no_log: true
 
 # NOT on the TAK host. A default-deny firewall there would shut out the devices on 8089,
 # 8443 and 8446 and the console on 5001 - and with listen_addresses = localhost there is
@@ -186,3 +230,6 @@
     policy: deny
     direction: incoming
 
+- name: Run PostgreSQL under Patroni
+  ansible.builtin.include_tasks: patroni.yml
+  when: pg_ha == 'patroni'

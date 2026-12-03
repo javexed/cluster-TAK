@@ -276,6 +276,61 @@ variable "pg_data_disk_gb" {
   default     = 512
 }
 
+variable "pg_replica_ips" {
+  description = <<-EOT
+    Static addresses for more database hosts (<prefix>-pg-2, -pg-3, ...). Empty - the
+    default - builds the single database VM. With two, Ansible's pg_ha: patroni runs
+    PostgreSQL as a three-member Patroni cluster with etcd. They get the database host's
+    sizing and cloud-init.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
+variable "pg_replica_vm_ids" {
+  description = "Proxmox VM IDs for the database replicas, in the same order as pg_replica_ips. Empty lets the provider pick."
+  type        = list(number)
+  default     = []
+
+  validation {
+    condition     = length(var.pg_replica_vm_ids) == 0 || length(var.pg_replica_vm_ids) == length(var.pg_replica_ips)
+    error_message = "pg_replica_vm_ids needs one ID per address in pg_replica_ips, or none."
+  }
+}
+
+variable "pg_replica_nodes" {
+  description = "Proxmox node for each database replica, in the same order as pg_replica_ips. Empty puts them all on pve_node; spreading them over nodes is what lets the database survive a node failure."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.pg_replica_nodes) == 0 || length(var.pg_replica_nodes) == length(var.pg_replica_ips)
+    error_message = "pg_replica_nodes needs one node per address in pg_replica_ips, or none."
+  }
+}
+
+variable "pg_replica_memory_mb" {
+  description = "Memory for each database replica, in the same order as pg_replica_ips. Empty gives every replica pg_memory_mb."
+  type        = list(number)
+  default     = []
+
+  validation {
+    condition     = length(var.pg_replica_memory_mb) == 0 || length(var.pg_replica_memory_mb) == length(var.pg_replica_ips)
+    error_message = "pg_replica_memory_mb needs one value per address in pg_replica_ips, or none."
+  }
+}
+
+variable "pg_address" {
+  description = <<-EOT
+    The address TAK connects to the database on, when that is not pg_ip: a floating
+    address in front of a Patroni cluster, routed to the current leader. Empty - the
+    default - is pg_ip. The routing itself (HAProxy checking Patroni's REST API) is not
+    built here.
+  EOT
+  type        = string
+  default     = ""
+}
+
 # --- access -------------------------------------------------------------------
 
 variable "admin_username" {

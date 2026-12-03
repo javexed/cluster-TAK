@@ -15,6 +15,15 @@ users:
       - ${ssh_key}
 
 package_update: true
+write_files:
+  # Proxmox derives the cloud-init instance-id from the snippet's content, so any edit to
+  # this template made the VM a "new instance" at its next reboot: new SSH host keys and
+  # every file here written again. Trust the instance cloud-init already has instead.
+  - path: /etc/cloud/cloud.cfg.d/99-keep-instance.cfg
+    permissions: '0644'
+    content: |
+      manual_cache_clean: true
+
 packages:
   - qemu-guest-agent
 

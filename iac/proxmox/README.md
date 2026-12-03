@@ -79,6 +79,38 @@ server is not authenticated, so a man in the middle on that segment is not detec
 It is fine for a lab. If this ever carries live traffic, put an enterprise PKI certificate on
 the database VM and move the client to `verify-full`.
 
+## A highly available database (Patroni)
+
+`pg_replica_ips` adds database VMs (`<prefix>-pg-2`, `-pg-3`, ...) built like the first.
+With two of them and `pg_ha: patroni` in `90-site.yml`, the `postgres` role runs
+PostgreSQL on all three under Patroni, with etcd on the same three as the consensus store:
+
+- the first VM's existing data is taken over in place; the new ones are copied from the
+  leader;
+- synchronous mode: each commit waits for one standby, so a failover loses nothing that
+  was acknowledged, and with both standbys down the leader carries on alone;
+- `pg_address` is what TAK connects to: an address routed to the current leader, by
+  HAProxy checking each member's Patroni API (`:8008/primary`). That routing is not built
+  here. Put its hosts in `postgres_extra_allowed_hosts` - PostgreSQL sees them as the
+  client - and let only TAK through the frontend.
+
+Measured in the lab (three VMs, TAK on three hosts behind HAProxy): a planned
+`patronictl switchover` stops writes for about 5 seconds; a leader that dies without
+warning, for about 35 (Patroni's 30-second lock, then the election). TAK queues CoT for
+the database meanwhile and loses none; mission changes made in the gap fail, and the
+client sees the error. A failed standby costs nothing.
+
+With only two Proxmox nodes, one node holds two of the three members. Losing that node
+stops writes - the remaining member stays read-only rather than risk two leaders - until
+one of the others is back. Production needs a third machine, even a small one, for the
+third member.
+
+`upgrade.yml` moves a Patroni cluster to a new PostgreSQL major as part of a TAK
+upgrade: Patroni stops (standbys first), `pg_upgrade` copies the leader's data into a
+cluster of the new major, Patroni's state in etcd is cleared and Patroni starts the
+leader on the new major, and the standbys are copied from it afresh. The old major's data
+stays on every member, stopped; on the leader it is the way back.
+
 ## Gotchas worth knowing before you hit them
 
 - **The guest agent is required.** `tofu apply` waits for the VM to report an address.

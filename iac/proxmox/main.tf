@@ -12,13 +12,15 @@ locals {
   pg_name             = "${var.name_prefix}-pg-1"
   tak_secondary_names = [for i in range(length(var.tak_secondary_ips)) : "${var.name_prefix}-host-${i + 2}"]
   lb_names            = [for i in range(length(var.lb_ips)) : "${var.name_prefix}-lb-${i + 1}"]
+  pg_replica_names    = [for i in range(length(var.pg_replica_ips)) : "${var.name_prefix}-pg-${i + 2}"]
 
   # Node of each secondary and load balancer (pve_node unless placed elsewhere).
   tak_secondary_nodes = [for i in range(length(var.tak_secondary_ips)) : length(var.tak_secondary_nodes) > 0 ? var.tak_secondary_nodes[i] : var.pve_node]
   lb_nodes            = [for i in range(length(var.lb_ips)) : length(var.lb_nodes) > 0 ? var.lb_nodes[i] : var.pve_node]
+  pg_replica_nodes    = [for i in range(length(var.pg_replica_ips)) : length(var.pg_replica_nodes) > 0 ? var.pg_replica_nodes[i] : var.pve_node]
 
   # A VM imports its disk from an image on its own node, so every node in use gets a copy.
-  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes)), [var.pve_node])
+  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes, local.pg_replica_nodes)), [var.pve_node])
   image_ids = merge(
     { (var.pve_node) = proxmox_download_file.ubuntu.id },
     { for n, f in proxmox_download_file.ubuntu_extra : n => f.id },
@@ -118,6 +120,23 @@ resource "proxmox_virtual_environment_file" "pg_user_data" {
     file_name = "${local.pg_name}-user-data.yaml"
     data = templatefile("${path.module}/cloud-init/pg-host.yaml.tftpl", {
       hostname = local.pg_name
+      username = var.admin_username
+      ssh_key  = var.admin_public_key
+    })
+  }
+}
+
+resource "proxmox_virtual_environment_file" "pg_replica_user_data" {
+  count = length(var.pg_replica_ips)
+
+  content_type = "snippets"
+  datastore_id = var.snippets_datastore
+  node_name    = local.pg_replica_nodes[count.index]
+
+  source_raw {
+    file_name = "${local.pg_replica_names[count.index]}-user-data.yaml"
+    data = templatefile("${path.module}/cloud-init/pg-host.yaml.tftpl", {
+      hostname = local.pg_replica_names[count.index]
       username = var.admin_username
       ssh_key  = var.admin_public_key
     })
@@ -430,6 +449,79 @@ resource "proxmox_virtual_environment_vm" "pg" {
     ip_config {
       ipv4 {
         address = "${var.pg_ip}/${var.netmask}"
+        gateway = var.gateway
+      }
+    }
+
+    dns {
+      servers = var.nameservers
+      domain  = var.search_domain
+    }
+  }
+
+  operating_system {
+    type = "l26"
+  }
+
+  lifecycle {
+    ignore_changes = [disk[0].file_id]
+  }
+}
+
+# Standbys for a Patroni cluster (pg_ha: patroni in Ansible): the same machine as the
+# database host, built empty. Patroni copies the data from the leader.
+resource "proxmox_virtual_environment_vm" "pg_replica" {
+  count     = length(var.pg_replica_ips)
+  name      = local.pg_replica_names[count.index]
+  node_name = local.pg_replica_nodes[count.index]
+  vm_id     = length(var.pg_replica_vm_ids) > 0 ? var.pg_replica_vm_ids[count.index] : null
+  tags      = var.tags
+
+  depends_on = [proxmox_virtual_environment_vm.pg, proxmox_virtual_environment_file.pg_replica_user_data]
+
+  agent {
+    enabled = true
+  }
+
+  cpu {
+    cores = var.pg_cores
+    type  = "host"
+  }
+
+  memory {
+    dedicated = length(var.pg_replica_memory_mb) > 0 ? var.pg_replica_memory_mb[count.index] : var.pg_memory_mb
+  }
+
+  disk {
+    datastore_id = var.datastore
+    file_id      = local.image_ids[local.pg_replica_nodes[count.index]]
+    interface    = "scsi0"
+    size         = var.pg_os_disk_gb
+    discard      = "on"
+    ssd          = true
+  }
+
+  disk {
+    datastore_id = var.datastore
+    interface    = "scsi1"
+    size         = var.pg_data_disk_gb
+    discard      = "on"
+    ssd          = true
+    file_format  = "raw"
+  }
+
+  network_device {
+    bridge  = var.network_bridge
+    vlan_id = var.vlan_id
+  }
+
+  initialization {
+    datastore_id      = var.datastore
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.pg_replica_names[count.index]}-user-data.yaml"
+
+    ip_config {
+      ipv4 {
+        address = "${var.pg_replica_ips[count.index]}/${var.netmask}"
         gateway = var.gateway
       }
     }

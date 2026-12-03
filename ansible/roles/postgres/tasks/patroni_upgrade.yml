@@ -1,0 +1,319 @@
+---
+# pg_ha: patroni - move the whole cluster to the PostgreSQL major the new TAK release needs
+# (postgres_major). Called from upgrade.yml, with TAK stopped everywhere:
+#
+#   include_role: { name: postgres, tasks_from: patroni_upgrade }
+#
+# Patroni does not do major upgrades. In order: every member gets the new binaries;
+# Patroni stops, standbys first; pg_upgrade copies the leader's data into a fresh cluster
+# of the new major; Patroni's state in etcd is cleared (the new cluster has a new system
+# identifier, which Patroni would refuse); Patroni starts the leader on the new major and
+# copies it to the standbys afresh. The old data stays on every member, stopped - on the
+# leader that is the way back.
+
+- name: Read Patroni's configuration
+  ansible.builtin.slurp:
+    src: /etc/patroni/config.yml
+  register: patroni_cfg_now
+
+- name: The major Patroni runs now
+  ansible.builtin.set_fact:
+    patroni_old_major: >-
+      {{ (patroni_cfg_now.content | b64decode | from_yaml).postgresql.bin_dir
+         | regex_search('/([0-9]+)/bin', '\1') | first }}
+
+- name: Every member runs the same major
+  ansible.builtin.assert:
+    that: groups['tak_db'] | map('extract', hostvars, 'patroni_old_major') | unique | length == 1
+    fail_msg: >-
+      The members run different majors:
+      {{ dict(groups['tak_db'] | zip(groups['tak_db'] | map('extract', hostvars, 'patroni_old_major'))) }}.
+  run_once: true
+
+- name: Upgrade
+  when: patroni_old_major | int < postgres_major | int
+  block:
+    - name: Read the cluster
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/cluster"
+        return_content: true
+      register: cluster_before
+      run_once: true
+
+    - name: Work out the leader
+      ansible.builtin.set_fact:
+        upgrade_leader: "{{ (cluster_before.json.members | selectattr('role', 'eq', 'leader') | first).name }}"
+
+    # TAK is stopped, so nothing is writing: every standby should be fully caught up.
+    - name: One leader, every standby streaming and caught up
+      ansible.builtin.assert:
+        that:
+          - cluster_before.json.members | length == groups['tak_db'] | length
+          - cluster_before.json.members | selectattr('role', 'eq', 'leader') | list | length == 1
+          - cluster_before.json.members | rejectattr('role', 'eq', 'leader')
+            | rejectattr('state', 'eq', 'streaming') | list | length == 0
+        fail_msg: "Fix the cluster before upgrading it: {{ cluster_before.json.members }}"
+      run_once: true
+
+    # initdb must match these, or pg_upgrade refuses.
+    - name: The leader's encoding, locale and checksums
+      ansible.builtin.command:
+        argv: [psql, -tAX, -c, "select pg_encoding_to_char(encoding), datcollate, datctype, current_setting('data_checksums') from pg_database where datname = 'template1'"]
+      become_user: postgres
+      register: leader_locale
+      changed_when: false
+      when: inventory_hostname == upgrade_leader
+
+    - name: Size of the leader's data and free space on its disk
+      ansible.builtin.shell: |
+        set -o pipefail
+        du -sm {{ postgres_data_dir }}/{{ patroni_old_major }}/main | cut -f1
+        df -Pm {{ postgres_data_dir }} | awk 'NR==2 {print $4}'
+      args:
+        executable: /bin/bash
+      register: pg_space
+      changed_when: false
+      when: inventory_hostname == upgrade_leader
+
+    - name: Refuse without room for the copy
+      ansible.builtin.assert:
+        that: (pg_space.stdout_lines[1] | int) > (pg_space.stdout_lines[0] | int) * 1.2 + 1024
+        fail_msg: >-
+          The data is {{ pg_space.stdout_lines[0] }} MB and the disk has
+          {{ pg_space.stdout_lines[1] }} MB free. pg_upgrade copies it; grow the data disk.
+      when: inventory_hostname == upgrade_leader
+
+    - name: The createcluster.d directory
+      ansible.builtin.file:
+        path: /etc/postgresql-common/createcluster.d
+        state: directory
+        mode: '0755'
+
+    # The package would create and start an empty main cluster of its own.
+    - name: Do not create a main cluster
+      ansible.builtin.copy:
+        dest: /etc/postgresql-common/createcluster.d/no-main-cluster.conf
+        content: "create_main_cluster = false\n"
+        mode: '0644'
+
+    - name: Install PostgreSQL {{ postgres_major }} and PostGIS
+      ansible.builtin.apt:
+        name:
+          - "postgresql-{{ postgres_major }}"
+          - "postgresql-{{ postgres_major }}-postgis-3"
+        update_cache: true
+        state: present
+
+    # Patroni stops PostgreSQL cleanly when it stops. The standbys first, so the leader is
+    # not demoted on the way down.
+    - name: Stop Patroni on the standbys
+      ansible.builtin.systemd:
+        name: patroni
+        state: stopped
+      when: inventory_hostname != upgrade_leader
+
+    - name: Stop Patroni on the leader
+      ansible.builtin.systemd:
+        name: patroni
+        state: stopped
+      when: inventory_hostname == upgrade_leader
+
+    - name: No PostgreSQL left running
+      ansible.builtin.command: pgrep -u postgres -f "/usr/lib/postgresql/[0-9]+/bin/postgres"
+      register: pg_left
+      changed_when: false
+      failed_when: pg_left.rc == 0
+
+    # The same Debian layout as the old major, with the paths moved: data_directory,
+    # hba_file, ident_file, external_pid_file and cluster_name all name the major.
+    - name: Read this member's postgresql.base.conf
+      ansible.builtin.slurp:
+        src: /etc/postgresql/{{ patroni_old_major }}/main/postgresql.base.conf
+      register: old_base_conf
+
+    - name: The new major's configuration directory
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: '0755'
+      loop:
+        - /etc/postgresql/{{ postgres_major }}/main
+        - /etc/postgresql/{{ postgres_major }}/main/conf.d
+
+    - name: postgresql.base.conf for the new major
+      ansible.builtin.copy:
+        dest: /etc/postgresql/{{ postgres_major }}/main/postgresql.base.conf
+        # /15/main, /15-main.pid and '15/main' alike. \g<1>, as \1 followed by the
+        # major's digits would read as a later group.
+        content: >-
+          {{ old_base_conf.content | b64decode
+             | regex_replace("(['/])" ~ patroni_old_major ~ "([/-]main)", '\g<1>' ~ postgres_major ~ '\g<2>') }}
+        owner: postgres
+        group: postgres
+        mode: '0644'
+
+    - name: pg_ident.conf for the new major
+      ansible.builtin.copy:
+        src: /etc/postgresql/{{ patroni_old_major }}/main/pg_ident.conf
+        dest: /etc/postgresql/{{ postgres_major }}/main/pg_ident.conf
+        remote_src: true
+        owner: postgres
+        group: postgres
+        mode: '0640'
+        force: false
+
+    - name: Neither major started by the Debian wrapper
+      ansible.builtin.copy:
+        dest: /etc/postgresql/{{ item }}/main/start.conf
+        content: "# Started by Patroni (patroni.service), not by postgresql@.service.\nmanual\n"
+        owner: postgres
+        group: postgres
+        mode: '0644'
+      loop: ["{{ patroni_old_major }}", "{{ postgres_major }}"]
+
+    - name: pg_upgrade on the leader
+      when: inventory_hostname == upgrade_leader
+      become_user: postgres
+      vars:
+        locale_row: "{{ leader_locale.stdout.split('|') }}"
+        old_bin: /usr/lib/postgresql/{{ patroni_old_major }}/bin
+        new_bin: /usr/lib/postgresql/{{ postgres_major }}/bin
+        old_data: "{{ postgres_data_dir }}/{{ patroni_old_major }}/main"
+        new_data: "{{ postgres_data_dir }}/{{ postgres_major }}/main"
+        pg_upgrade_argv:
+          - "{{ new_bin }}/pg_upgrade"
+          - --old-bindir={{ old_bin }}
+          - --new-bindir={{ new_bin }}
+          - --old-datadir={{ old_data }}
+          - --new-datadir={{ new_data }}
+          # Patroni's postgresql.conf for the old major, which names its hba and ident
+          # files and includes Debian's base file with data_directory.
+          - --old-options=-c config_file=/etc/postgresql/{{ patroni_old_major }}/main/postgresql.conf
+          - --socketdir=/var/run/postgresql
+          - --copy
+      block:
+        - name: A new data directory that is still empty
+          ansible.builtin.find:
+            paths: "{{ new_data }}"
+            file_type: any
+            hidden: true
+          register: new_data_files
+
+        - name: Refuse to initdb over something already there
+          ansible.builtin.assert:
+            that: new_data_files.matched == 0
+            fail_msg: >-
+              {{ new_data }} is not empty - a pg_upgrade that did not finish? The old data in
+              {{ old_data }} is untouched; remove {{ new_data }} and run this again.
+
+        - name: initdb, matching the old cluster
+          ansible.builtin.command:
+            argv:
+              - "{{ new_bin }}/initdb"
+              - -D
+              - "{{ new_data }}"
+              - --encoding={{ locale_row[0] }}
+              - --lc-collate={{ locale_row[1] }}
+              - --lc-ctype={{ locale_row[2] }}
+              - "{{ '--data-checksums' if locale_row[3] == 'on' else '--no-data-checksums' }}"
+          changed_when: true
+
+        - name: pg_upgrade --check
+          ansible.builtin.command:
+            argv: "{{ pg_upgrade_argv + ['--check'] }}"
+            chdir: "{{ postgres_data_dir }}"
+          changed_when: false
+
+        - name: pg_upgrade {{ patroni_old_major }} -> {{ postgres_major }}
+          ansible.builtin.command:
+            argv: "{{ pg_upgrade_argv }}"
+            chdir: "{{ postgres_data_dir }}"
+          register: pg_upgrade_run
+          changed_when: true
+
+        - name: The end of pg_upgrade's output
+          ansible.builtin.debug:
+            var: pg_upgrade_run.stdout_lines[-8:]
+
+    # Members, leader, history and the system identifier of a cluster that is gone.
+    - name: Clear Patroni's state in etcd
+      ansible.builtin.command: etcdctl del --prefix /service/{{ patroni_scope }}/
+      environment:
+        ETCDCTL_API: "3"
+      changed_when: true
+      run_once: true
+
+    - name: The standbys' new data directory, empty
+      ansible.builtin.file:
+        path: "{{ postgres_data_dir }}/{{ postgres_major }}/main"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: '0700'
+
+    - name: Patroni configuration for the new major
+      ansible.builtin.template:
+        src: patroni.yml.j2
+        dest: /etc/patroni/config.yml
+        owner: postgres
+        group: postgres
+        mode: '0600'
+
+    - name: Start Patroni on the leader
+      ansible.builtin.systemd:
+        name: patroni
+        state: started
+      when: inventory_hostname == upgrade_leader
+
+    - name: Wait for it to lead
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/primary"
+        status_code: 200
+      register: new_leader
+      until: new_leader.status == 200
+      retries: 30
+      delay: 5
+      when: inventory_hostname == upgrade_leader
+
+    - name: Start Patroni on the standbys
+      ansible.builtin.systemd:
+        name: patroni
+        state: started
+      when: inventory_hostname != upgrade_leader
+
+    - name: Wait for every member to be running or streaming
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/health"
+        status_code: 200
+      register: member_health
+      until: member_health.status == 200
+      retries: 120
+      delay: 10
+
+    - name: Bring PostGIS up to date in the TAK database
+      ansible.builtin.command:
+        argv: [psql, -d, "{{ pg_db }}", -v, ON_ERROR_STOP=1, -c, "ALTER EXTENSION postgis UPDATE"]
+      become_user: postgres
+      changed_when: false
+      when: inventory_hostname == upgrade_leader
+
+    # pg_upgrade from 18 on carries the planner statistics over; this fills any gaps.
+    - name: Statistics for the planner
+      ansible.builtin.command:
+        argv: [vacuumdb, --all, --analyze-in-stages, --missing-stats-only]
+      become_user: postgres
+      changed_when: false
+      when: inventory_hostname == upgrade_leader
+
+- name: The cluster
+  ansible.builtin.command: patronictl -c /etc/patroni/config.yml list
+  register: patroni_list
+  changed_when: false
+  run_once: true
+
+- name: Show the cluster
+  ansible.builtin.debug:
+    msg: "{{ patroni_list.stdout_lines }}"
+  run_once: true

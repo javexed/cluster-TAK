@@ -1,0 +1,284 @@
+---
+# pg_ha: patroni - every tak_db host runs etcd and PostgreSQL under Patroni.
+#
+# The first host's PostgreSQL, set up standalone by main.yml, is taken over as it is: no
+# dump, no restore. The other hosts start empty and Patroni copies the leader to them with
+# pg_basebackup. Re-running changes nothing that Patroni owns once it is running.
+
+- name: Firewall - etcd, Patroni's API and replication between the members
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.0 }}"
+    proto: tcp
+    src: "{{ item.1 }}"
+  loop: "{{ [etcd_client_port, etcd_peer_port, patroni_restapi_port, pg_port] | map('string')
+            | product(patroni_members | reject('eq', ansible_host)) | list }}"
+  loop_control:
+    label: "{{ item.0 }} from {{ item.1 }}"
+
+# The routing in front of the cluster asks each member's API who the leader is.
+- name: Firewall - Patroni's API to the hosts routing to the leader
+  community.general.ufw:
+    rule: allow
+    port: "{{ patroni_restapi_port | string }}"
+    proto: tcp
+    src: "{{ item }}"
+  loop: "{{ postgres_extra_allowed_hosts }}"
+
+# --- etcd ----------------------------------------------------------------------
+# The package starts a one-member etcd of its own on install. A member that has not yet
+# joined this cluster is reset before it does; the marker is what says it has.
+- name: Has this member joined the etcd cluster
+  ansible.builtin.stat:
+    path: /var/lib/etcd/.tak-cluster
+  register: etcd_joined
+
+- name: Stop the package's own etcd
+  ansible.builtin.systemd:
+    name: etcd
+    state: stopped
+  when: not etcd_joined.stat.exists
+
+- name: Clear the package's one-member data
+  ansible.builtin.shell: find /var/lib/etcd -mindepth 1 -delete
+  changed_when: true
+  when: not etcd_joined.stat.exists
+
+# No TLS and no authentication: etcd listens on the members' own addresses, and the
+# firewall above admits only the other members. Production wants etcd's peer and client
+# TLS - the store decides who is leader.
+- name: etcd configuration
+  ansible.builtin.copy:
+    dest: /etc/default/etcd
+    mode: '0644'
+    content: |
+      # Managed by Ansible (postgres role, pg_ha: patroni).
+      ETCD_NAME="{{ inventory_hostname }}"
+      ETCD_DATA_DIR="/var/lib/etcd/default"
+      ETCD_LISTEN_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
+      ETCD_LISTEN_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
+      ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
+      ETCD_ADVERTISE_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }}"
+      ETCD_INITIAL_CLUSTER="{% for h in groups['tak_db'] %}{{ h }}=http://{{ hostvars[h].ansible_host }}:{{ etcd_peer_port }}{{ ',' if not loop.last }}{% endfor %}"
+      ETCD_INITIAL_CLUSTER_TOKEN="{{ patroni_scope }}-etcd"
+      ETCD_INITIAL_CLUSTER_STATE="{{ 'existing' if etcd_joined.stat.exists else 'new' }}"
+  register: etcd_conf
+
+# Without --no-block a first member waits for the others, which this loop has not
+# started yet.
+- name: Start etcd
+  ansible.builtin.command: systemctl start --no-block etcd
+  changed_when: true
+  when: not etcd_joined.stat.exists
+
+- name: Restart etcd for a changed configuration
+  ansible.builtin.systemd:
+    name: etcd
+    state: restarted
+  when: etcd_joined.stat.exists and etcd_conf is changed
+
+- name: Wait for etcd to have every member healthy
+  ansible.builtin.command: >-
+    etcdctl --endpoints={{ patroni_members | map('regex_replace', '^(.*)$', 'http://\1:' ~ etcd_client_port) | join(',') }}
+    endpoint health
+  environment:
+    ETCDCTL_API: "3"
+  register: etcd_health
+  until: etcd_health.rc == 0
+  retries: 30
+  delay: 5
+  changed_when: false
+
+- name: Mark this member as joined
+  ansible.builtin.file:
+    path: /var/lib/etcd/.tak-cluster
+    state: touch
+    modification_time: preserve
+    access_time: preserve
+
+- name: Start etcd at boot
+  ansible.builtin.systemd:
+    name: etcd
+    enabled: true
+
+# --- Patroni -------------------------------------------------------------------
+# Patroni, not the Debian wrapper, starts this cluster from now on.
+- name: The Debian cluster directory (a replica has none of its own)
+  ansible.builtin.file:
+    path: "/etc/postgresql/{{ postgres_major }}/main"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0755'
+
+# Patroni writes pg_hba.conf there but not pg_ident.conf, which a replica lacks.
+- name: An (empty) pg_ident.conf
+  ansible.builtin.copy:
+    dest: "/etc/postgresql/{{ postgres_major }}/main/pg_ident.conf"
+    content: "# MAPNAME  SYSTEM-USERNAME  PG-USERNAME\n"
+    owner: postgres
+    group: postgres
+    mode: '0640'
+    force: false
+
+- name: The Debian wrapper leaves the cluster alone
+  ansible.builtin.copy:
+    dest: "/etc/postgresql/{{ postgres_major }}/main/start.conf"
+    content: "# Started by Patroni (patroni.service), not by postgresql@.service.\nmanual\n"
+    owner: postgres
+    group: postgres
+    mode: '0644'
+
+- name: The data directory (empty on a replica)
+  ansible.builtin.file:
+    path: "{{ postgres_data_dir }}/{{ postgres_major }}/main"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: '0700'
+
+- name: Patroni configuration
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: /etc/patroni/config.yml
+    owner: postgres
+    group: postgres
+    mode: '0600'
+  register: patroni_conf
+
+# Only before Patroni first runs here: stop the standalone server so Patroni can start it.
+- name: Stop the standalone server before Patroni takes it over
+  ansible.builtin.systemd:
+    name: "postgresql@{{ postgres_major }}-main"
+    state: stopped
+  when: patroni_first | bool and not patroni_cfg.stat.exists
+
+- name: Start Patroni on the first member
+  ansible.builtin.systemd:
+    name: patroni
+    state: started
+    enabled: true
+  when: patroni_first | bool
+
+# Any running member's /cluster names the leader.
+- name: Wait for a leader
+  ansible.builtin.shell: |
+    for m in {{ patroni_members | join(' ') }}; do
+      curl -s -m 3 http://$m:{{ patroni_restapi_port }}/cluster \
+        | python3 -c 'import json,sys; print([x["host"] for x in json.load(sys.stdin)["members"] if x["role"] == "leader"][0])' \
+        2>/dev/null && exit 0
+    done
+    exit 1
+  register: leader_probe
+  until: leader_probe.rc == 0
+  retries: 30
+  delay: 5
+  changed_when: false
+  failed_when: false
+  run_once: true
+
+- name: Fail without a leader
+  ansible.builtin.assert:
+    that: leader_probe.rc == 0
+    fail_msg: >-
+      No Patroni member names a leader. Check `journalctl -u patroni` and
+      `patronictl -c /etc/patroni/config.yml list` on {{ groups['tak_db'][0] }}.
+  run_once: true
+
+- name: Work out the leader
+  ansible.builtin.set_fact:
+    patroni_leader: "{{ leader_probe.stdout | trim }}"
+
+# The leader's server already existed, so Patroni did not bootstrap it and did not create
+# these. Created on the leader only; the standbys copy them.
+- name: The replication and rewind roles
+  when: ansible_host == patroni_leader
+  become: true
+  become_user: postgres
+  block:
+    - name: Replication role
+      community.postgresql.postgresql_user:
+        name: "{{ patroni_replication_user }}"
+        password: "{{ pg_replication_password }}"
+        role_attr_flags: REPLICATION,LOGIN
+      no_log: true
+
+    - name: Rewind role
+      community.postgresql.postgresql_user:
+        name: "{{ patroni_rewind_user }}"
+        password: "{{ pg_rewind_password }}"
+        role_attr_flags: LOGIN
+      no_log: true
+
+    # What pg_rewind needs, without superuser.
+    - name: Rewind role's functions
+      community.postgresql.postgresql_privs:
+        db: postgres
+        type: function
+        privs: EXECUTE
+        roles: "{{ patroni_rewind_user }}"
+        schema: pg_catalog
+        objs: "pg_ls_dir(text:boolean:boolean),pg_stat_file(text:boolean),pg_read_binary_file(text),pg_read_binary_file(text:bigint:bigint:boolean)"
+
+# Taking over the first member, Patroni renamed Debian's postgresql.conf to
+# postgresql.base.conf and includes it; on the others it expects the same file and fails
+# without it. The paths in it are Debian's, the same on every member.
+- name: Read the first member's postgresql.base.conf
+  ansible.builtin.slurp:
+    src: "/etc/postgresql/{{ postgres_major }}/main/postgresql.base.conf"
+  register: base_conf
+  delegate_to: "{{ groups['tak_db'][0] }}"
+  run_once: true
+
+- name: The same postgresql.base.conf and conf.d on the other members
+  when: not patroni_first | bool
+  block:
+    - name: postgresql.base.conf
+      ansible.builtin.copy:
+        dest: "/etc/postgresql/{{ postgres_major }}/main/postgresql.base.conf"
+        content: "{{ base_conf.content | b64decode }}"
+        owner: postgres
+        group: postgres
+        mode: '0644'
+
+    - name: conf.d, which it includes
+      ansible.builtin.file:
+        path: "/etc/postgresql/{{ postgres_major }}/main/conf.d"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: '0755'
+
+- name: Start Patroni on the other members
+  ansible.builtin.systemd:
+    name: patroni
+    state: started
+    enabled: true
+  when: not patroni_first | bool
+
+- name: Reload Patroni for a changed configuration
+  ansible.builtin.systemd:
+    name: patroni
+    state: reloaded
+  when: patroni_conf is changed and patroni_cfg.stat.exists
+
+# A replica's first start copies the whole database before it streams.
+- name: Wait for every member to be running or streaming
+  ansible.builtin.uri:
+    url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/health"
+    status_code: 200
+  register: member_health
+  until: member_health.status == 200
+  retries: 120
+  delay: 10
+
+- name: The cluster
+  ansible.builtin.command: patronictl -c /etc/patroni/config.yml list
+  register: patroni_list
+  changed_when: false
+  run_once: true
+
+- name: Show the cluster
+  ansible.builtin.debug:
+    msg: "{{ patroni_list.stdout_lines }}"
+  run_once: true

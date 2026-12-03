@@ -1,0 +1,15 @@
+---
+# Proxmox: what the cloud-init templates now write at first boot, for VMs built before
+# they did. Proxmox derives cloud-init's instance-id from the user-data snippet, so after
+# any edit to the template the VM counts as a new instance at its next reboot - new SSH
+# host keys, and every file the template writes written again over what has changed
+# since. With manual_cache_clean cloud-init keeps the instance it has.
+- name: Keep cloud-init's instance across snippet changes
+  ansible.builtin.copy:
+    dest: /etc/cloud/cloud.cfg.d/99-keep-instance.cfg
+    content: |
+      manual_cache_clean: true
+    owner: root
+    group: root
+    mode: '0644'
+  when: platform == 'proxmox'
