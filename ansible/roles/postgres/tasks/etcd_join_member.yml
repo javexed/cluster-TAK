@@ -1,0 +1,87 @@
+---
+# One new member into the running etcd cluster (from etcd.yml, run once per new member,
+# in turn). The cluster is reached through a member that has joined.
+- name: "{{ etcd_new_member }}: the cluster's members"
+  ansible.builtin.command:
+    argv: [etcdctl, "--endpoints=http://{{ hostvars[etcd_joined_hosts[0]].ansible_host }}:{{ etcd_client_port }}",
+           member, list, -w, json]
+  environment:
+    ETCDCTL_API: "3"
+  delegate_to: "{{ etcd_joined_hosts[0] }}"
+  register: etcd_members_before
+  changed_when: false
+
+- name: "{{ etcd_new_member }}: announce it to the cluster"
+  ansible.builtin.command:
+    argv: [etcdctl, "--endpoints=http://{{ hostvars[etcd_joined_hosts[0]].ansible_host }}:{{ etcd_client_port }}",
+           member, add, "{{ etcd_new_member }}", "--peer-urls={{ new_peer_url }}"]
+  environment:
+    ETCDCTL_API: "3"
+  delegate_to: "{{ etcd_joined_hosts[0] }}"
+  changed_when: true
+  # etcd refuses ("unhealthy cluster") until the member added before has been connected a
+  # while.
+  register: etcd_member_add
+  until: etcd_member_add.rc == 0
+  retries: 12
+  delay: 5
+  # Announced already by an earlier run that stopped half way: not again.
+  when: new_peer_url not in ((etcd_members_before.stdout | from_json).members | map(attribute='peerURLs') | flatten)
+  vars:
+    new_peer_url: "http://{{ hostvars[etcd_new_member].ansible_host }}:{{ etcd_peer_port }}"
+
+- name: "{{ etcd_new_member }}: the members it starts with"
+  ansible.builtin.command:
+    argv: [etcdctl, "--endpoints=http://{{ hostvars[etcd_joined_hosts[0]].ansible_host }}:{{ etcd_client_port }}",
+           member, list, -w, json]
+  environment:
+    ETCDCTL_API: "3"
+  delegate_to: "{{ etcd_joined_hosts[0] }}"
+  register: etcd_members_now
+  changed_when: false
+
+- name: "{{ etcd_new_member }}: reset, configure and start it"
+  delegate_to: "{{ etcd_new_member }}"
+  block:
+    - name: Stop the package's own etcd
+      ansible.builtin.systemd:
+        name: etcd
+        state: stopped
+
+    - name: Clear the package's one-member data
+      ansible.builtin.shell: find /var/lib/etcd -mindepth 1 -delete
+      changed_when: true
+
+    # The new member has no name in the list until it starts (the field is absent): it
+    # is the one with its peer URL.
+    - name: etcd configuration, joining
+      ansible.builtin.template:
+        src: etcd.default.j2
+        dest: /etc/default/etcd
+        mode: '0644'
+      vars:
+        etcd_member_name: "{{ etcd_new_member }}"
+        etcd_member_ip: "{{ hostvars[etcd_new_member].ansible_host }}"
+        etcd_initial_cluster: >-
+          {% for m in (etcd_members_now.stdout | from_json).members %}{{ m.get('name') or etcd_new_member }}={{ m.peerURLs[0] }}{{ ',' if not loop.last }}{% endfor %}
+        etcd_initial_state: existing
+
+    - name: Start it
+      ansible.builtin.systemd:
+        name: etcd
+        state: started
+
+    - name: Wait for it to be healthy
+      ansible.builtin.command: etcdctl --endpoints=http://{{ hostvars[etcd_new_member].ansible_host }}:{{ etcd_client_port }} endpoint health
+      environment:
+        ETCDCTL_API: "3"
+      register: new_member_health
+      until: new_member_health.rc == 0
+      retries: 30
+      delay: 5
+      changed_when: false
+
+    - name: Mark it as joined
+      ansible.builtin.file:
+        path: /var/lib/etcd/.tak-cluster
+        state: touch
