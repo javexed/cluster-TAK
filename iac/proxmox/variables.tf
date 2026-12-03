@@ -116,6 +116,101 @@ variable "tak_ip" {
   type        = string
 }
 
+variable "tak_secondary_ips" {
+  description = <<-EOT
+    Static addresses for additional TAK hosts (<prefix>-host-2, -host-3, ...). Empty -
+    the default - builds the single box. Secondaries exist for the dormant cluster work
+    (cluster_mode); they get the same sizing and cloud-init as the primary.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
+variable "tak_secondary_vm_ids" {
+  description = "Proxmox VM IDs for the secondaries, in the same order as tak_secondary_ips. Empty lets the provider pick. See tak_vm_id."
+  type        = list(number)
+  default     = []
+
+  validation {
+    condition     = length(var.tak_secondary_vm_ids) == 0 || length(var.tak_secondary_vm_ids) == length(var.tak_secondary_ips)
+    error_message = "Give one VM ID per secondary address, or none."
+  }
+}
+
+variable "tak_secondary_nodes" {
+  description = <<-EOT
+    Proxmox node for each secondary, in the same order as tak_secondary_ips. Empty - the
+    default - puts them all on pve_node. Spreading the cluster over nodes is what makes a
+    node failure survivable. Changing a running secondary's node migrates it (disks too)
+    rather than rebuilding it.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.tak_secondary_nodes) == 0 || length(var.tak_secondary_nodes) == length(var.tak_secondary_ips)
+    error_message = "Give one node per secondary address, or none."
+  }
+}
+
+variable "tak_secondary_memory_mb" {
+  description = "Memory for each secondary, in the same order as tak_secondary_ips. Empty gives every secondary tak_memory_mb."
+  type        = list(number)
+  default     = []
+
+  validation {
+    condition     = length(var.tak_secondary_memory_mb) == 0 || length(var.tak_secondary_memory_mb) == length(var.tak_secondary_ips)
+    error_message = "Give one memory size per secondary address, or none."
+  }
+}
+
+variable "lb_ips" {
+  description = <<-EOT
+    Static addresses for load balancers in front of a TAK cluster (<prefix>-lb-1, -lb-2).
+    Empty - the default - builds none. They share a floating address through keepalived,
+    which Ansible configures; this only creates the machines.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
+variable "lb_vm_ids" {
+  description = "Proxmox VM IDs for the load balancers, in the same order as lb_ips. Empty lets the provider pick."
+  type        = list(number)
+  default     = []
+
+  validation {
+    condition     = length(var.lb_vm_ids) == 0 || length(var.lb_vm_ids) == length(var.lb_ips)
+    error_message = "Give one VM ID per load balancer address, or none."
+  }
+}
+
+variable "lb_nodes" {
+  description = "Proxmox node for each load balancer, in the same order as lb_ips. Empty puts them all on pve_node; one per node keeps the floating address up when a node fails."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = length(var.lb_nodes) == 0 || length(var.lb_nodes) == length(var.lb_ips)
+    error_message = "Give one node per load balancer address, or none."
+  }
+}
+
+variable "lb_cores" {
+  type    = number
+  default = 2
+}
+
+variable "lb_memory_mb" {
+  type    = number
+  default = 2048
+}
+
+variable "lb_os_disk_gb" {
+  type    = number
+  default = 16
+}
+
 variable "tak_vm_id" {
   description = <<-EOT
     Proxmox VM ID for the TAK host, or null to let the provider pick. Set it when the

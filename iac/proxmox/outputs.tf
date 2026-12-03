@@ -6,6 +6,14 @@ output "tak_host_ip" {
   value = var.tak_ip
 }
 
+output "tak_secondary_ips" {
+  value = var.tak_secondary_ips
+}
+
+output "lb_ips" {
+  value = var.lb_ips
+}
+
 output "postgres_host_name" {
   value = proxmox_virtual_environment_vm.pg.name
 }
@@ -22,6 +30,16 @@ output "docker_pool_base" {
   value = var.docker_pool_base
 }
 
+# The secondaries as inventory lines, indented for their place under tak_secondary.hosts
+# below, so that with none the output is exactly what it always was: `hosts: {}`.
+# provision.sh reads hosts.yml with sed, so the plain unquoted style matters.
+locals {
+  tak_secondary_inventory = length(var.tak_secondary_ips) == 0 ? " {}" : join("", [
+    for i, ip in var.tak_secondary_ips :
+    "\n            ${local.tak_secondary_names[i]}:\n              ansible_host: ${ip}\n              overlay_self_ip: ${ip}"
+  ])
+}
+
 output "ansible_inventory" {
   description = "Paste into ansible/inventory/hosts.yml, or redirect to a file."
   value       = <<-EOT
@@ -35,7 +53,7 @@ output "ansible_inventory" {
                   ansible_host: ${var.tak_ip}
                   overlay_self_ip: ${var.tak_ip}
             tak_secondary:
-              hosts: {}
+              hosts:${local.tak_secondary_inventory}
           vars:
             ansible_user: ${var.admin_username}
             ansible_become: true
