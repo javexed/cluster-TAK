@@ -10,6 +10,10 @@
 locals {
   tak_name = "${var.name_prefix}-host-1"
   pg_name  = "${var.name_prefix}-pg-1"
+
+  tak_image_id = var.tak_os == "almalinux9" ? proxmox_download_file.almalinux9[0].id : proxmox_download_file.ubuntu.id
+  # The group that grants sudo: sudo on Ubuntu, wheel on EL.
+  tak_admin_group = var.tak_os == "almalinux9" ? "wheel" : "sudo"
 }
 
 # The provider imports this once and both VMs clone from it. file_id is referenced by the
@@ -20,6 +24,19 @@ resource "proxmox_download_file" "ubuntu" {
   node_name    = var.pve_node
   url          = var.ubuntu_image_url
   file_name    = "ubuntu-cloudimg-${var.name_prefix}.img"
+  overwrite    = false
+}
+
+# Only when the TAK host runs AlmaLinux. The image is qcow2; the iso content type wants an
+# .img or .iso name, and the import reads the format from the file, not the name.
+resource "proxmox_download_file" "almalinux9" {
+  count = var.tak_os == "almalinux9" ? 1 : 0
+
+  content_type = "iso"
+  datastore_id = var.snippets_datastore
+  node_name    = var.pve_node
+  url          = var.almalinux9_image_url
+  file_name    = "almalinux9-cloudimg-${var.name_prefix}.img"
   overwrite    = false
 }
 
@@ -38,6 +55,7 @@ resource "proxmox_virtual_environment_file" "tak_user_data" {
     data = templatefile("${path.module}/cloud-init/tak-host.yaml.tftpl", {
       hostname         = local.tak_name
       username         = var.admin_username
+      admin_group      = local.tak_admin_group
       ssh_key          = var.admin_public_key
       docker_pool_base = var.docker_pool_base
       pg_host          = var.pg_ip
@@ -71,7 +89,7 @@ resource "proxmox_virtual_environment_vm" "tak" {
   # One VM at a time. Both import the cloud image onto the same datastore, and on a
   # busy ZFS pool two concurrent imports made `zfs create` time out ("scsi0: unable to
   # parse volume ID"), leaving this VM tainted. Costs about a minute and a half.
-  depends_on = [proxmox_virtual_environment_vm.pg]
+  depends_on = [proxmox_virtual_environment_vm.pg, proxmox_virtual_environment_file.tak_user_data]
 
   # The guest agent is what lets Proxmox report the VM's address and shut it down
   # cleanly. cloud-init installs qemu-guest-agent; without it, `tofu apply` waits for an
@@ -94,7 +112,7 @@ resource "proxmox_virtual_environment_vm" "tak" {
 
   disk {
     datastore_id = var.datastore
-    file_id      = proxmox_download_file.ubuntu.id
+    file_id      = local.tak_image_id
     interface    = "scsi0"
     size         = var.tak_os_disk_gb
     discard      = "on"
@@ -116,8 +134,11 @@ resource "proxmox_virtual_environment_vm" "tak" {
   }
 
   initialization {
+    # Written out rather than taken from the snippet resource: an edit to the cloud-init
+    # template replaces the snippet, and its "known after apply" id would then rebuild
+    # this running VM - for a file read only at first boot. depends_on keeps the order.
     datastore_id      = var.datastore
-    user_data_file_id = proxmox_virtual_environment_file.tak_user_data.id
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.tak_name}-user-data.yaml"
 
     ip_config {
       ipv4 {
@@ -151,6 +172,8 @@ resource "proxmox_virtual_environment_vm" "pg" {
   node_name = var.pve_node
   vm_id     = var.pg_vm_id
   tags      = var.tags
+
+  depends_on = [proxmox_virtual_environment_file.pg_user_data]
 
   agent {
     enabled = true
@@ -189,8 +212,9 @@ resource "proxmox_virtual_environment_vm" "pg" {
   }
 
   initialization {
+    # Written out, as for the TAK host: a template edit must not rebuild the database VM.
     datastore_id      = var.datastore
-    user_data_file_id = proxmox_virtual_environment_file.pg_user_data.id
+    user_data_file_id = "${var.snippets_datastore}:snippets/${local.pg_name}-user-data.yaml"
 
     ip_config {
       ipv4 {

@@ -3,9 +3,10 @@
   "fqdn": "",
   "server_ip": "{{ infratak_server_ip }}",
   "server_ip_auto_corrected_migration": {"applied": true, "source": "ansible"},
-  "os_type": "debian",
+{# As infra-TAK's start.sh writes them: every EL9 (Rocky, RHEL, Alma) is "rocky-9" + dnf. #}
+  "os_type": "{{ ('rocky-' ~ ansible_distribution_major_version) if ansible_os_family == 'RedHat' else 'debian' }}",
   "os_name": "{{ ansible_distribution }} {{ ansible_distribution_version }}",
-  "pkg_mgr": "apt",
+  "pkg_mgr": "{{ 'dnf' if ansible_os_family == 'RedHat' else 'apt' }}",
   "arch": "amd64",
   "console_port": {{ console_port }},
   "created": "{{ ansible_date_time.iso8601 }}"

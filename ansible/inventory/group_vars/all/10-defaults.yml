@@ -58,7 +58,11 @@ console_password_min_len: 12
 
 # --- TAK Server ------------------------------------------------------------
 # Path ON THE CONTROLLER to the official bundle. Copied into infra-TAK's uploads dir.
-takserver_bundle_src: "files/takserver_5.8-RELEASE105_all.deb"   # sha256 80b5088a...3bbe19e6
+# The .deb on Ubuntu, the .rpm on EL9 (Rocky, RHEL, Alma): infra-TAK installs whichever it
+# finds in its uploads directory, so only the one for this host's OS is copied there.
+takserver_bundle_src_deb: "files/takserver_5.8-RELEASE105_all.deb"   # sha256 80b5088a...3bbe19e6
+takserver_bundle_src_rpm: "files/takserver-5.8-RELEASE105.noarch.rpm"
+takserver_bundle_src: "{{ takserver_bundle_src_rpm if ansible_os_family == 'RedHat' else takserver_bundle_src_deb }}"
 
 # two_server only (see tak_db_mode): the split packages instead of the bundle. infra-TAK
 # picks them out of its uploads directory by name - the first .deb with "core" in it for
@@ -67,14 +71,19 @@ takserver_bundle_src: "files/takserver_5.8-RELEASE105_all.deb"   # sha256 80b508
 takserver_core_src:     "files/takserver-core_5.8-RELEASE105_all.deb"
 takserver_database_src: "files/takserver-database_5.8-RELEASE105_all.deb"
 
-# The TAK release being installed, read from the package name above, and the PostgreSQL
+# The TAK release being installed, read from the package names above, and the PostgreSQL
 # major each release needs. 5.8 requires 18 (its packages depend on postgresql-18); 5.7
 # requires 15 and does not run on 18. The postgres role installs the major for the
 # release, and verify.yml checks the server it finds. A release missing here stops the
 # build in preflight: add it once its packages' PostgreSQL dependency is known.
+# Without two_server it is read from both the .deb and the .rpm, because the database VM
+# is Ubuntu whatever the TAK host runs: if they name different releases the value names
+# both, matches nothing below, and the build stops.
 tak_version: >-
-  {{ ((takserver_core_src if tak_db_mode == 'two_server' else takserver_bundle_src) | basename
-      | regex_search('[_-](\d+\.\d+)-RELEASE', '\1') | default([''], true) | first) }}
+  {{ ([takserver_core_src] if tak_db_mode == 'two_server'
+      else [takserver_bundle_src_deb, takserver_bundle_src_rpm]) | map('basename')
+     | map('regex_search', '[_-](\d+\.\d+)-RELEASE', '\1') | map('default', [''], true)
+     | map('first') | unique | join(' and ') }}
 tak_pg_majors:
   "5.7": 15
   "5.8": 18
@@ -91,8 +100,12 @@ tak_pg_majors:
 # skipping the check silently. Verified locally that this key's long id is
 # F06237936851F5B5, matching the policy (fingerprint 71C0 3345 F393 DBD0 E03A EB2B F062
 # 3793 6851 F5B5).
+#
+# The policy is debsig's, so .deb only. On EL infra-TAK skips verification (its log says
+# dnf checks the signature, but dnf does not check a local rpm), so the takserver role
+# checks the rpm against this same key itself before handing it over.
 takserver_gpg_key_src: "files/takserver-public-gpg.key"
-takserver_policy_src:  "files/deb_policy.pol"
+takserver_policy_src:  "{{ '' if ansible_os_family == 'RedHat' else 'files/deb_policy.pol' }}"
 
 # NATIVE, not container. infra-TAK's container deploy has no external-database branch
 # at all: _deploy_takserver_container() unconditionally builds and starts a local

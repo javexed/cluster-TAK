@@ -184,6 +184,13 @@
     state: present
     update_cache: true
     cache_valid_time: 3600
+  when: ansible_os_family == 'Debian'
+
+- name: Install the PostgreSQL client for the schema check (EL)
+  ansible.builtin.dnf:
+    name: postgresql
+    state: present
+  when: ansible_os_family == 'RedHat'
 
 # two_server: Server One generated martiuser's password; TAK's own copy is in CoreConfig.
 - name: Read the database password TAK uses

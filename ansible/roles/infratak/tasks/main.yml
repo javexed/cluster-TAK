@@ -16,6 +16,15 @@
     state: present
     update_cache: true
     cache_valid_time: 3600
+  when: ansible_os_family == 'Debian'
+
+# EL9 cloud images have curl-minimal, which conflicts with the full curl package; dnf
+# keeps whichever is there. git is the one that is missing.
+- name: Install prerequisites (EL)
+  ansible.builtin.dnf:
+    name: [ git, ca-certificates ]
+    state: present
+  when: ansible_os_family == 'RedHat'
 
 - name: Clone infra-TAK at the pinned release
   ansible.builtin.git:
