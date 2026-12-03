@@ -1,105 +1,46 @@
 ---
-# pg_ha: patroni - every tak_db host runs etcd and PostgreSQL under Patroni.
+# pg_ha: patroni - every tak_db host runs PostgreSQL under Patroni. etcd, on the same
+# hosts and on the witness when there is one, is etcd.yml's.
 #
 # The first host's PostgreSQL, set up standalone by main.yml, is taken over as it is: no
 # dump, no restore. The other hosts start empty and Patroni copies the leader to them with
 # pg_basebackup. Re-running changes nothing that Patroni owns once it is running.
 
-- name: Firewall - etcd, Patroni's API and replication between the members
+- name: Firewall - Patroni's API and replication between the database members
   community.general.ufw:
     rule: allow
     port: "{{ item.0 }}"
     proto: tcp
     src: "{{ item.1 }}"
-  loop: "{{ [etcd_client_port, etcd_peer_port, patroni_restapi_port, pg_port] | map('string')
+  loop: "{{ [patroni_restapi_port, pg_port] | map('string')
             | product(patroni_members | reject('eq', ansible_host)) | list }}"
   loop_control:
     label: "{{ item.0 }} from {{ item.1 }}"
 
-# The routing in front of the cluster asks each member's API who the leader is.
-- name: Firewall - Patroni's API to the hosts routing to the leader
+# The routing in front of the cluster asks each member's API who the leader is, and the
+# witness's monitoring reads it too.
+- name: Firewall - Patroni's API to the hosts routing to the leader, and the witness
   community.general.ufw:
     rule: allow
     port: "{{ patroni_restapi_port | string }}"
     proto: tcp
     src: "{{ item }}"
-  loop: "{{ postgres_extra_allowed_hosts }}"
+  loop: "{{ postgres_extra_allowed_hosts
+            + (groups['pg_witness'] | default([]) | map('extract', hostvars, 'ansible_host') | list) }}"
 
-# --- etcd ----------------------------------------------------------------------
-# The package starts a one-member etcd of its own on install. A member that has not yet
-# joined this cluster is reset before it does; the marker is what says it has.
-- name: Has this member joined the etcd cluster
-  ansible.builtin.stat:
-    path: /var/lib/etcd/.tak-cluster
-  register: etcd_joined
-
-- name: Stop the package's own etcd
-  ansible.builtin.systemd:
-    name: etcd
-    state: stopped
-  when: not etcd_joined.stat.exists
-
-- name: Clear the package's one-member data
-  ansible.builtin.shell: find /var/lib/etcd -mindepth 1 -delete
-  changed_when: true
-  when: not etcd_joined.stat.exists
-
-# No TLS and no authentication: etcd listens on the members' own addresses, and the
-# firewall above admits only the other members. Production wants etcd's peer and client
-# TLS - the store decides who is leader.
-- name: etcd configuration
-  ansible.builtin.copy:
-    dest: /etc/default/etcd
-    mode: '0644'
-    content: |
-      # Managed by Ansible (postgres role, pg_ha: patroni).
-      ETCD_NAME="{{ inventory_hostname }}"
-      ETCD_DATA_DIR="/var/lib/etcd/default"
-      ETCD_LISTEN_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
-      ETCD_LISTEN_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }},http://127.0.0.1:{{ etcd_client_port }}"
-      ETCD_INITIAL_ADVERTISE_PEER_URLS="http://{{ ansible_host }}:{{ etcd_peer_port }}"
-      ETCD_ADVERTISE_CLIENT_URLS="http://{{ ansible_host }}:{{ etcd_client_port }}"
-      ETCD_INITIAL_CLUSTER="{% for h in groups['tak_db'] %}{{ h }}=http://{{ hostvars[h].ansible_host }}:{{ etcd_peer_port }}{{ ',' if not loop.last }}{% endfor %}"
-      ETCD_INITIAL_CLUSTER_TOKEN="{{ patroni_scope }}-etcd"
-      ETCD_INITIAL_CLUSTER_STATE="{{ 'existing' if etcd_joined.stat.exists else 'new' }}"
-  register: etcd_conf
-
-# Without --no-block a first member waits for the others, which this loop has not
-# started yet.
-- name: Start etcd
-  ansible.builtin.command: systemctl start --no-block etcd
-  changed_when: true
-  when: not etcd_joined.stat.exists
-
-- name: Restart etcd for a changed configuration
-  ansible.builtin.systemd:
-    name: etcd
-    state: restarted
-  when: etcd_joined.stat.exists and etcd_conf is changed
-
-- name: Wait for etcd to have every member healthy
+# etcd itself is set up by etcd.yml, from its own play in site.yml, on the database
+# members and the witness together. Patroni needs it whole before it starts.
+- name: etcd answers on every member
   ansible.builtin.command: >-
-    etcdctl --endpoints={{ patroni_members | map('regex_replace', '^(.*)$', 'http://\1:' ~ etcd_client_port) | join(',') }}
+    etcdctl --endpoints={{ etcd_members | map('regex_replace', '^(.*)$', 'http://\1:' ~ etcd_client_port) | join(',') }}
     endpoint health
   environment:
     ETCDCTL_API: "3"
   register: etcd_health
   until: etcd_health.rc == 0
-  retries: 30
+  retries: 12
   delay: 5
   changed_when: false
-
-- name: Mark this member as joined
-  ansible.builtin.file:
-    path: /var/lib/etcd/.tak-cluster
-    state: touch
-    modification_time: preserve
-    access_time: preserve
-
-- name: Start etcd at boot
-  ansible.builtin.systemd:
-    name: etcd
-    enabled: true
 
 # --- Patroni -------------------------------------------------------------------
 # Patroni, not the Debian wrapper, starts this cluster from now on.
@@ -271,6 +212,48 @@
   until: member_health.status == 200
   retries: 120
   delay: 10
+
+# --- the floating address (patroni_vip_manager) ---------------------------------
+# vip-manager holds patroni_vip (pg_host) on whichever member holds Patroni's leader key in etcd, so TAK
+# reaches the leader without anything in front of the cluster. Off when something else
+# routes pg_host to the leader (HAProxy checking /primary).
+- name: vip-manager
+  when: patroni_vip_manager | bool
+  block:
+    # vip-manager2, not vip-manager: the older package (1.x) reads etcd through its v2
+    # API only, and cannot see the keys Patroni writes through v3. Same unit and settings.
+    - name: Install vip-manager
+      ansible.builtin.apt:
+        name: vip-manager2
+        state: present
+
+    - name: vip-manager configuration
+      ansible.builtin.copy:
+        dest: /etc/default/vip-manager
+        mode: '0644'
+        content: |
+          # Managed by Ansible (postgres role, patroni_vip_manager). Read by vip-manager.service.
+          VIP_IP="{{ patroni_vip }}"
+          VIP_MASK="{{ ansible_default_ipv4.prefix }}"
+          VIP_IFACE="{{ ansible_default_ipv4.interface }}"
+          VIP_KEY="/service/{{ patroni_scope }}/leader"
+          VIP_HOST="{{ inventory_hostname }}"
+          VIP_TYPE="etcd"
+          VIP_ENDPOINT="{{ etcd_members | map('regex_replace', '^(.*)$', 'http://\1:' ~ etcd_client_port) | join(',') }}"
+      register: vip_conf
+
+    - name: vip-manager running
+      ansible.builtin.systemd:
+        name: vip-manager
+        enabled: true
+        state: "{{ 'restarted' if vip_conf is changed else 'started' }}"
+
+    - name: Wait for the floating address to answer on the database port
+      ansible.builtin.wait_for:
+        host: "{{ patroni_vip }}"
+        port: "{{ pg_port }}"
+        timeout: 60
+      run_once: true
 
 - name: The cluster
   ansible.builtin.command: patronictl -c /etc/patroni/config.yml list

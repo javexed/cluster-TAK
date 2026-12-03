@@ -1,0 +1,196 @@
+# Managed by Ansible (monitoring role), from the inventory. Changes made on nuthatch's
+# Config page go to /etc/checkd/managed instead, and stay.
+define timeperiod {
+    timeperiod_name  24x7
+    alias            Always
+    sunday 00:00-24:00
+    monday 00:00-24:00
+    tuesday 00:00-24:00
+    wednesday 00:00-24:00
+    thursday 00:00-24:00
+    friday 00:00-24:00
+    saturday 00:00-24:00
+}
+define command {
+    command_name  notify-none
+    command_line  /bin/true
+}
+define contact {
+    contact_name                   {{ nuthatch_admin_user }}
+    alias                          Admin
+    host_notification_period       24x7
+    service_notification_period    24x7
+    host_notification_commands     notify-none
+    service_notification_commands  notify-none
+}
+define command {
+    command_name  ping
+    command_line  checkd:ping -H $HOSTADDRESS$
+}
+define command {
+    command_name  tcp
+    command_line  checkd:tcp -H $HOSTADDRESS$ -p $ARG1$
+}
+# HTTP on a port, expecting given codes, optionally a text on the page.
+define command {
+    command_name  http_code
+    command_line  checkd:http -H $HOSTADDRESS$ -p $ARG1$ -u $ARG2$ -e $ARG3$
+}
+define command {
+    command_name  http_text
+    command_line  checkd:http -H $HOSTADDRESS$ -p $ARG1$ -u $ARG2$ -s $ARG3$
+}
+define command {
+    command_name  disk
+    command_line  checkd:disk -p $ARG1$ -w 80 -c 90
+}
+define command {
+    command_name  memory
+    command_line  checkd:memory -w 85 -c 95
+}
+define command {
+    command_name  load
+    command_line  checkd:load -w 4 -c 8
+}
+define command {
+    command_name  unit
+    command_line  checkd:service -s $ARG1$
+}
+define host {
+    name                   machine
+    register               0
+    check_command          ping
+    max_check_attempts     3
+    check_interval         1
+    retry_interval         1
+    check_period           24x7
+    contacts               {{ nuthatch_admin_user }}
+    notification_period    24x7
+}
+define service {
+    name                   check
+    register               0
+    max_check_attempts     2
+    check_interval         1
+    retry_interval         1
+    check_period           24x7
+    contacts               {{ nuthatch_admin_user }}
+    notification_period    24x7
+}
+define hostgroup {
+    hostgroup_name  tak
+    alias           TAK Server
+}
+define hostgroup {
+    hostgroup_name  database
+    alias           Database cluster
+}
+
+# --- TAK Server ------------------------------------------------------------------
+{% for h in groups['tak_hosts'] | default([]) %}
+define host {
+    use         machine
+    host_name   {{ h }}
+    address     {{ hostvars[h].ansible_host }}
+    hostgroups  tak
+}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  CoT (8089)
+    check_command        tcp!8089
+}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  API (8443)
+    check_command        tcp!8443
+}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  Enrolment (8446)
+    check_command        tcp!8446
+}
+{% endfor %}
+
+# --- the database cluster --------------------------------------------------------
+{% for h in groups['tak_db'] | default([]) %}
+define host {
+    use         machine
+    host_name   {{ h }}
+    address     {{ hostvars[h].ansible_host }}
+    hostgroups  database
+}
+# 200 while PostgreSQL runs under Patroni, as leader or standby.
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  Patroni
+    check_command        http_code!8008!/health!200
+}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  etcd
+    check_command        tcp!2379
+}
+{% endfor %}
+{% if groups['tak_db'] | default([]) %}
+# Any member's /cluster lists every member; one of them must be the leader.
+define service {
+    use                  check
+    host_name            {{ groups['tak_db'][0] }}
+    service_description  Cluster has a leader
+    check_command        http_text!8008!/cluster!leader
+}
+{% endif %}
+{% if patroni_vip_manager | default(false) | bool %}
+define host {
+    use         machine
+    host_name   database-address
+    alias       The floating database address (vip-manager)
+    address     {{ patroni_vip | default(pg_host) }}
+    hostgroups  database
+}
+# Whoever holds the address answers 200 on /primary only if it is the leader.
+define service {
+    use                  check
+    host_name            database-address
+    service_description  Address on the leader
+    check_command        http_code!8008!/primary!200
+}
+{% endif %}
+
+# --- this witness ----------------------------------------------------------------
+define host {
+    use         machine
+    host_name   {{ inventory_hostname }}
+    address     127.0.0.1
+}
+define service {
+    use                  check
+    host_name            {{ inventory_hostname }}
+    service_description  Disk /
+    check_command        disk!/
+}
+define service {
+    use                  check
+    host_name            {{ inventory_hostname }}
+    service_description  Memory
+    check_command        memory
+}
+define service {
+    use                  check
+    host_name            {{ inventory_hostname }}
+    service_description  Load
+    check_command        load
+}
+{% for u in ['etcd', 'checkd', 'nuthatch'] %}
+define service {
+    use                  check
+    host_name            {{ inventory_hostname }}
+    service_description  {{ u }}
+    check_command        unit!{{ u }}
+}
+{% endfor %}

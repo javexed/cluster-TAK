@@ -320,6 +320,46 @@ variable "pg_replica_memory_mb" {
   }
 }
 
+variable "pg_witness_ip" {
+  description = <<-EOT
+    Static address for a witness VM (<prefix>-witness): the third etcd member of a Patroni
+    cluster with only two database VMs, so that two members can always outvote one. Empty
+    - the default - builds none. It runs no PostgreSQL. It only adds fault tolerance on a
+    machine that fails separately from the two database VMs.
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "pg_witness_vm_id" {
+  description = "Proxmox VM ID for the witness, or null to let the provider pick."
+  type        = number
+  default     = null
+}
+
+variable "pg_witness_node" {
+  description = "Proxmox node for the witness. Empty puts it on pve_node."
+  type        = string
+  default     = ""
+}
+
+variable "pg_witness_cores" {
+  type    = number
+  default = 2
+}
+
+# etcd needs little; the monitoring beside it (nuthatch) is built with Node, which wants
+# room while it builds.
+variable "pg_witness_memory_mb" {
+  type    = number
+  default = 3072
+}
+
+variable "pg_witness_os_disk_gb" {
+  type    = number
+  default = 24
+}
+
 variable "pg_address" {
   description = <<-EOT
     The address TAK connects to the database on, when that is not pg_ip: a floating

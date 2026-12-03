@@ -7,7 +7,9 @@ log:
   level: INFO
 
 restapi:
-  listen: {{ ansible_host }}:{{ patroni_restapi_port }}
+  # Every address, so that it also answers on the floating address (vip-manager) for
+  # whoever holds it; the firewall decides who may ask.
+  listen: 0.0.0.0:{{ patroni_restapi_port }}
   connect_address: {{ ansible_host }}:{{ patroni_restapi_port }}
   # Reads (/primary, /health, /cluster) stay open for the routing in front; anything that
   # changes the cluster needs these.
@@ -22,7 +24,7 @@ ctl:
 
 etcd3:
   hosts:
-{% for m in patroni_members %}
+{% for m in etcd_members %}
     - {{ m }}:{{ etcd_client_port }}
 {% endfor %}
 

@@ -28,11 +28,12 @@
     that:
       - pg_ha in ['none', 'patroni']
       - pg_ha == 'none' or (tak_db_mode == 'external_db' and not local_database | bool
-        and groups['tak_db'] | length >= 3)
+        and groups['tak_db'] | length >= 2 and etcd_hosts | length >= 3 and etcd_hosts | length is odd)
     fail_msg: >-
       pg_ha is {{ pg_ha }}. It must be none or patroni, and patroni needs external_db, its
-      own database VMs (not local_database) and at least three of them in tak_db - set
-      pg_replica_ips in tofu. Two members cannot outvote each other.
+      own database VMs (not local_database), at least two of them in tak_db, and an odd
+      number of etcd members, at least three: the database VMs plus the witness, if any.
+      Set pg_replica_ips (and pg_witness_ip with two) in tofu.
 
 - name: Wait for cloud-init before touching the data disk
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
@@ -135,7 +136,7 @@
   ansible.builtin.apt:
     name: "{{ ['postgresql-' ~ postgres_major, 'postgresql-' ~ postgres_major ~ '-postgis-3',
               'python3-psycopg2', 'acl']
-              + (['patroni', 'etcd-server', 'etcd-client'] if pg_ha == 'patroni' else []) }}"
+              + (['patroni'] if pg_ha == 'patroni' else []) }}"
     update_cache: true
     state: present
 

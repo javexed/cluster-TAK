@@ -344,7 +344,8 @@
 
     - name: etcd - every member healthy
       ansible.builtin.command: >-
-        etcdctl --endpoints={{ groups['tak_db'] | map('extract', hostvars, 'ansible_host')
+        etcdctl --endpoints={{ (groups['tak_db'] + (groups['pg_witness'] | default([])))
+        | map('extract', hostvars, 'ansible_host')
         | map('regex_replace', '^(.*)$', 'http://\1:2379') | join(',') }} endpoint health
       environment:
         ETCDCTL_API: "3"

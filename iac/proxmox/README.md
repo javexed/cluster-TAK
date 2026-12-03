@@ -81,22 +81,31 @@ the database VM and move the client to `verify-full`.
 
 ## A highly available database (Patroni)
 
-`pg_replica_ips` adds database VMs (`<prefix>-pg-2`, `-pg-3`, ...) built like the first.
-With two of them and `pg_ha: patroni` in `90-site.yml`, the `postgres` role runs
-PostgreSQL on all three under Patroni, with etcd on the same three as the consensus store:
+`./configure.sh` asks for one database VM or a Patroni cluster, and for a cluster how
+many database VMs. The postgres role then runs PostgreSQL on all of them under Patroni,
+with etcd deciding who leads:
 
-- the first VM's existing data is taken over in place; the new ones are copied from the
-  leader;
-- synchronous mode: each commit waits for one standby, so a failover loses nothing that
-  was acknowledged, and with both standbys down the leader carries on alone;
-- `pg_address` is what TAK connects to: an address routed to the current leader, by
-  HAProxy checking each member's Patroni API (`:8008/primary`). That routing is not built
-  here. Put its hosts in `postgres_extra_allowed_hosts` - PostgreSQL sees them as the
-  client - and let only TAK through the frontend.
+- **three database VMs** - each runs PostgreSQL and etcd (`pg_replica_ips`);
+- **two database VMs and a witness** - the witness (`pg_witness_ip`) is a small VM that
+  runs only etcd, the third vote. It only adds fault tolerance on a machine that fails
+  separately from the two database VMs; on the same Proxmox node as one of them, losing
+  that node still stops writes.
 
-Measured in the lab (three VMs, TAK on three hosts behind HAProxy): a planned
-`patronictl switchover` stops writes for about 5 seconds; a leader that dies without
-warning, for about 35 (Patroni's 30-second lock, then the election). TAK queues CoT for
+The role refuses an even number of etcd members. The first VM's existing data is taken
+over in place; the others are copied from the leader. Synchronous mode: each commit
+waits for one standby, so a failover loses nothing that was acknowledged, and with no
+standby left the leader carries on alone.
+
+TAK connects to `pg_address`, a floating address that `vip-manager` (`vip-manager2`
+from the PostgreSQL apt repository) keeps on whichever member holds Patroni's leader key
+in etcd (`patroni_vip_manager: true`, which configure.sh sets). With something else
+routing that address to the leader - HAProxy checking each member's `:8008/primary` -
+leave it false and put those hosts in `postgres_extra_allowed_hosts`.
+
+Measured in the lab (TAK on three hosts; three database VMs, and two plus a witness): a
+planned `patronictl switchover` stops writes for about 2 seconds through vip-manager and
+about 5 through HAProxy; a leader that dies without warning, for about 35 (Patroni's
+30-second lock, then the election). TAK queues CoT for
 the database meanwhile and loses none; mission changes made in the gap fail, and the
 client sees the error. A failed standby costs nothing.
 

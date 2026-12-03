@@ -1,0 +1,10 @@
+---
+- name: reload checkd
+  ansible.builtin.systemd:
+    name: checkd
+    state: reloaded
+
+- name: restart nuthatch
+  ansible.builtin.systemd:
+    name: nuthatch
+    state: restarted

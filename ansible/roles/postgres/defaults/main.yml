@@ -19,6 +19,9 @@ postgres_pgdg_key_url: "https://www.postgresql.org/media/keys/ACCC4CF8.asc"
 # --- pg_ha: patroni -----------------------------------------------------------
 # The members, in inventory order. The first is the one whose data the cluster starts from.
 patroni_members: "{{ groups['tak_db'] | map('extract', hostvars, 'ansible_host') | list }}"
+# etcd's members: the database members and the witness, when there is one.
+etcd_hosts: "{{ groups['tak_db'] + (groups['pg_witness'] | default([])) }}"
+etcd_members: "{{ etcd_hosts | map('extract', hostvars, 'ansible_host') | list }}"
 patroni_first: "{{ inventory_hostname == groups['tak_db'][0] }}"
 patroni_scope: tak
 patroni_restapi_port: 8008
@@ -31,3 +34,8 @@ patroni_rewind_user: rewind_user
 patroni_synchronous_mode: true
 etcd_client_port: 2379
 etcd_peer_port: 2380
+# Hold pg_host (pg_address in tofu) on the leader with vip-manager. False when something
+# else routes it to the leader, such as HAProxy checking Patroni's /primary.
+patroni_vip_manager: false
+# The address vip-manager holds: pg_host, which is what TAK connects to.
+patroni_vip: "{{ pg_host }}"
