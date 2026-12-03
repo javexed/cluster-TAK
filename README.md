@@ -80,6 +80,20 @@ installed natively against an **external** PostgreSQL 18 database. The Proxmox b
 its own database VM rather than infra-TAK's bundled `takserver_db` container precisely so
 that the install path is identical on both — one path to verify, one set of Ansible logic.
 
+The PostgreSQL major follows the TAK package: 18 for 5.8, 15 for 5.7 (`tak_pg_majors` in
+`10-defaults.yml`, read from the package's file name). On Azure, set the matching
+PostgreSQL version when you build. infra-TAK's 5.8 update does not upgrade an external
+database: it refuses to start until the server already reports 18. So moving an existing
+install from 5.7 to 5.8 is two steps — upgrade the database server to 18 in place, then
+run infra-TAK's update. Re-running `site.yml` with the new package stops rather than
+install a second, empty PostgreSQL. (In `two_server` infra-TAK owns Server One and
+migrates it itself.)
+
+`ansible/upgrade.yml` does the whole upgrade on a single TAK host (Proxmox): snapshot both
+VMs, point the package names in `90-site.yml` at the new release, then run
+`ansible-playbook upgrade.yml -e upgrade_confirm=true` and `verify.yml`. It counts TAK's
+missions, users, feeds and stored CoT before and after, and fails if any table lost rows.
+
 The split is by layer, not by cloud. `ansible/` is shared; `platform: azure|proxmox` in
 `inventory/group_vars/all/90-site.yml` gates the only two roles that differ (`certstore`, Azure
 Files only; `postgres`, Proxmox only).
@@ -213,6 +227,10 @@ only thing standing between you and a schemaless server.
   given name, so creating duplicates of the central privatelink zones and linking them to
   the spoke fails outright. Set the `*DnsZoneId` params if the platform team hands ids
   across, and the endpoints register themselves.
+- **`tak_db_mode` (Ansible)** — `external_db` (default): this repo builds the database
+  (Flexible Server, or the Proxmox database VM) and infra-TAK connects to it. `two_server`:
+  Proxmox only; infra-TAK installs tak.gov's `takserver-database` package on a bare database
+  VM and owns it from then on. See `iac/proxmox/README.md`.
 - **`ssl_mode` (Ansible)** — `self-signed` until an enterprise PKI certificate exists, then
   `custom`. An in-place switch. Never `fqdn`: that is the ACME path, and Caddy's ACME
   cannot validate a privately resolving name. **8089 is unaffected either way** — client

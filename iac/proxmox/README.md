@@ -7,6 +7,15 @@ so this build installs TAK Server **exactly the way the Azure one does** — nat
 against an external database. One install path to verify instead of two, and one set of
 Ansible logic for both platforms.
 
+`configure.sh` also offers **two server** (`tak_db_mode: two_server`): the database VM is
+left bare apart from SSH, and infra-TAK installs tak.gov's `takserver-database` package on it
+itself, the console's "Two server" mode. The console then owns that database: its TLS,
+firewall, health agent and the 5.8 PostgreSQL migration. It needs the `takserver-core` and
+`takserver-database` `.deb`s in `ansible/files/` instead of the full package, and a single
+TAK host. Ansible gives the console SSH to the database VM by adding the console's own key
+to the admin account there, and checks the database package's signature, which infra-TAK
+does not.
+
 This directory only creates the machines. Everything on them is `ansible/`, which does
 not care that they are Proxmox guests.
 

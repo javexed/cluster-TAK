@@ -1,0 +1,35 @@
+---
+# Sets tak_data_counts: exact row counts of the tables TAK's lasting data lives in (missions
+# and their contents, users, groups, feeds, profiles, stored CoT), plus _pg_major and
+# _schema_tables. upgrade.yml compares them before and after; a table missing from one
+# release's schema counts as 0.
+- name: Count TAK's rows
+  ansible.builtin.shell: |
+    set -o pipefail
+    PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" -d "{{ pg_db }}" \
+      -tAX -v ON_ERROR_STOP=1 <<'SQL'
+    select json_object_agg(t, n) from (
+      select '_pg_major' as t, current_setting('server_version_num')::int / 10000 as n
+      union all
+      select '_schema_tables', count(*) from information_schema.tables where table_schema = 'public'
+      union all
+      select c.relname, (xpath('/row/n/text()',
+               query_to_xml(format('select count(*) as n from public.%I', c.relname), false, true, '')))[1]::text::bigint
+        from pg_class c join pg_namespace s on s.oid = c.relnamespace
+       where s.nspname = 'public' and c.relkind = 'r'
+         and c.relname in ('mission', 'mission_change', 'mission_resource', 'mission_uid',
+                           'mission_keyword', 'mission_subscription', 'resource', 'cot_router',
+                           'tak_user', 'groups', 'data_feed', 'device_profile', 'certificate',
+                           'role_permission')
+    ) x
+    SQL
+  args:
+    executable: /bin/bash
+  environment:
+    PGPW: "{{ coreconfig_db_password if tak_db_mode == 'two_server' else pg_app_password }}"
+  register: tak_counts_raw
+  changed_when: false
+
+- name: Parse the counts
+  ansible.builtin.set_fact:
+    tak_data_counts: "{{ tak_counts_raw.stdout | trim | from_json }}"

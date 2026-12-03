@@ -1,0 +1,373 @@
+---
+# Upgrade TAK Server to the release named in takserver_bundle_src (two_server:
+# takserver_core_src and takserver_database_src) in 90-site.yml, moving PostgreSQL to the
+# major that release needs (tak_pg_majors) when it changes.
+#
+#   1. Snapshot the TAK host and the database VM. This playbook cannot, and a failure
+#      after step 3 below is rolled back from those snapshots.
+#   2. Point the package names in 90-site.yml at the new release.
+#   3. ansible-playbook upgrade.yml -e upgrade_confirm=true --ask-vault-pass
+#   4. ansible-playbook verify.yml --ask-vault-pass
+#
+# What it does, in order:
+#   - checks the package and its signature, and stages it for the console;
+#   - counts the rows TAK's data lives in, to compare afterwards;
+#   - stops TAK (Guard Dog leaves a stopped TAK alone) and holds its alerts;
+#   - external_db, on a new PostgreSQL major: upgrades the database VM in place with
+#     pg_upgradecluster.
+#     infra-TAK's 5.8 update refuses an external database below 18 and never upgrades one
+#     itself (it expects RDS/Azure, upgraded in the provider's console). The old cluster is
+#     copied, not linked, and stays on disk, stopped, as the way back;
+#   - runs infra-TAK's own update (Update TAK Server), which backs up the database with
+#     pg_dump, installs the package and runs SchemaManager. In two_server it also upgrades
+#     Server One - package, PostgreSQL and data - over SSH, so this playbook leaves the
+#     database VM and TAK's running state to it;
+#   - checks the installed release, the PostgreSQL major, the schema and the row counts.
+#
+# Single TAK host, Proxmox database VM (external_db or two_server). A cluster needs a
+# rolling upgrade; Azure upgrades Flexible Server's major in Azure.
+
+- name: Upgrade - check and prepare the TAK host
+  hosts: tak_primary
+  gather_facts: true
+  vars:
+    # two_server installs the core package only on this host.
+    tak_pkg_name: "{{ 'takserver-core' if tak_db_mode == 'two_server' else 'takserver' }}"
+  tasks:
+    - name: Refuse what this playbook does not handle, and an unconfirmed run
+      ansible.builtin.assert:
+        that:
+          - upgrade_confirm | default(false) | bool
+          - platform == 'proxmox'
+          - not (cluster_mode | default(false) | bool)
+          - not (local_database | default(false) | bool)
+          - tak_version in tak_pg_majors
+        fail_msg: >-
+          upgrade.yml needs -e upgrade_confirm=true, given only after both VMs are
+          snapshotted. It handles a single TAK host with the Proxmox database VM (not Azure,
+          not cluster_mode, not local_database), to a release listed in tak_pg_majors
+          (read "{{ tak_version }}" from the package names).
+
+    - name: Read the installed TAK release
+      ansible.builtin.command:
+        argv: "{{ ['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', tak_pkg_name] if ansible_os_family == 'RedHat'
+                  else ['dpkg-query', '-W', '-f=${Version}', tak_pkg_name] }}"
+      register: tak_installed
+      changed_when: false
+
+    - name: Work out what changes
+      ansible.builtin.set_fact:
+        tak_from: "{{ tak_installed.stdout | regex_search('^(\\d+\\.\\d+)', '\\1') | first }}"
+
+    - name: Refuse a downgrade or a release this playbook cannot place
+      ansible.builtin.assert:
+        that:
+          - tak_from in tak_pg_majors
+          - tak_from is version(tak_version, '<=')
+        fail_msg: >-
+          Installed TAK {{ tak_installed.stdout }} -> package {{ tak_version }}. Only an
+          upgrade between releases listed in tak_pg_majors is handled.
+
+    - name: Nothing to do
+      ansible.builtin.meta: end_play
+      when: tak_from == tak_version
+
+    # Set only past this point: the later plays read it as "an upgrade is under way".
+    - name: The PostgreSQL major the new release needs
+      ansible.builtin.set_fact:
+        upgrade_target_major: "{{ tak_pg_majors[tak_version] | string }}"
+
+    - name: Refuse without the TAK Server files from tak.gov
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/check_tak_bundle.yml"
+      vars:
+        bundle_check_fatal: true
+
+    - name: Stage the TAK package, its signing key and policy
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/stage_tak_package.yml"
+
+    - name: Check the takserver-database package's signature
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/verify_database_deb.yml"
+      when: tak_db_mode == 'two_server'
+
+    - name: The PostgreSQL client for the checks
+      ansible.builtin.package:
+        name: "{{ 'postgresql' if ansible_os_family == 'RedHat' else 'postgresql-client' }}"
+        state: present
+
+    - name: The password TAK logs in with (two_server)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/coreconfig_db_password.yml"
+      when: tak_db_mode == 'two_server'
+
+    - name: Count the rows TAK's data lives in
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/tak_data_counts.yml"
+
+    - name: Keep the counts from before
+      ansible.builtin.set_fact:
+        counts_before: "{{ tak_data_counts }}"
+
+    - name: Hold Guard Dog's alerts for the upgrade
+      ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 180 TAK {{ tak_from }} to {{ tak_version }} upgrade
+      args:
+        removes: /opt/tak-guarddog/gd-quiet.sh
+      changed_when: true
+
+    # TAK 5.7 does not run on PostgreSQL 18, so it stays down from here until the update.
+    - name: Stop TAK Server
+      ansible.builtin.systemd_service:
+        name: takserver
+        state: stopped
+      when:
+        - tak_db_mode == 'external_db'
+        - tak_pg_majors[tak_from] != tak_pg_majors[tak_version]
+
+- name: Upgrade - PostgreSQL on the database VM
+  hosts: tak_db
+  gather_facts: true
+  vars:
+    tak_host: "{{ groups['tak_primary'][0] }}"
+    target_major: "{{ hostvars[tak_host].upgrade_target_major | default('') | string }}"
+  tasks:
+    - name: Nothing to do here (two_server - infra-TAK upgrades Server One itself)
+      ansible.builtin.meta: end_play
+      when: target_major | length == 0 or tak_db_mode == 'two_server'
+
+    - name: Read the clusters on this host
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: clusters
+      changed_when: false
+
+    - name: Work out the clusters
+      ansible.builtin.set_fact:
+        majors: "{{ clusters.stdout_lines | map('split') | map('first') | unique | list }}"
+        old_major: "{{ clusters.stdout_lines | map('split') | map('first') | map('int') | reject('ge', target_major | int) | max | default('') }}"
+
+    - name: Upgrade the cluster
+      when: target_major | string not in majors
+      block:
+        - name: Exactly one older cluster to upgrade
+          ansible.builtin.assert:
+            that: old_major | string | length > 0 and majors | length == 1
+            fail_msg: "Clusters here: {{ clusters.stdout_lines }}. Expected exactly one, older than {{ target_major }}."
+
+        # pg_upgrade in copy mode needs room for a second copy of the data.
+        - name: Size of the old cluster and free space on its disk
+          ansible.builtin.shell: |
+            set -o pipefail
+            du -sm /var/lib/postgresql/{{ old_major }}/main | cut -f1
+            df -Pm /var/lib/postgresql | awk 'NR==2 {print $4}'
+          args:
+            executable: /bin/bash
+          register: pg_space
+          changed_when: false
+
+        - name: Refuse without room for the copy
+          ansible.builtin.assert:
+            that: (pg_space.stdout_lines[1] | int) > (pg_space.stdout_lines[0] | int) * 1.2 + 1024
+            fail_msg: >-
+              The PostgreSQL {{ old_major }} cluster is {{ pg_space.stdout_lines[0] }} MB and
+              its disk has {{ pg_space.stdout_lines[1] }} MB free. The upgrade copies the data;
+              grow the data disk first.
+
+        # Installing a new major creates an empty main cluster, which pg_upgradecluster
+        # would then refuse to overwrite. Don't create it.
+        # createcluster.conf includes this directory, but postgresql-common does not
+        # always create it.
+        - name: The createcluster.d directory
+          ansible.builtin.file:
+            path: /etc/postgresql-common/createcluster.d
+            state: directory
+            mode: '0755'
+
+        - name: Don't create a default cluster for the new major
+          ansible.builtin.copy:
+            dest: /etc/postgresql-common/createcluster.d/no-main-cluster.conf
+            content: "create_main_cluster = false\n"
+            mode: '0644'
+
+        - name: Install PostgreSQL {{ target_major }} and PostGIS
+          ansible.builtin.apt:
+            name:
+              - "postgresql-{{ target_major }}"
+              - "postgresql-{{ target_major }}-postgis-3"
+            update_cache: true
+            state: present
+
+        # Copy mode: the old data directory is left as it was. The new cluster takes the
+        # old one's port, configuration and pg_hba; the old one is left stopped.
+        - name: pg_upgradecluster {{ old_major }} -> {{ target_major }}
+          ansible.builtin.command:
+            argv: [pg_upgradecluster, -v, "{{ target_major }}", --method=upgrade, "{{ old_major }}", main]
+          register: pg_upgrade
+          changed_when: true
+
+        - name: Show the end of pg_upgradecluster's output
+          ansible.builtin.debug:
+            var: pg_upgrade.stdout_lines[-15:]
+
+    - name: Read the clusters again
+      ansible.builtin.command: pg_lsclusters --no-header
+      register: clusters_after
+      changed_when: false
+
+    - name: The new cluster serves on the database port, the old one is stopped
+      ansible.builtin.assert:
+        that:
+          - clusters_after.stdout_lines | select('match', '^' ~ target_major ~ '\s+main\s+' ~ pg_port ~ '\s+online') | list | length == 1
+          - clusters_after.stdout_lines | select('search', '\sonline\s') | list | length == 1
+        fail_msg: "{{ clusters_after.stdout_lines }}"
+
+    - name: Keep the old cluster from starting at boot
+      ansible.builtin.replace:
+        path: /etc/postgresql/{{ item }}/main/start.conf
+        regexp: '^auto$'
+        replace: 'manual'
+      loop: "{{ majors | reject('equalto', target_major | string) | list }}"
+
+    - name: Bring PostGIS up to date in the TAK database
+      ansible.builtin.command:
+        argv: [psql, -d, "{{ pg_db }}", -v, ON_ERROR_STOP=1, -c, "ALTER EXTENSION postgis UPDATE"]
+      become_user: postgres
+      changed_when: false
+
+    # pg_upgrade from 18 on carries the planner statistics over; this fills any gaps.
+    - name: Statistics for the planner
+      ansible.builtin.command:
+        argv: [vacuumdb, --all, --analyze-in-stages, --missing-stats-only]
+      become_user: postgres
+      changed_when: false
+
+- name: Upgrade - TAK Server through infra-TAK
+  hosts: tak_primary
+  gather_facts: false
+  tasks:
+    - name: Nothing to do
+      ansible.builtin.meta: end_play
+      when: upgrade_target_major is not defined
+
+    - name: Log in to the console
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+    # The same checks Update runs first; asking here gives the reason without starting it.
+    - name: infra-TAK's 5.8 pre-flight
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/takserver/58-preflight"
+        method: GET
+        headers: "{{ console_headers }}"
+        validate_certs: false
+        timeout: 300
+      register: tak58_pre
+      when: tak_version is version('5.8', '>=') and tak_from is version('5.8', '<')
+
+    - name: Refuse if infra-TAK will not start
+      ansible.builtin.assert:
+        that: tak58_pre.json.ready | default(false)
+        fail_msg: "{{ ['infra-TAK pre-flight blocked the update:'] + (tak58_pre.json.blockers | default([])) }}"
+      when: tak58_pre is not skipped
+
+    - name: Start infra-TAK's update
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/takserver/update"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body: {}
+        validate_certs: false
+        status_code: [200, 400, 409]
+        timeout: 120
+      register: tak_update
+
+    - name: Refuse if it did not start
+      ansible.builtin.assert:
+        that: tak_update.json.success | default(false)
+        fail_msg: "infra-TAK did not start the update: {{ tak_update.json.error | default(tak_update.json) }}"
+
+    - name: Wait for the update to finish
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/takserver/update/log?index=0"
+        method: GET
+        headers: "{{ console_headers }}"
+        validate_certs: false
+        timeout: 60
+      register: tak_update_log
+      until: not (tak_update_log.json.running | default(true))
+      retries: 480
+      delay: 15
+      changed_when: false
+
+    - name: Show the end of infra-TAK's log
+      ansible.builtin.debug:
+        var: tak_update_log.json.entries[-30:]
+
+    - name: Fail if infra-TAK reported an error
+      ansible.builtin.assert:
+        that:
+          - tak_update_log.json.complete | default(false)
+          - not (tak_update_log.json.error | default(false))
+        fail_msg: >-
+          infra-TAK's update failed - see its log above. Its own pre-migration dump is under
+          the console's snapshot directory; the old PostgreSQL cluster is still on the
+          database VM, stopped. The way back is the VM snapshots.{{ tls_carry_hint }}
+      vars:
+        # infra-TAK bug takwerx/infra-TAK#886 (fix: #888): with a non-root SSH user the
+        # two-server 5.8 migration does not carry the database TLS to the new cluster.
+        tls_carry_hint: >-
+          {{ (' This is infra-TAK issue #886: the database TLS was not carried to the new '
+              'PostgreSQL cluster on Server One because the SSH user is not root. Upgrade to '
+              'an infra-TAK release with the fix (PR #888) and run Update again, or carry the '
+              'TLS by hand as described in the issue.')
+             if tak_db_mode == 'two_server'
+                and (tak_update_log.json.entries | default([]) | select('search', 'nothing to carry') | list)
+             else '' }}
+
+- name: Upgrade - check the result
+  hosts: tak_primary
+  gather_facts: false
+  vars:
+    tak_pkg_name: "{{ 'takserver-core' if tak_db_mode == 'two_server' else 'takserver' }}"
+  tasks:
+    - name: Nothing to do
+      ansible.builtin.meta: end_play
+      when: upgrade_target_major is not defined
+
+    - name: Read the installed TAK release
+      ansible.builtin.command:
+        argv: "{{ ['rpm', '-q', '--qf', '%{VERSION}-%{RELEASE}', tak_pkg_name] if ansible_os_family == 'RedHat'
+                  else ['dpkg-query', '-W', '-f=${Version}', tak_pkg_name] }}"
+      register: tak_installed_after
+      changed_when: false
+
+    # two_server: the database package's upgrade may generate a new password.
+    - name: The password TAK logs in with now (two_server)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/coreconfig_db_password.yml"
+      when: tak_db_mode == 'two_server'
+
+    - name: Count the rows again
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/tak_data_counts.yml"
+
+    - name: The release is installed and no data went missing
+      ansible.builtin.assert:
+        that:
+          - tak_installed_after.stdout is match('^' ~ (tak_version | regex_escape) ~ '-')
+          - tak_data_counts['_pg_major'] | int == upgrade_target_major | int
+          - tak_data_counts['_schema_tables'] | int > 40
+          - lost | length == 0
+        fail_msg: >-
+          Installed {{ tak_installed_after.stdout }}, PostgreSQL {{ tak_data_counts['_pg_major'] }},
+          {{ tak_data_counts['_schema_tables'] }} tables. Fewer rows than before: {{ lost }}.
+      vars:
+        lost: >-
+          {% set l = [] %}{% for k, v in counts_before.items()
+             if not k.startswith('_') and v | int > tak_data_counts.get(k, 0) | int %}{%
+             set _ = l.append(k ~ ' ' ~ v ~ ' -> ' ~ tak_data_counts.get(k, 0)) %}{% endfor %}{{ l }}
+
+    - name: Rows before and after
+      ansible.builtin.debug:
+        msg: >-
+          {% set d = {} %}{% for k, v in counts_before.items() %}{%
+             set _ = d.update({k: [v, tak_data_counts.get(k)]}) %}{% endfor %}{{ d }}
+
+    - name: Release Guard Dog's alerts
+      ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
+      args:
+        removes: /opt/tak-guarddog/gd-quiet.sh
+      changed_when: true

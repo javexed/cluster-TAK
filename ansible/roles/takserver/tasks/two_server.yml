@@ -1,0 +1,169 @@
+---
+# two_server: infra-TAK installs tak.gov's takserver-database package on Server One (the
+# database VM) over SSH, then the core package here. These are the console's own steps,
+# in the order its TAK Server page runs them (static/takserver.js): save the config,
+# Setup SSH key, (copy the key - done here by Ansible), Deploy Server One, Deploy Server
+# Two. main.yml then starts the TAK deploy itself, as for external_db.
+
+- name: Save the two-server deployment config
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/deployment-config"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body:
+      config:
+        mode: two_server
+        server_one:
+          host: "{{ pg_host }}"
+          ssh_user: "{{ two_server_ssh_user }}"
+          ssh_port: 22
+          auth_method: ssh_key
+        # This host is Server Two, the core: the console runs here.
+        server_two:
+          use_localhost: true
+        database:
+          port: "{{ pg_port }}"
+          name: "{{ pg_db }}"
+          user: "{{ pg_app_user }}"
+          # Empty: Server One generates it, and Deploy Server One reads it back.
+          password: ""
+          enable_postgres_tls: true
+    validate_certs: false
+    status_code: 200
+
+# "Setup SSH key": creates the console's key (ed25519, at its saved path, default
+# ~/.ssh/id_rsa of the console user) if there is none, and saves the path in the config.
+- name: Have the console create its SSH key for Server One
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/two-server/ensure-ssh-key"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body: {}
+    validate_certs: false
+    status_code: 200
+  register: s1_key
+
+# The console's step 3 copies the key with sshpass and a password. The database VM has
+# no password login, so put the key in place the way its admin key got there.
+- name: Read the console's public key
+  ansible.builtin.slurp:
+    src: "{{ s1_key.json.public_key_path }}"
+  register: s1_pub
+
+- name: Authorise the console's key on Server One
+  ansible.posix.authorized_key:
+    user: "{{ two_server_ssh_user }}"
+    key: "{{ s1_pub.content | b64decode | trim }}"
+    comment: "infra-TAK console on {{ inventory_hostname }}"
+    state: present
+  delegate_to: "{{ groups['tak_db'][0] }}"
+
+# The console connects with StrictHostKeyChecking=accept-new: it trusts the first key it
+# sees and refuses a changed one. A rebuilt database VM has a new host key, so the console
+# then cannot reach it at all ("Cannot SSH to Server One"). Write Server One's real key into
+# the console's known_hosts, read over Ansible's own, already-verified connection - this
+# replaces a stale entry without turning the check off.
+- name: Read Server One's host key
+  ansible.builtin.slurp:
+    src: /etc/ssh/ssh_host_ed25519_key.pub
+  register: s1_hostkey
+  delegate_to: "{{ groups['tak_db'][0] }}"
+
+- name: Pin Server One's host key for the console
+  ansible.builtin.known_hosts:
+    path: "{{ s1_key.json.key_path | dirname }}/known_hosts"
+    name: "{{ pg_host }}"
+    key: "{{ pg_host }} {{ (s1_hostkey.content | b64decode).split()[:2] | join(' ') }}"
+    state: present
+
+- name: The console's known_hosts stays the console's
+  ansible.builtin.file:
+    path: "{{ s1_key.json.key_path | dirname }}/known_hosts"
+    owner: "{{ infratak_console_user }}"
+    group: "{{ infratak_console_user }}"
+    mode: '0644'
+
+# infra-TAK debsig-verifies only the core package; check the database package too.
+- name: Check the takserver-database package's signature
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/verify_database_deb.yml"
+
+# tak.gov's takserver-database package ships a postgresql.conf with fixed sizes -
+# shared_buffers = 2560MB, max_connections = 2100 - not scaled to the machine. On a smaller
+# VM PostgreSQL cannot map its shared memory and never starts; infra-TAK then fails at its
+# last check with "relation ... does not exist", and the package's postinst has already run
+# against a stopped server, so a retry on the same VM does not create the schema either.
+- name: Read Server One's memory
+  ansible.builtin.command: awk '/^MemTotal:/ {print int($2/1024)}' /proc/meminfo
+  register: s1_mem
+  changed_when: false
+  delegate_to: "{{ groups['tak_db'][0] }}"
+
+- name: Refuse a Server One too small for the package's PostgreSQL settings
+  ansible.builtin.assert:
+    that: s1_mem.stdout | int >= 3800
+    fail_msg: >-
+      Server One ({{ pg_host }}) has {{ s1_mem.stdout }} MB of memory. tak.gov's
+      takserver-database package sets shared_buffers = 2560MB, so PostgreSQL will not start
+      below about 4 GB. Give the database VM at least 4096 MB (pg_memory_mb) and rebuild it.
+
+# Synchronous: installs PostgreSQL and the TAK schema on Server One, sets pg_hba, ufw and
+# TLS, reads martiuser's generated password back, and installs Guard Dog's database health
+# agent. Minutes, not seconds.
+- name: Check whether Server One is already deployed
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/two-server/preflight"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body: {}
+    validate_certs: false
+    status_code: [200, 400]
+    timeout: 120
+  register: s1_pre
+
+- name: Deploy Server One (database)
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/two-server/deploy-server-one"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body: {}
+    validate_certs: false
+    status_code: [200, 400]
+    timeout: 1800
+  register: s1_deploy
+  when: not (s1_pre.json.summary.db_reachable_from_server_two | default(false))
+
+- name: Fail with infra-TAK's own log if Server One did not deploy
+  ansible.builtin.fail:
+    msg: "{{ ['Deploy Server One failed: ' ~ (s1_deploy.json.error | default('no detail'))] + (s1_deploy.json.log | default([]))[-30:] }}"
+  when:
+    - s1_deploy is not skipped
+    - not (s1_deploy.json.success | default(false))
+
+- name: Show the tail of the Server One log
+  ansible.builtin.debug:
+    var: s1_deploy.json.log[-15:]
+  when: s1_deploy is not skipped
+
+- name: Deploy Server Two (core)
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/takserver/two-server/deploy-server-two"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body: {}
+    validate_certs: false
+    status_code: [200, 400]
+    timeout: 1800
+  register: s2_deploy
+  when: not coreconfig.stat.exists
+
+- name: Fail with infra-TAK's own log if Server Two did not deploy
+  ansible.builtin.fail:
+    msg: "{{ ['Deploy Server Two failed: ' ~ (s2_deploy.json.error | default('no detail'))] + (s2_deploy.json.log | default([]))[-30:] }}"
+  when:
+    - s2_deploy is not skipped
+    - not (s2_deploy.json.success | default(false))

@@ -11,7 +11,8 @@
   ansible.builtin.stat:
     path: "{{ item if item is abs else playbook_dir ~ '/' ~ item }}"
     get_checksum: false
-  loop: "{{ [takserver_bundle_src, takserver_gpg_key_src, takserver_policy_src] | select | list }}"
+  loop: "{{ ([takserver_core_src, takserver_database_src] if tak_db_mode == 'two_server' else [takserver_bundle_src])
+            + ([takserver_gpg_key_src, takserver_policy_src] | select | list) }}"
   register: tak_bundle_stat
   delegate_to: localhost
   become: false
@@ -27,8 +28,9 @@
     msg: &tak_bundle_msg >-
       Not in ansible/ on this machine: {{ tak_bundle_missing | join(', ') }}.
       Download them from tak.gov - they are licensed, so the repo cannot carry them - and
-      put them there. Names differ for another release: set takserver_bundle_src,
-      takserver_gpg_key_src and takserver_policy_src in 90-site.yml.
+      put them there. Names differ for another release: set takserver_bundle_src (or, for
+      two_server, takserver_core_src and takserver_database_src), takserver_gpg_key_src and
+      takserver_policy_src in 90-site.yml.
   when: tak_bundle_missing | length > 0 and bundle_check_fatal | bool
   run_once: true
 

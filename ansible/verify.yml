@@ -126,6 +126,14 @@
           CoreConfig no longer names {{ pg_host }}:{{ pg_port }}. A console redeploy
           rewrites CoreConfig; TAK may now be pointed at a local database.
 
+    # two_server: Server One generated martiuser's password; CoreConfig holds TAK's copy.
+    - name: Database - the password TAK logs in with
+      ansible.builtin.set_fact:
+        verify_db_password: >-
+          {{ (core_raw.content | b64decode | regex_search('<connection[^>]*password="([^"]*)"', '\1') | first)
+             if tak_db_mode == 'two_server' else pg_app_password }}
+      no_log: true
+
     - name: Database - table count
       ansible.builtin.shell: |
         set -o pipefail
@@ -134,7 +142,7 @@
       args:
         executable: /bin/bash
       environment:
-        PGPW: "{{ pg_app_password }}"
+        PGPW: "{{ verify_db_password }}"
       register: schema_tables
       changed_when: false
       no_log: true
@@ -146,6 +154,26 @@
           The cot database has {{ schema_tables.stdout | trim }} public tables.
           In external_db mode NOTHING re-runs SchemaManager on a TAK restart, so a
           half-applied upgrade stays half-applied and silent.
+
+    - name: Database - server version
+      ansible.builtin.shell: |
+        set -o pipefail
+        PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
+          -d "{{ pg_db }}" -tAX -c "show server_version_num"
+      args:
+        executable: /bin/bash
+      environment:
+        PGPW: "{{ verify_db_password }}"
+      register: pg_version_num
+      changed_when: false
+      no_log: true
+
+    - name: Database - assert the PostgreSQL major matches the TAK release
+      ansible.builtin.assert:
+        that: (pg_version_num.stdout | trim | int // 10000) == tak_pg_majors[tak_version] | int
+        fail_msg: >-
+          TAK {{ tak_version }} needs PostgreSQL {{ tak_pg_majors[tak_version] }}; the server
+          is {{ pg_version_num.stdout | trim | int // 10000 }}.
 
     # Expected PRESENT in the basic build - the inverse of the cluster register's D8.
     - name: Guard Dog - installed
@@ -269,7 +297,7 @@
       args:
         executable: /bin/bash
       environment:
-        PGPW: "{{ pg_app_password }}"
+        PGPW: "{{ verify_db_password }}"
       register: retention_table
       changed_when: false
       failed_when: false

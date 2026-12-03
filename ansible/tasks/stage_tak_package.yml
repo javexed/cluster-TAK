@@ -1,0 +1,33 @@
+---
+# Put the TAK package(s), tak.gov's signing key and the policy in infra-TAK's upload
+# directory. Used by the takserver role and by upgrade.yml. Leaves infratak_console_dir
+# and infratak_console_user set.
+
+- name: Find where the console runs
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+
+# The console's own uploads directory, owned by the user it runs as - the stale clone's
+# would be invisible to it.
+- name: Stage the TAK package in infra-TAK's upload directory
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ infratak_console_dir }}/uploads/{{ item | basename }}"
+    owner: "{{ infratak_console_user }}"
+    group: "{{ infratak_console_user }}"
+    mode: '0644'
+  # two_server: the split packages, picked by name ("core", "database") - not the bundle.
+  loop: "{{ [takserver_core_src, takserver_database_src] if tak_db_mode == 'two_server' else [takserver_bundle_src] }}"
+
+# Without both of these the upload endpoint reports has_verification: false and the
+# package is installed unverified.
+- name: Stage the package signing key and policy
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ infratak_console_dir }}/uploads/{{ item | basename }}"
+    owner: "{{ infratak_console_user }}"
+    group: "{{ infratak_console_user }}"
+    mode: '0644'
+  loop:
+    - "{{ takserver_gpg_key_src }}"
+    - "{{ takserver_policy_src }}"
+  when: (takserver_gpg_key_src | default('')) | length > 0

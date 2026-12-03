@@ -1,5 +1,5 @@
 ---
-# PostgreSQL 18 + PostGIS for the Proxmox build.
+# PostgreSQL (the major the TAK release needs) + PostGIS for the Proxmox build.
 #
 # This role stops where infra-TAK's own "Provision Database" step begins. It creates the
 # server and the administrator login; the TAK database, the martiuser role and the
@@ -13,6 +13,15 @@
     fail_msg: >-
       The postgres role builds a database server. On Azure the database is Flexible
       Server and this role must not run - unless local_database is set.
+
+# This play runs before preflight, so check here too.
+- name: Fail unless the TAK release has a known PostgreSQL major
+  ansible.builtin.assert:
+    that: tak_version in tak_pg_majors
+    fail_msg: >-
+      Cannot tell which PostgreSQL the TAK package needs. Release read from its name:
+      "{{ tak_version }}"; known: {{ tak_pg_majors | list | join(', ') }}. Check the package
+      name, or add the release to tak_pg_majors in 10-defaults.yml.
 
 - name: Wait for cloud-init before touching the data disk
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
@@ -55,6 +64,29 @@
     repo: "{{ postgres_pgdg_repo }}"
     filename: pgdg
     state: present
+
+# Moving TAK to a release that needs another major (5.7 on 15 -> 5.8 on 18) means upgrading
+# this server in place first: infra-TAK's 5.8 update refuses an external database below 18
+# and does not upgrade one itself. Re-running this role with the new package would instead
+# put an empty second server beside the one holding the data.
+- name: Look for PostgreSQL servers already on this host
+  ansible.builtin.command: pg_lsclusters --no-header
+  register: pg_existing
+  changed_when: false
+  failed_when: false
+
+- name: Refuse to install a second PostgreSQL major beside the existing one
+  ansible.builtin.assert:
+    # The old cluster may stay on disk after an upgrade, stopped, as the way back; only a
+    # host with no cluster of the needed major is the problem.
+    that: postgres_major | string in majors or majors | length == 0
+    fail_msg: >-
+      This host runs PostgreSQL {{ majors | join(', ') }}, and TAK
+      {{ tak_version }} needs {{ postgres_major }}. Upgrade this server to
+      {{ postgres_major }} in place (pg_upgradecluster) before infra-TAK's 5.8 update, which
+      refuses an older external database; do not re-run site.yml with the new package.
+  vars:
+    majors: "{{ pg_existing.stdout_lines | map('split') | map('first') | unique | list }}"
 
 - name: Install PostgreSQL and PostGIS
   ansible.builtin.apt:
