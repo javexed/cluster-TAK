@@ -168,10 +168,10 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 3. **Users (decided, 2026-12-06):** where the cluster uses a directory (LDAP / Authentik), user and
    group changes are directory operations and the members' user files stay unused. Operation 4
    edits the members' files only for a cluster without a directory.
-4. **Earlier high-availability work:** this continues the archived `tak-cluster-control` work
-   (coordinator bootstrap, `tak-heal`, the cluster roles; Docker-era, infra-TAK v10.3.5, TAK 5.6).
-   Bring it in and keep what still applies to a native cluster. `ansible/chaos.yml` is already in
-   this repo.
+4. **Earlier high-availability work:** this continues it. The archived control-plane code
+   (coordinator bootstrap, `tak-heal`; Docker-era) is not available, so the operations are built
+   from the lab's native-cluster playbooks, which are the tested code. `ansible/chaos.yml` is
+   already in this repo.
 
 ## Review flow
 
