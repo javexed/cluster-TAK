@@ -149,12 +149,16 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 ## Decisions and open questions
 
 1. **Upstream issue (open).** infra-TAK's CONTRIBUTING.md asks for an issue before anything larger
-   than a bug fix, and takwerx has no issue about native clusters yet. One issue would cover all
-   three changes: Guard Dog on cluster members (infra-TAK review PR 6), the console guard (#7) and
-   this. Drafted for review before it is posted.
-2. **Page header (decided):** the state of each TAK Server host in the cluster (up, TAK version,
-   Guard Dog state, connected clients), read from Guard Dog's `/health` and `/cluster` endpoints
-   on each host. No SSH needed.
+   than a bug fix, and takwerx has no issue about native clusters yet. One issue presents the whole
+   package (native-cluster support: Guard Dog on members, infra-TAK review PR 6; the console guard,
+   #7; cluster operations) and each piece then follows as its own clean PR. Drafted for review
+   before it is posted.
+2. **Cluster state lives in Nuthatch, not in infra-TAK (decided, 2026-12-06).** Nuthatch already
+   runs on the witness (the lab management VM) and watches the TAK hosts' ports, Patroni, etcd,
+   disk, memory and units. It gains checks for each TAK Server host's Guard Dog `/health` (200)
+   and `/cluster` (quorum, grid, NATS link), plus the Ignite servers, NATS and the load
+   balancers. infra-TAK's Cluster operations page links to it instead of drawing its own status.
+   Monitoring in Nuthatch, actions in infra-TAK, cluster logic in Ansible.
 3. **Users (decided, 2026-12-06):** where the cluster uses a directory (LDAP / Authentik), user and
    group changes are directory operations and the members' user files stay unused. Operation 4
    edits the members' files only for a cluster without a directory.
