@@ -182,16 +182,31 @@ One VM at a time, in this order. Each VM's step ends only when that VM serves ag
 | 2 | database leader | Patroni switchover to a patched synchronous standby first, then as 1 | writes pause for seconds; TAK reconnects through the database address |
 | 3 | backup load balancer | as 1 | nothing |
 | 4 | active load balancer | as 1; HAProxy, keepalived or the VM restarted only when needed | when restarted, the address moves (lab: about 4 s, a few CoT messages); clients reconnect |
-| 5 | TAK secondaries | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
-| 6 | TAK primary | see below | nothing, or a maintenance window |
-| 7 | witness / management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
+| 5 | TAK members, the primary last | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
+| 6 | witness / management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
 
-**The primary is the limit.** Restarting TAK on the primary restarts the cluster: the config
-service runs only there, and the other members stop working without it (lab test N10,
-2026-12-01). So in an ordinary run the primary gets only what needs no TAK restart. Java is held
-back there, and a reboot it needs is left waiting, which Nuthatch shows. A run with
-`primary: include`, in a maintenance window, does the rest with an ordered restart (operation 1):
-a few minutes in which the whole cluster is down.
+**Two config services.** TAK's config service is the one component the other members cannot
+do without: with it on the primary only, the other members stop taking new subscriptions while
+the primary is down (lab test N10, 2026-12-01). A cluster therefore runs config on the primary
+and on one secondary (that secondary's `/etc/takguard/cluster.json` lists `config`; Guard Dog
+starts it first there, and does not wait for the primary). Then any one member, the primary
+included, can be patched and rebooted while the others serve. Measured on the lab (2026-12-06,
+four TAK hosts, `config-failover-test.sh` and `config-failover-repeat.sh` in the lab tools):
+
+| Event | CoT on existing connections | Longest delay | API calls | Back in the load balancers |
+|---|---|---|---|---|
+| primary rebooted (twice) | 14,400 and 5,760, none lost | 5.4 s, 2.9 s | 2,416 and 976, none failed | 4 min 13 s, 3 min 33 s |
+| second config's member rebooted | 5,760, none lost | 3.9 s | 976, 8 failed (below) | 3 min 39 s |
+| second config started (three times) | none lost | 0.2 s twice; once a 25 s stall, not seen again | - | - |
+
+New connections made while a member was down received messages every time, and no member's
+messaging restarted. The 8 failed API calls were sent to the rebooted member by the load
+balancer: 1 as it went down, and 7 in the 30 s after it came back, when Guard Dog's `/health`
+already said 200 (messaging serves 8089) but the API did not yet listen on 8443. Guard Dog's
+`/health` on a member now requires 8443 as well (infra-TAK review PR 6).
+
+Still to test: a member cut off the network rather than rebooted (N10's case), and a cold boot
+of every member at once with two config services.
 
 Other notes:
 
@@ -248,7 +263,8 @@ Other notes:
    already in this repo.
 5. **OS patches (decided, 2026-12-06):** no automatic upgrades on cluster VMs. Patches are
    started from infra-TAK as operation 7, and Nuthatch alerts when patches or a reboot are
-   waiting. Open: the primary's Java and reboots wait for a maintenance window (above).
+   waiting. With config on two members (above) the primary is patched like any member, without
+   a maintenance window.
 
 ## Review flow
 
