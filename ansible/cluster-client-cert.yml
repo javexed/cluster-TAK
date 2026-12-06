@@ -1,0 +1,61 @@
+---
+# Cluster operation: issue one client certificate from the cluster's shared CA.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-client-cert.yml -e cert_name=alice
+#
+# Every member trusts the same CA (it was copied from the primary when the cluster was formed),
+# so a certificate made once on the primary works on every member: nothing is restarted.
+# The .p12 is fetched to artifact_dir (infratak-cluster-op sets it; by hand it defaults to
+# ./out). Its password is TAK's certificate password (PASS in /opt/tak/certs/cert-metadata.sh).
+# An existing name is refused, never overwritten: reissuing is revoke-then-issue.
+- name: Issue a client certificate from the cluster CA
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  vars:
+    artifact_dir: "{{ playbook_dir }}/out"
+  tasks:
+    - name: A plain certificate name
+      ansible.builtin.assert:
+        that:
+          - cert_name is defined
+          - cert_name is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+          - cert_name not in ['ca', 'takserver', 'admin', 'root-ca']
+        fail_msg: "Give -e cert_name=<letters, digits, . _ ->, 1-64 characters, not a TAK name."
+        quiet: true
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: Look for an existing certificate of that name
+      ansible.builtin.stat:
+        path: /opt/tak/certs/files/{{ cert_name }}.pem
+      register: existing
+
+    - name: Refuse to overwrite
+      ansible.builtin.assert:
+        that: not existing.stat.exists
+        fail_msg: "A certificate named {{ cert_name }} already exists on the CA."
+        quiet: true
+
+    - name: Issue it with TAK's makeCert.sh
+      ansible.builtin.command:
+        cmd: ./makeCert.sh client {{ cert_name }}
+        chdir: /opt/tak/certs
+      become_user: tak
+      changed_when: true
+
+    - name: Fetch the .p12
+      ansible.builtin.fetch:
+        src: /opt/tak/certs/files/{{ cert_name }}.p12
+        dest: "{{ artifact_dir }}/{{ cert_name }}.p12"
+        flat: true
+
+    - name: Who issued it
+      ansible.builtin.command: openssl x509 -in /opt/tak/certs/files/{{ cert_name }}.pem -noout -subject -issuer -enddate
+      register: issued
+      changed_when: false
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ issued.stdout_lines + ['Saved: ' ~ artifact_dir ~ '/' ~ cert_name ~ '.p12'] }}"

@@ -1,0 +1,30 @@
+# Managed by infra-TAK-deploy (roles/cluster_ops). One cluster operation; %i is the run id.
+# Started by the infra-TAK console through its broker, or by hand:
+#   systemctl start infratak-cluster-op@<run-id>   (after writing requests/<run-id>.json)
+[Unit]
+Description=Cluster operation %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User={{ cluster_ops_user }}
+Group={{ cluster_ops_user }}
+ExecStart=/usr/local/libexec/infratak-cluster-op %i
+WorkingDirectory={{ cluster_ops_dir }}
+Environment=HOME={{ cluster_ops_home }}
+RuntimeMaxSec=2h
+Nice=10
+CPUWeight={{ cluster_ops_cpu_weight }}
+IOWeight={{ cluster_ops_io_weight }}
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/infratak-ops {{ cluster_ops_home }}

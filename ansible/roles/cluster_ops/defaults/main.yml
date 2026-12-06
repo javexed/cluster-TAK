@@ -1,0 +1,43 @@
+---
+# Cluster operations on the management VM (docs/cluster-ops-design.md).
+
+cluster_ops_user: takops
+cluster_ops_home: /var/lib/takops
+# Who may write requests and read results: the infra-TAK console's user, once the console is
+# on this VM. Until then only root and takops.
+cluster_ops_requester_group: "{{ cluster_ops_user }}"
+# Where this repo's playbooks are copied to on the management VM.
+cluster_ops_dir: /opt/tak-deploy/ansible
+cluster_ops_cluster_name: "{{ cluster_name | default('tak') }}"
+
+# The operations offered. Each needs its playbook in this repo (copied by the role).
+cluster_ops_operations:
+  - id: restart
+    label: Ordered restart
+    playbook: cluster-restart.yml
+    confirm: Restarts TAK on every member in order. Clients reconnect (about 3 minutes).
+  - id: heap
+    label: Set TAK heap on all members
+    playbook: cluster-heap.yml
+    vars:
+      heap_gb: {type: int, min: 2, max: 64}
+    confirm: Sets the heap on every member, then restarts them in order.
+  - id: client-cert
+    label: Create a client certificate
+    playbook: cluster-client-cert.yml
+    vars:
+      cert_name: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', max_length: 64}
+    artifact: "{cert_name}.p12"
+
+# The playbooks and the task files they include.
+cluster_ops_files:
+  - cluster-restart.yml
+  - cluster-heap.yml
+  - cluster-client-cert.yml
+  - tasks/cluster_member_check.yml
+  - tasks/cluster_ordered_restart.yml
+
+# The runner must never starve what else runs here (the lab: the PostgreSQL witness's etcd).
+cluster_ops_forks: 5
+cluster_ops_cpu_weight: 20
+cluster_ops_io_weight: 20

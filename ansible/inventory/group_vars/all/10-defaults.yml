@@ -12,6 +12,12 @@
 # true  = the three-host cluster. Gates the overlay checks in preflight, the
 #         secondary-host plays, and parts of verify.yml.
 cluster_mode: false
+# cluster_mode only: how users reach TAK. 'file' = each member's UserAuthenticationFile.xml,
+# made equal to the primary's on every ordered restart (cluster-restart.yml); 'directory' =
+# LDAP / Authentik, the files are unused.
+cluster_user_store: file
+# cluster_mode only: the VM that runs cluster operations (cluster-ops.yml, roles/cluster_ops).
+cluster_ops_host_group: pg_witness
 
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"

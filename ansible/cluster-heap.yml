@@ -1,0 +1,90 @@
+---
+# Cluster operation: set TAK's Java heap on every member, then an ordered restart.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-heap.yml -e heap_gb=4
+#
+# heap_gb is the total for the TAK components a member runs, split by TAK's own setenv.sh
+# ratios over THOSE components only: a secondary runs messaging and api, so they share all of
+# it; the primary also runs config (and retention, plugins if listed in its cluster.json).
+#
+# Why not /etc/default/takserver (what infra-TAK's Set Heap writes): only takserver.service's
+# init script reads it. A member runs the per-component units (takserver-messaging, ...), whose
+# init scripts start setenv.sh with whatever environment systemd gives them, and setenv.sh keeps
+# a *_MAX_HEAP that is already set. So each component unit gets a drop-in with its value.
+- name: Set TAK's heap on every cluster member
+  hosts: tak_hosts
+  gather_facts: true
+  become: true
+  vars:
+    # setenv.sh: <COMPONENT>_MAX_HEAP = total RAM / divisor; the weight is 1 / divisor.
+    heap_weights: {config: 35000, messaging: 6300, api: 6300, plugins: 30000, retention: 30000}
+    heap_vars: {config: CONFIG_MAX_HEAP, messaging: MESSAGING_MAX_HEAP, api: API_MAX_HEAP,
+                plugins: PLUGIN_MANAGER_MAX_HEAP, retention: RETENTION_MAX_HEAP}
+  tasks:
+    - name: A whole number of GB, 2 to 64
+      ansible.builtin.assert:
+        that:
+          - heap_gb is defined
+          - heap_gb | string is match('^[0-9]+$')
+          - heap_gb | int >= 2 and heap_gb | int <= 64
+        fail_msg: "Give -e heap_gb=<2..64>."
+        quiet: true
+      run_once: true
+
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    # Leave the OS, Ignite server and page cache at least a quarter of the RAM.
+    - name: The heap fits this member
+      ansible.builtin.assert:
+        that: heap_gb | int * 1024 <= ansible_memtotal_mb * 0.75
+        fail_msg: >-
+          {{ heap_gb }} GB is more than 75 % of {{ inventory_hostname }}'s {{ ansible_memtotal_mb }} MB.
+        quiet: true
+
+    - name: Split the heap over this member's components
+      ansible.builtin.set_fact:
+        member_heap_mb: >-
+          {%- set ns = namespace(total=0, out={}) -%}
+          {%- for c in cluster_member.components if c in heap_weights -%}
+            {%- set ns.total = ns.total + 1 / heap_weights[c] -%}
+          {%- endfor -%}
+          {%- for c in cluster_member.components if c in heap_weights -%}
+            {%- set _ = ns.out.update({c: (heap_gb | int * 1024 / heap_weights[c] / ns.total) | int}) -%}
+          {%- endfor -%}
+          {{ ns.out }}
+
+    - name: Drop-in directory per component unit
+      ansible.builtin.file:
+        path: /etc/systemd/system/takserver-{{ item.key }}.service.d
+        state: directory
+        mode: '0755'
+      loop: "{{ member_heap_mb | dict2items }}"
+
+    - name: Heap drop-in per component unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/takserver-{{ item.key }}.service.d/heap.conf
+        mode: '0644'
+        content: |
+          # Managed by infra-TAK-deploy cluster-heap.yml: {{ heap_gb }} GB over {{ member_heap_mb | length }} components.
+          [Service]
+          Environment={{ heap_vars[item.key] }}={{ item.value }}
+      loop: "{{ member_heap_mb | dict2items }}"
+      register: heap_dropins
+
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: heap_dropins is changed
+
+    - name: Restart in order
+      ansible.builtin.include_tasks: tasks/cluster_ordered_restart.yml
+
+    - name: The running JVMs have the new heap
+      ansible.builtin.shell: |
+        p=$(pgrep -u tak -f 'spring.profiles.active={{ item.key }}' | head -1)
+        [ -n "$p" ] && tr '\0' '\n' < /proc/$p/cmdline | grep -m1 -oE '^-Xmx[0-9]+m'
+      register: xmx
+      changed_when: false
+      failed_when: xmx.stdout != '-Xmx' ~ item.value ~ 'm'
+      loop: "{{ member_heap_mb | dict2items | selectattr('key', 'in', ['config', 'messaging', 'api']) }}"

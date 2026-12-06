@@ -1,0 +1,155 @@
+---
+# The cluster-operation runner on the management VM (docs/cluster-ops-design.md):
+#   - user takops, which alone holds the SSH key into the TAK members;
+#   - this repo's cluster playbooks, an inventory of the members, an ansible.cfg;
+#   - /etc/infratak/cluster-ops.json, the root-owned list of operations (the switch the
+#     infra-TAK console looks for);
+#   - infratak-cluster-op@.service and its script.
+# The members get takops's public key (admin user, which escalates with sudo, as Ansible
+# does everywhere here), and takops gets their host keys from the members themselves.
+- name: Ansible on the management VM
+  ansible.builtin.apt:
+    name: [ansible-core, python3]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Runner user
+  ansible.builtin.user:
+    name: "{{ cluster_ops_user }}"
+    system: true
+    home: "{{ cluster_ops_home }}"
+    create_home: true
+    shell: /usr/sbin/nologin
+    generate_ssh_key: true
+    ssh_key_type: ed25519
+    ssh_key_comment: "{{ cluster_ops_user }}@{{ inventory_hostname }} cluster operations"
+  register: runner_user
+
+- name: Runner home is private
+  ansible.builtin.file:
+    path: "{{ cluster_ops_home }}"
+    mode: '0700'
+
+- name: Members accept the runner's key
+  ansible.posix.authorized_key:
+    user: "{{ hostvars[item].ansible_user | default('takadmin') }}"
+    key: "{{ runner_user.ssh_public_key }}"
+    comment: "{{ cluster_ops_user }}@{{ inventory_hostname }} cluster operations"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['tak_hosts'] }}"
+
+- name: Members' host keys, read from the members over the connection already trusted
+  ansible.builtin.slurp:
+    src: /etc/ssh/ssh_host_ed25519_key.pub
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['tak_hosts'] }}"
+  register: member_host_keys
+
+- name: Runner knows the members' host keys
+  ansible.builtin.known_hosts:
+    path: "{{ cluster_ops_home }}/.ssh/known_hosts"
+    name: "{{ hostvars[item.item].ansible_host | default(item.item) }}"
+    key: "{{ hostvars[item.item].ansible_host | default(item.item) }} {{ (item.content | b64decode).split()[:2] | join(' ') }}"
+  loop: "{{ member_host_keys.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Runner owns its known_hosts
+  ansible.builtin.file:
+    path: "{{ cluster_ops_home }}/.ssh/known_hosts"
+    owner: "{{ cluster_ops_user }}"
+    group: "{{ cluster_ops_user }}"
+    mode: '0644'
+
+- name: Directories for the playbooks
+  ansible.builtin.file:
+    path: "{{ cluster_ops_dir }}/{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop: ['', tasks]
+
+- name: The cluster playbooks
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/{{ item }}"
+    dest: "{{ cluster_ops_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: "{{ cluster_ops_files }}"
+
+- name: Inventory of the members and the runner's ansible.cfg
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ cluster_ops_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: [inventory.yml, ansible.cfg]
+
+- name: State directories (requests in, results out, the runner's own)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: /var/lib/infratak-ops, owner: root, group: "{{ cluster_ops_user }}", mode: '0775'}
+    - {path: /var/lib/infratak-ops/requests, owner: root, group: "{{ cluster_ops_requester_group }}", mode: '1770'}
+    - {path: /var/lib/infratak-ops/out, owner: "{{ cluster_ops_user }}", group: "{{ cluster_ops_requester_group }}", mode: '2750'}
+    - {path: /var/lib/infratak-ops/private, owner: "{{ cluster_ops_user }}", group: "{{ cluster_ops_user }}", mode: '0700'}
+
+- name: /etc/infratak and /usr/local/libexec
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  loop: [/etc/infratak, /usr/local/libexec]
+
+- name: The list of operations (root-owned; the console reads it)
+  ansible.builtin.template:
+    src: cluster-ops.json.j2
+    dest: /etc/infratak/cluster-ops.json
+    owner: root
+    group: "{{ cluster_ops_requester_group }}"
+    mode: '0640'
+
+- name: The runner
+  ansible.builtin.copy:
+    src: infratak-cluster-op
+    dest: /usr/local/libexec/infratak-cluster-op
+    owner: root
+    group: root
+    mode: '0755'
+
+# needrestart (unattended-upgrades) restarts services that use an upgraded library; a restart
+# would kill a cluster operation half done (seen: a zlib update stopped one mid-restart).
+- name: Is needrestart installed
+  ansible.builtin.stat:
+    path: /etc/needrestart/conf.d
+  register: needrestart_conf
+
+- name: needrestart leaves cluster operations alone
+  when: needrestart_conf.stat.isdir | default(false)
+  ansible.builtin.copy:
+    dest: /etc/needrestart/conf.d/infratak-cluster-op.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by infra-TAK-deploy (roles/cluster_ops): never restart a running cluster operation.
+      $nrconf{override_rc}{qr(^infratak-cluster-op@.+\.service$)} = 0;
+
+- name: The runner's unit
+  ansible.builtin.template:
+    src: infratak-cluster-op@.service.j2
+    dest: /etc/systemd/system/infratak-cluster-op@.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Reload systemd

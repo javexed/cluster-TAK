@@ -1,0 +1,29 @@
+---
+# Every cluster operation starts here: each TAK host must be a member Guard Dog recognises
+# (cluster.json written, CoreConfig in cluster mode), because the operations use Guard Dog's
+# own start and stop for the member's components.
+- name: Read this member's cluster.json
+  ansible.builtin.slurp:
+    src: /etc/takguard/cluster.json
+  register: cluster_json_raw
+
+- name: Guard Dog sees a cluster member
+  ansible.builtin.shell: |
+    source /opt/tak-guarddog/_gd-tak-lib.sh && gd_cluster_mode
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Keep this member's role and components
+  ansible.builtin.set_fact:
+    cluster_member: "{{ cluster_json_raw.content | b64decode | from_json }}"
+
+- name: The inventory and cluster.json agree on the role
+  ansible.builtin.assert:
+    that:
+      - cluster_member.role == ('primary' if inventory_hostname in groups['tak_primary'] else 'secondary')
+      - cluster_member.components | length > 0
+    fail_msg: >-
+      {{ inventory_hostname }} is {{ cluster_member.role }} in /etc/takguard/cluster.json but
+      {{ 'tak_primary' if inventory_hostname in groups['tak_primary'] else 'tak_secondary' }} in the inventory.
+    quiet: true

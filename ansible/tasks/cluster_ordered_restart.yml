@@ -1,0 +1,92 @@
+---
+# Restart TAK on every cluster member in TAK's order. Included by a play on tak_hosts after
+# tasks/cluster_member_check.yml, with the play's hosts all running at once (no serial).
+#
+#   1. hold Guard Dog's alerts; stop every member's components (Guard Dog's gd_cluster_stop:
+#      only TAK's own JVMs, never the member's Ignite server). Guard Dog leaves a stopped
+#      member alone.
+#   2. cluster_user_store == 'file' (the default): every secondary gets the primary's user
+#      file. Each messaging process reads its own UserAuthenticationFile.xml at start, and the
+#      copies drift.
+#   3. the primary: tak-cluster-start.service (Guard Dog: config first, then the rest), and
+#      wait for its API port, 8443.
+#   4. the secondaries, together: the same unit (each also waits for the primary's 8443).
+#   5. wait until Guard Dog's /health on every member says healthy.
+# The units are started without blocking on them, and the waits are on what TAK serves: a
+# D-Bus call held open for minutes breaks when anything re-executes systemd meanwhile (seen:
+# unattended-upgrades), although the start itself carries on.
+- name: Hold Guard Dog's alerts for the restart
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 20 cluster ordered restart
+  args:
+    removes: /opt/tak-guarddog/gd-quiet.sh
+  changed_when: true
+
+- name: Stop this member's TAK components
+  # No set -e: Guard Dog's functions end && lists with commands that may fail (pkill finding
+  # nothing). The check after them is what decides.
+  ansible.builtin.shell: |
+    source /opt/tak-guarddog/_gd-tak-lib.sh || exit 1
+    systemctl stop tak-cluster-start.service
+    gd_cluster_stop {{ cluster_member.components | join(' ') }}
+    for c in {{ cluster_member.components | join(' ') }}; do
+      p=$(gd_tak_component_pattern "$c")
+      if [ -n "$p" ] && pgrep -u tak -f "$p" >/dev/null; then echo "still running: $c"; exit 1; fi
+    done
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: The primary's user file, for the secondaries
+  ansible.builtin.slurp:
+    src: /opt/tak/UserAuthenticationFile.xml
+  register: primary_user_file
+  run_once: true
+  delegate_to: "{{ groups['tak_primary'][0] }}"
+  when: cluster_user_store | default('file') == 'file'
+
+- name: Secondaries take the primary's user file before messaging starts
+  ansible.builtin.copy:
+    content: "{{ primary_user_file.content | b64decode }}"
+    dest: /opt/tak/UserAuthenticationFile.xml
+    owner: tak
+    group: tak
+    mode: '0664'
+  when:
+    - cluster_user_store | default('file') == 'file'
+    - inventory_hostname not in groups['tak_primary']
+
+- name: Start the primary (config first, then its other components)
+  ansible.builtin.systemd_service:
+    name: tak-cluster-start.service
+    state: started
+    no_block: true
+  when: inventory_hostname in groups['tak_primary']
+
+- name: Wait for the primary's API port
+  ansible.builtin.wait_for:
+    port: 8443
+    timeout: 900
+  when: inventory_hostname in groups['tak_primary']
+
+- name: Start the secondaries
+  ansible.builtin.systemd_service:
+    name: tak-cluster-start.service
+    state: started
+    no_block: true
+  when: inventory_hostname not in groups['tak_primary']
+
+- name: Wait until Guard Dog reports this member healthy
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+    return_content: true
+    status_code: [200, 503]
+  register: member_health
+  until: member_health.json.healthy | default(false)
+  retries: 60
+  delay: 10
+
+- name: Release Guard Dog's alerts
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
+  args:
+    removes: /opt/tak-guarddog/gd-quiet.sh
+  changed_when: true

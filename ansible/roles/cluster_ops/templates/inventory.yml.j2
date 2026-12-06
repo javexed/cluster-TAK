@@ -1,0 +1,20 @@
+# Managed by infra-TAK-deploy (roles/cluster_ops): the TAK members, from the build's inventory.
+{% macro host(h) %}
+            {{ h }}:
+              ansible_host: {{ hostvars[h].ansible_host | default(h) }}
+{% endmacro %}
+all:
+  children:
+    tak_hosts:
+      children:
+        tak_primary:
+          hosts:
+{% for h in groups['tak_primary'] %}{{ host(h) }}{% endfor %}
+        tak_secondary:
+          hosts:
+{% for h in groups['tak_secondary'] | default([]) %}{{ host(h) }}{% endfor %}
+      vars:
+        ansible_user: {{ hostvars[groups['tak_primary'][0]].ansible_user | default('takadmin') }}
+        ansible_become: true
+        ansible_ssh_private_key_file: {{ cluster_ops_home }}/.ssh/id_ed25519
+        cluster_user_store: {{ cluster_user_store | default('file') }}
