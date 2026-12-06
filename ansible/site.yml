@@ -11,6 +11,16 @@
 #   ansible-playbook site.yml --ask-vault-pass
 #   ansible-playbook site.yml --tags preflight     # stage 1 only - checks, safe to repeat
 
+# Every VM: automatic OS upgrades stay as Ubuntu ships them, except on a cluster
+# (os_auto_upgrades, roles/os_updates). In every stage (tag always), so a cluster's VMs never
+# upgrade on their own timer in the middle of a build either.
+- name: Automatic OS upgrades
+  hosts: all
+  tags: [always]
+  gather_facts: true
+  roles:
+    - os_updates
+
 # pg_ha: patroni only. etcd on the database VMs and the witness at once - a member
 # starting a new etcd cluster waits for the others - before PostgreSQL and Patroni.
 - name: etcd for the Patroni cluster

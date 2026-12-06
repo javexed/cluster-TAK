@@ -1,0 +1,5 @@
+---
+# Automatic OS upgrades. On by default, as Ubuntu ships it. Off on a cluster's VMs: there the
+# cluster OS-patch operation (docs/cluster-ops-design.md, operation 7) installs updates one VM
+# at a time, and nothing restarts a cluster service on its own timer.
+os_auto_upgrades: "{{ not (cluster_mode | default(false) | bool) }}"
