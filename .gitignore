@@ -43,3 +43,4 @@ ansible/files/*.jar
 # Plan files can hold secrets in plain text.
 iac/proxmox/tfplan
 iac/proxmox/*.tfplan
+__pycache__/

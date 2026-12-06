@@ -6,9 +6,12 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
+
+sys.dont_write_bytecode = True  # the runner has no .py name; keep its cache out of the role
 
 RUNNER = os.path.join(os.path.dirname(__file__), '..', 'ansible', 'roles', 'cluster_ops', 'files',
                       'infratak-cluster-op')
