@@ -205,8 +205,26 @@ balancer: 1 as it went down, and 7 in the 30 s after it came back, when Guard Do
 already said 200 (messaging serves 8089) but the API did not yet listen on 8443. Guard Dog's
 `/health` on a member now requires 8443 as well (infra-TAK review PR 6).
 
-Still to test: a member cut off the network rather than rebooted (N10's case), and a cold boot
-of every member at once with two config services.
+**A member cut off the network** (the primary, three minutes, `net-cut-test.sh`). While cut
+off, the rest served without loss. After the network healed, Guard Dog's grid rejoin restarted
+the member's Ignite server while its TAK processes still ran; they came back into the grid with
+the cut-off side's state, and messaging halted on every other member (Ignite's service
+redeployment). Fixed in Guard Dog (infra-TAK review PR 6, `ea010fad`): stop the member's TAK
+first. With the fix, 10,800 CoT messages none lost and 1,816 API calls none failed. Left for
+Guard Dog:
+
+- a cut-off member stays in the load balancers about 2 min 20 s (the cluster check runs every
+  minute and needs two failures); a client sent there meanwhile is isolated;
+- after the heal its `/health` returned to 200 about a minute before its grid rejoin; it should
+  stay 503 until it is back in the grid.
+
+**Cold boot of every TAK host** (three times, `cold-boot-compare-run.sh`): every member back in
+the load balancers within 6-8 minutes, nothing done by hand, with one or two config services.
+Once, the first time, the primary's messaging failed to add new subscriptions for a few minutes
+after it was back ("Failed to find atomic long: subscriptionCounter"): two clients there could
+send but received nothing, while `/health` said 200. It did not happen in the next two cold
+boots (a fresh client on every member every ~30 s for 10 minutes), with one config service or
+two. Guard Dog should count a new subscription failure as unhealthy whatever its cause.
 
 Other notes:
 
