@@ -146,14 +146,22 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 - Ansible's `--check` / `--diff` output is shown before operations that support it (config push,
   users).
 
-## Open questions
+## Decisions and open questions
 
-1. infra-TAK upstream: a feature needs an issue first (CONTRIBUTING.md). Raise it before code,
-   or prove it on the lab first and raise it with results?
-2. Where the console gets the cluster's state for the page header (members up, versions): read
-   the Guard Dog `/health` and `/cluster` endpoints on each member (no SSH needed).
-3. Users (#4): TAK's user file per member vs. a shared directory (LDAP/Authentik). If the cluster
-   uses LDAP, #4 becomes an LDAP operation and the file stays empty.
+1. **Upstream issue (open).** infra-TAK's CONTRIBUTING.md asks for an issue before anything larger
+   than a bug fix, and takwerx has no issue about native clusters yet. One issue would cover all
+   three changes: Guard Dog on cluster members (infra-TAK review PR 6), the console guard (#7) and
+   this. Drafted for review before it is posted.
+2. **Page header (decided):** the state of each TAK Server host in the cluster (up, TAK version,
+   Guard Dog state, connected clients), read from Guard Dog's `/health` and `/cluster` endpoints
+   on each host. No SSH needed.
+3. **Users (decided, 2026-12-06):** where the cluster uses a directory (LDAP / Authentik), user and
+   group changes are directory operations and the members' user files stay unused. Operation 4
+   edits the members' files only for a cluster without a directory.
+4. **Earlier high-availability work:** this continues the archived `tak-cluster-control` work
+   (coordinator bootstrap, `tak-heal`, the cluster roles; Docker-era, infra-TAK v10.3.5, TAK 5.6).
+   Bring it in and keep what still applies to a native cluster. `ansible/chaos.yml` is already in
+   this repo.
 
 ## Review flow
 
