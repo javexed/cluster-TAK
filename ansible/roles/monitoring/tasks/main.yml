@@ -46,7 +46,7 @@
 - name: checkd's resource file
   ansible.builtin.copy:
     dest: /etc/checkd/resource.cfg
-    content: "$USER1$=/usr/lib/monitoring-plugins\n"
+    content: "$USER1$=/usr/lib/nagios/plugins\n"
     owner: checkd
     group: checkd
     mode: '0644'
@@ -60,12 +60,87 @@
     mode: '0644'
   notify: reload checkd
 
+# --- agents: checkd's workers listener ----------------------------------------------
+# The other VMs' agents connect here over TLS (checkd's docs/workers.md and docs/agent.md).
+# This VM's own checks run here, with the same plugins.
+- name: The plugins this VM's own checks run
+  ansible.builtin.include_role:
+    name: monitoring_agent
+    tasks_from: plugins
+
+- name: The workers' directory, and the agents' (nuthatch's Agents page writes there too)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: checkd
+    group: checkd
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ checkd_workers_dir }}", mode: '0750'}
+    - {path: "{{ checkd_workers_dir }}/agents", mode: '2770'}
+
+# They do not expire. The CA key is deleted at once: nothing needs it again, and new
+# certificates mean new ones for every agent, which a rerun after deleting engine.crt gives.
+- name: The engine's certificate and the agents' CA (made once)
+  ansible.builtin.command: /usr/local/bin/checkd make-certs {{ checkd_workers_dir }} {{ checkd_engine_name }}
+  args:
+    creates: "{{ checkd_workers_dir }}/engine.crt"
+  notify: restart checkd
+
+- name: No CA key on the engine
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/ca.key"
+    state: absent
+
+- name: The certificates are checkd's
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/{{ item.name }}"
+    owner: checkd
+    group: checkd
+    mode: "{{ item.mode }}"
+  loop:
+    - {name: engine.key, mode: '0600'}
+    - {name: engine.crt, mode: '0644'}
+    - {name: ca.crt, mode: '0644'}
+
+- name: A token for each agent (made once)
+  ansible.builtin.shell: umask 027 && openssl rand -hex 24 > {{ checkd_workers_dir }}/agents/{{ item }}.token
+  args:
+    creates: "{{ checkd_workers_dir }}/agents/{{ item }}.token"
+  loop: "{{ monitoring_agent_hosts }}"
+  notify: restart checkd
+
+- name: The tokens are checkd's
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/agents/{{ item }}.token"
+    owner: checkd
+    group: checkd
+    mode: '0640'
+  loop: "{{ monitoring_agent_hosts }}"
+
+- name: The workers' file
+  ansible.builtin.template:
+    src: workers.cfg.j2
+    dest: "{{ checkd_workers_dir }}/workers.cfg"
+    owner: checkd
+    group: checkd
+    mode: '0640'
+  notify: restart checkd
+
+- name: Firewall - the agents reach the workers listener
+  community.general.ufw:
+    rule: allow
+    port: "{{ checkd_workers_port | string }}"
+    proto: tcp
+    src: "{{ hostvars[item].ansible_host }}"
+  loop: "{{ monitoring_agent_hosts }}"
+
 - name: checkd service
   ansible.builtin.copy:
     dest: /etc/systemd/system/checkd.service
     mode: '0644'
     content: |
-      # As checkd's contrib/systemd/checkd.service.
+      # As checkd's contrib/systemd/checkd.service, with the agents' listener and the HTTP API.
       [Unit]
       Description=checkd monitoring engine
       After=network-online.target
@@ -76,7 +151,7 @@
       User=checkd
       Group=checkd
       ExecStartPre=/usr/local/bin/checkd verify --quiet /etc/checkd/naemon.cfg
-      ExecStart=/usr/local/bin/checkd run /etc/checkd/naemon.cfg
+      ExecStart=/usr/local/bin/checkd run --workers {{ checkd_workers_dir }}/workers.cfg --http {{ checkd_http }} /etc/checkd/naemon.cfg
       ExecReload=/usr/local/bin/checkd verify --quiet /etc/checkd/naemon.cfg
       ExecReload=/bin/kill -HUP $MAINPID
       Restart=on-failure
@@ -89,12 +164,15 @@
       RuntimeDirectoryMode=0750
       RuntimeDirectoryPreserve=yes
       ProtectSystem=full
+      # Each agent's inventory, <host>.inventory.json beside its token.
+      ReadWritePaths={{ checkd_workers_dir }}/agents
       PrivateTmp=yes
       LimitNOFILE=65536
 
       [Install]
       WantedBy=multi-user.target
   register: checkd_unit
+  notify: restart checkd
 
 # --- Node and nuthatch -------------------------------------------------------------
 - name: NodeSource's signing key
@@ -202,7 +280,8 @@
     dest: /etc/systemd/system/nuthatch.service
     mode: '0644'
     content: |
-      # As nuthatch's contrib/systemd/nuthatch.service, writing /etc/checkd/managed.
+      # As nuthatch's contrib/systemd/nuthatch.service, writing /etc/checkd/managed and the
+      # agents' directory.
       [Unit]
       Description=nuthatch web interface
       After=network-online.target checkd.service
@@ -219,7 +298,7 @@
       StateDirectory=nuthatch
       NoNewPrivileges=yes
       ProtectSystem=full
-      ReadWritePaths=-/etc/checkd/managed
+      ReadWritePaths=-/etc/checkd/managed -{{ checkd_workers_dir }}/agents
       RuntimeDirectory=nuthatch
       RuntimeDirectoryMode=0750
       ProtectHome=yes

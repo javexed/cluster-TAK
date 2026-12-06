@@ -48,6 +48,17 @@
         - witness_monitoring | default(true) | bool
         - pg_ha | default('none') == 'patroni'
 
+# Every other VM: checkd-agent, connecting out to checkd on the witness (above).
+- name: Monitoring agents
+  hosts: all:!pg_witness
+  tags: [database, monitoring]
+  gather_facts: true
+  roles:
+    - role: monitoring_agent
+      when:
+        - witness_monitoring | default(true) | bool
+        - pg_ha | default('none') == 'patroni'
+
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts
   gather_facts: true

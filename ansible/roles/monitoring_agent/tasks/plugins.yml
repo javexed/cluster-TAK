@@ -1,0 +1,27 @@
+---
+# The plugins this deployment's checks run, on every monitored VM: on an agent's VM, and on
+# the monitoring VM itself, whose own checks checkd runs there.
+- name: Monitoring plugins (check_apt)
+  ansible.builtin.apt:
+    name: monitoring-plugins-basic
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Directory of our own plugins
+  ansible.builtin.file:
+    path: /usr/local/lib/checkd-agent
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Our plugins
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/lib/checkd-agent/{{ item }}
+    owner: root
+    group: root
+    mode: '0755'
+  loop: [check_security_updates, check_reboot_required]

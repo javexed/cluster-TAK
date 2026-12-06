@@ -38,6 +38,8 @@ ansible/
     certstore/                Azure only: shared Azure Files certificate store
     guarddog/                 deploy, and disable the monitors that do not apply here
     appinsights/              optional: Application Insights Java agent
+    monitoring/               the witness: checkd and nuthatch, and the agents' listener
+    monitoring_agent/         every other VM: checkd-agent, its plugins (updates, reboot waiting)
   files/                      staged binaries - see files/README.md
 ```
 
@@ -116,6 +118,24 @@ certificate directory replaced by the shared one. Wasteful but deterministic.
   and is disabled here because there is no Let's Encrypt path.
 - Guard Dog's Process monitor, which expects five Java processes on the host and will
   need adapting once TAK runs as split containers.
+
+## Monitoring
+
+With `pg_ha: patroni`, the witness runs checkd and nuthatch (`https://<witness>:7780/`), and
+every other VM runs checkd-agent, which connects out to the witness on 4730 over TLS
+(nothing opens on the VM). Each agent has its own token, made on the witness; the
+certificates do not expire, and the CA key is deleted once they are made.
+
+| Where | Check | Alerts when |
+| --- | --- | --- |
+| witness, from outside | CoT, API, enrolment ports; database, etcd, Patroni | not answering |
+| each VM, its agent | Disk /, Memory, Load | as checkd's defaults |
+| each VM, hourly | Security updates | an update from `-security` is waiting (WARNING) |
+| each VM, hourly | Reboot waiting | `/run/reboot-required` is there (WARNING) |
+| TAK host, its agent | Guard Dog health | `/health` is not 200 |
+
+Automatic OS upgrades are off (`roles/os_updates`), so these two warnings are how a patch
+run comes due. A check whose agent is down shows UNKNOWN.
 
 ## Application Insights
 

@@ -221,6 +221,14 @@ pg_ha: none
 # role): the TAK hosts and the database cluster, at https://<witness>:7780/. Its admin
 # password is nuthatch_admin_password in the vault.
 witness_monitoring: true
+# Every other VM runs checkd-agent (monitoring_agent role), which connects out to checkd on the
+# witness over TLS and runs that VM's own checks: disk, memory, load, security updates and
+# reboots waiting, and on a TAK host Guard Dog's /health.
+checkd_version: 0.1.0
+checkd_workers_port: 4730                # the witness's workers listener (TLS)
+checkd_workers_dir: /etc/checkd/workers
+checkd_engine_name: checkd               # the name in the engine's certificate
+checkd_http: 127.0.0.1:6559              # checkd's HTTP API (/metrics), for nuthatch
 
 # Hosts that reach the database besides the TAK hosts, such as the load balancers in front
 # of a Patroni cluster: HAProxy passes TCP through, so the connection arrives from them.
