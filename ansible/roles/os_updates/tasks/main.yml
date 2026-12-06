@@ -2,10 +2,11 @@
 # Unattended upgrades and needrestart, per os_auto_upgrades. Ubuntu's own files are left as
 # they are; one file of ours overrides them, and is removed again when os_auto_upgrades is on.
 #
-# Why off on a cluster: in the lab one zlib update, installed by each VM's own timer, restarted
-# etcd and Patroni on the database VMs, HAProxy and keepalived on a load balancer, the console
-# and Docker on every TAK host, and etcd and a running cluster operation on the witness, all
-# within about 20 minutes and in no order.
+# Why off: updates are installed when an operator decides. In the cluster lab one zlib
+# update, installed by each VM's own timer, restarted etcd and Patroni on the database VMs,
+# HAProxy and keepalived on a load balancer, the console and Docker on every TAK host, and
+# etcd and a running cluster operation on the witness, all within about 20 minutes and in
+# no order.
 - name: Only Ubuntu and Debian are handled
   ansible.builtin.meta: end_host
   when: ansible_facts.os_family != 'Debian'
