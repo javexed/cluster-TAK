@@ -121,12 +121,86 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 4 | Users and groups | add/disable users, change groups, identically on every member's user file | new |
 | 5 | Plugins | install/remove a plugin on every member, then 1 | new |
 | 6 | TAK upgrade | stop all, upgrade packages on every member, start in order, verify | lab `run-cluster-upgrade*.sh` |
-| 7 | Rolling OS updates / reboots | one member at a time, drained at the load balancers | new |
+| 7 | OS patches | every cluster VM, one at a time, in an order that keeps the cluster serving; see [below](#operation-7-os-patches) | new |
 | 8 | Database maintenance | reindex / VACUUM once against the shared database | new |
 | 9 | Cluster backup / restore | CA, CoreConfig, user files, database together | new |
 | 10 | Add / remove a member | from lab `add-members.sh` | lab |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
 | 12 | CA / server cert rotation | new CA or certs once, distribute with truststores, ordered restart; needs a client re-enrolment plan | new, last |
+
+## Operation 7: OS patches
+
+Goal: the cluster's VMs are patched when an operator starts it from infra-TAK, and TAK users do
+not notice beyond a client reconnecting. The playbook, not the VMs' own timers, decides what is
+installed, what restarts, and when.
+
+### No automatic upgrades on cluster VMs
+
+In `cluster_mode`, every cluster VM (TAK hosts, database VMs, witness / management VM, load
+balancers):
+
+- `APT::Periodic::Unattended-Upgrade "0"`. The package lists are still refreshed daily, so what
+  is waiting stays known (below).
+- needrestart only lists (`$nrconf{restart} = 'l'`): it never restarts a service by itself,
+  including when the operation runs apt.
+
+Why: in the lab on 2026-12-05/06 one zlib update, installed by each VM's own timer, restarted
+etcd and Patroni on both database VMs, HAProxy and keepalived on a load balancer, the console,
+its broker and Docker on every TAK host, and etcd, Nuthatch and a running cluster operation on
+the witness, all within about 20 minutes and in no order. A later util-linux update re-executed
+systemd on a TAK host mid-operation.
+
+### What Nuthatch shows
+
+nuthatch's own agent (`checkd-agent`) on each cluster VM. It connects out to checkd on the
+management VM over TLS, so the VMs open no new port, and it brings each VM's disk, memory and
+load checks with it. Per VM:
+
+- **Security updates waiting:** `check_apt --only-critical` (monitoring-plugins).
+- **Reboot waiting:** `/run/reboot-required` is there.
+- **Last patch run:** the operation reports its result to checkd as a passive result, and checkd
+  raises an alert when none has come for 35 days.
+
+### The operation
+
+`os-patch`, with `mode` = `plan` or `apply`. infra-TAK shows a plan run's output before it
+offers apply.
+
+- **plan:** per VM, the upgrades waiting, which are security updates, and whether a reboot is
+  expected (a kernel is among them).
+- **apply:** only when the cluster is whole: every TAK host's Guard Dog `/health` is 200, Patroni
+  has a leader and a synchronous standby, etcd has every member, both load balancers are up. The
+  same checks run again after each VM. The first failure stops the run and leaves the VMs not
+  yet patched alone.
+- Never touched: TAK Server's own packages (operation 6 does those).
+
+One VM at a time, in this order. Each VM's step ends only when that VM serves again.
+
+| Step | VMs | How | What a user sees |
+|---|---|---|---|
+| 1 | database standbys | apt; restart what needrestart lists, or reboot; wait for Patroni streaming and etcd healthy | nothing |
+| 2 | database leader | Patroni switchover to a patched synchronous standby first, then as 1 | writes pause for seconds; TAK reconnects through the database address |
+| 3 | backup load balancer | as 1 | nothing |
+| 4 | active load balancer | as 1; HAProxy, keepalived or the VM restarted only when needed | when restarted, the address moves (lab: about 4 s, a few CoT messages); clients reconnect |
+| 5 | TAK secondaries | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
+| 6 | TAK primary | see below | nothing, or a maintenance window |
+| 7 | witness / management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
+
+**The primary is the limit.** Restarting TAK on the primary restarts the cluster: the config
+service runs only there, and the other members stop working without it (lab test N10,
+2026-12-01). So in an ordinary run the primary gets only what needs no TAK restart. Java is held
+back there, and a reboot it needs is left waiting, which Nuthatch shows. A run with
+`primary: include`, in a maintenance window, does the rest with an ordered restart (operation 1):
+a few minutes in which the whole cluster is down.
+
+Other notes:
+
+- PostgreSQL's packages restart the database under Patroni only through Patroni (standbys first,
+  the leader after a switchover), never by the package's own scripts.
+- A run over every VM with reboots takes about an hour, so the runner's 2-hour limit is raised for
+  this operation.
+- Lab test: plan; apply where nothing needs a reboot; apply with reboots forced, measured with
+  cotprobe through the load-balancer address and with the database write probe.
 
 ## The management VM
 
@@ -172,6 +246,9 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
    (coordinator bootstrap, `tak-heal`; Docker-era) is not available, so the operations are built
    from the lab's native-cluster playbooks, which are the tested code. `ansible/chaos.yml` is
    already in this repo.
+5. **OS patches (decided, 2026-12-06):** no automatic upgrades on cluster VMs. Patches are
+   started from infra-TAK as operation 7, and Nuthatch alerts when patches or a reboot are
+   waiting. Open: the primary's Java and reboots wait for a maintenance window (above).
 
 ## Review flow
 
