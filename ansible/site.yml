@@ -148,6 +148,16 @@
         key: "{{ 'tak_joining' if cluster_mode | bool and not tak_cluster_joined else 'tak_joined' }}"
       changed_when: false
 
+# Load balancers on VMs (Proxmox), before any TAK install: with the database behind them
+# (pg_host their address), a new member must be let through before infra-TAK deploys TAK on
+# it. Its client-port backends stay down until it joins the cluster.
+- name: Load balancers
+  hosts: tak_lb
+  tags: [cluster]
+  roles:
+    - role: tak_lb
+      when: cluster_mode | bool
+
 - name: Install infra-TAK
   hosts: tak_hosts
   tags: [infratak]
@@ -222,14 +232,6 @@
     - role: guarddog
       when: not tak_cluster_joined | bool
 
-# Load balancers on VMs (Proxmox): every member, as a new one becomes healthy.
-- name: Load balancers
-  hosts: tak_lb
-  tags: [cluster]
-  roles:
-    - role: tak_lb
-      when: cluster_mode | bool
-
 # The members not yet in the cluster start as members. A first build: all of them, in TAK's
 # order (the primary's config first). A running cluster: only new secondaries, while the
 # others keep serving; a new primary on a running cluster is refused.
@@ -260,6 +262,23 @@
 
     - name: It starts as one (a first build - every member, in order)
       ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: The load balancers take the new members
+  hosts: tak_lb
+  tags: [cluster]
+  vars:
+    tak_lb_held: []
+  roles:
+    - role: tak_lb
+      when:
+        - cluster_mode | bool
+        - groups['tak_joining'] | default([]) | length > 0
+
+# The cluster-operation runner and the console on the management VM: its inventory follows
+# this one, so a member added or removed is one the operations reach.
+- name: Cluster operations
+  ansible.builtin.import_playbook: cluster-ops.yml
+  tags: [cluster]
 
 - name: What is left to do by hand
   hosts: tak_primary

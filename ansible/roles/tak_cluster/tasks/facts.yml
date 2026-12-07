@@ -9,6 +9,12 @@
     fail_msg: roles/tak_cluster is for the tak_hosts of a cluster_mode build, with one primary.
     quiet: true
 
+# A role default is not in the other members' hostvars: as a fact it is, for their peers,
+# routes and cluster.json.
+- name: This member's overlay address, where the others can read it
+  ansible.builtin.set_fact:
+    tak_overlay_ip: "{{ tak_overlay_ip }}"
+
 # The overlay addresses are per member and must not repeat (the default is the last octet
 # of the member's own address; set tak_overlay_ip where two members share one).
 - name: Every member's overlay address is its own
@@ -17,7 +23,7 @@
     fail_msg: "Two members have the same tak_overlay_ip: {{ overlay_ips }}"
     quiet: true
   vars:
-    overlay_ips: "{{ groups['tak_hosts'] | map('extract', hostvars, 'tak_overlay_ip') | list }}"
+    overlay_ips: "{{ ansible_play_hosts_all | map('extract', hostvars, 'tak_overlay_ip') | list }}"
   run_once: true
 
 # tak_cluster_leaving (cluster-member-remove.yml): members still in the inventory that the

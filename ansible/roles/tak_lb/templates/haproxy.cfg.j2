@@ -40,7 +40,7 @@ backend tak_{{ p.name }}
     http-check expect status 200
     default-server check port 8080 inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
 {% for h in tak_lb_members %}
-    server {{ h }} {{ hostvars[h].ansible_host }}:{{ p.port }}
+    server {{ h }} {{ hostvars[h].ansible_host }}:{{ p.port }}{{ ' disabled' if h in tak_lb_held else '' }}
 {% endfor %}
 
 {% endfor %}
