@@ -51,6 +51,15 @@
     group: checkd
     mode: '0644'
 
+# The checks (below) draw the apt-based checks only for Debian and Ubuntu VMs.
+- name: Each agent VM's OS
+  ansible.builtin.setup:
+    gather_subset: ['!all']
+  delegate_to: "{{ item }}"
+  delegate_facts: true
+  loop: "{{ monitoring_agent_hosts }}"
+  when: hostvars[item].ansible_facts.os_family is not defined
+
 - name: The checks, from the inventory
   ansible.builtin.template:
     src: tak.cfg.j2
@@ -134,6 +143,50 @@
     proto: tcp
     src: "{{ hostvars[item].ansible_host }}"
   loop: "{{ monitoring_agent_hosts }}"
+
+# A VM gone from the inventory: its token stops being accepted and its firewall rule goes.
+# Only agents this role made, listed in infratak-agents.json: nuthatch's Agents page adds
+# tokens of its own to agents/, and those are the operator's.
+- name: The agents this role made before
+  ansible.builtin.slurp:
+    src: "{{ checkd_workers_dir }}/infratak-agents.json"
+  register: monitoring_agents_before
+  failed_when: false
+
+- name: Agents gone from the inventory
+  ansible.builtin.set_fact:
+    monitoring_agents_gone: >-
+      {{ (monitoring_agents_before.content | default('e30=') | b64decode | from_json)
+         | dict2items | rejectattr('key', 'in', monitoring_agent_hosts) | list }}
+
+- name: Their tokens and inventories
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/agents/{{ item.0.key }}.{{ item.1 }}"
+    state: absent
+  loop: "{{ monitoring_agents_gone | product(['token', 'inventory.json']) | list }}"
+  loop_control:
+    label: "{{ item.0.key }}.{{ item.1 }}"
+  notify: restart checkd
+
+- name: Their firewall rules
+  community.general.ufw:
+    rule: allow
+    port: "{{ checkd_workers_port | string }}"
+    proto: tcp
+    src: "{{ item.value }}"
+    delete: true
+  loop: "{{ monitoring_agents_gone }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+  when: item.value not in monitoring_agent_hosts | map('extract', hostvars, 'ansible_host')
+
+- name: The agents this role made now
+  ansible.builtin.copy:
+    dest: "{{ checkd_workers_dir }}/infratak-agents.json"
+    content: "{{ dict(monitoring_agent_hosts | zip(monitoring_agent_hosts | map('extract', hostvars, 'ansible_host'))) | to_nice_json }}\n"
+    owner: root
+    group: checkd
+    mode: '0640'
 
 - name: checkd service
   ansible.builtin.copy:

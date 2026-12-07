@@ -9,5 +9,6 @@ checkd_agents_sha256: d9c974e0c021797c05890d2bae1d19dd00f20f64dd3052d1c9836614ab
 checkd_agents_url: "https://github.com/javexed/checkd/releases/download/v{{ checkd_version }}/checkd-agents-{{ checkd_version }}.tar.gz"
 # The engine: the witness, as this VM reaches it.
 checkd_engine_host: "{{ hostvars[groups['pg_witness'][0]].ansible_host }}"
-# Programs the agent may run: the monitoring plugins and ours. checkd's own checks need none.
-checkd_agent_plugin_dirs: [/usr/lib/nagios/plugins, /usr/local/lib/checkd-agent]
+# Programs the agent may run: the monitoring plugins and ours (Debian and Ubuntu; elsewhere
+# none: checkd's own checks need none).
+checkd_agent_plugin_dirs: "{{ ['/usr/lib/nagios/plugins', '/usr/local/lib/checkd-agent'] if ansible_facts.os_family == 'Debian' else [] }}"

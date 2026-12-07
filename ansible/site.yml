@@ -48,7 +48,15 @@
         - witness_monitoring | default(true) | bool
         - pg_ha | default('none') == 'patroni'
 
-# Every other VM: checkd-agent, connecting out to checkd on the witness (above).
+- name: Verify what the infrastructure layer left behind
+  hosts: tak_hosts
+  gather_facts: true
+  tags: [preflight]
+  roles:
+    - preflight
+
+# Every other VM: checkd-agent, connecting out to checkd on the witness (above). After
+# preflight, so nothing is installed on a TAK host before it passes.
 - name: Monitoring agents
   hosts: all:!pg_witness
   tags: [database, monitoring]
@@ -58,13 +66,6 @@
       when:
         - witness_monitoring | default(true) | bool
         - pg_ha | default('none') == 'patroni'
-
-- name: Verify what the infrastructure layer left behind
-  hosts: tak_hosts
-  gather_facts: true
-  tags: [preflight]
-  roles:
-    - preflight
 
 # The stopgap: PostgreSQL on the TAK host itself, when local_database is set. After
 # preflight, so the disk and network checks have passed before anything is installed.

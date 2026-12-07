@@ -234,6 +234,7 @@ define service {
     service_description  Load
     check_command        load
 }
+{% if hostvars[h].ansible_facts.os_family == 'Debian' %}
 define service {
     use                  hourly
     host_name            {{ h }}
@@ -246,6 +247,7 @@ define service {
     service_description  Reboot waiting
     check_command        reboot_required
 }
+{% endif %}
 {% endfor %}
 
 # --- this witness ----------------------------------------------------------------
@@ -280,6 +282,7 @@ define service {
     check_command        unit!{{ u }}
 }
 {% endfor %}
+{% if ansible_facts.os_family == 'Debian' %}
 define service {
     use                  check
     host_name            {{ inventory_hostname }}
@@ -296,3 +299,4 @@ define service {
     check_interval       60
     retry_interval       10
 }
+{% endif %}
