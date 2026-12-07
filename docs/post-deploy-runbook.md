@@ -373,6 +373,10 @@ dormant. It lives in the archived `tak-cluster-control` repo, tagged against inf
 v10.3.5-alpha and TAK 5.6-RELEASE-22, and **it will need re-verifying rather than resuming**: the
 upstream surface it reaches into moved from 393 to 519 `docker` argv sites in six weeks.
 
+**Since 2026-12, on Proxmox:** a native cluster (no Docker: TAK's packages, an Ignite server
+and NATS on each member) is built by `site.yml` stage 6, `roles/tak_cluster` and `roles/tak_lb`;
+see `iac/proxmox/README.md`, "The TAK cluster, and adding or removing a member".
+
 Nothing in this runbook forecloses it. The database is already external, the certificate
 authority is already backed up to the share the other hosts would read, the subnets are already
 sized for three hosts in three zones, and the service FQDN already points at a name rather than

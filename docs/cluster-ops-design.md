@@ -125,7 +125,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 7 | OS patches | every cluster VM, one at a time, in an order that keeps the cluster serving; see [below](#operation-7-os-patches) | new |
 | 8 | Database maintenance | report / VACUUM / REINDEX once, on the leader; see [below](#operation-8-database-maintenance) | new |
 | 9 | Cluster backup / restore | CA, CoreConfig, user files, database together; see [below](#operation-9-backup-and-restore) | new |
-| 10 | Add / remove a member | from lab `add-members.sh` | lab |
+| 10 | Add / remove a member | by hand, not from the console (a VM comes or goes); see [below](#operation-10-add-or-remove-a-member) | lab `add-members.sh`, now `roles/tak_cluster` |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
 | 12 | CA / server cert rotation | new CA or certs once, distribute with truststores, ordered restart; needs a client re-enrolment plan | new, last |
 
@@ -222,6 +222,44 @@ table added after the backup were gone after it, the table still in `cot_pre_res
 through the load balancers' address flowed with nothing lost afterwards. A backup id that does
 not exist, and a backup with a member file changed after its manifest, were refused with TAK
 never stopped.
+
+## Operation 10: add or remove a member
+
+Not a console operation: a member is a VM, and the VM comes from tofu (or Bicep), whose plan a
+person reads. The cluster side is the same code that builds a cluster: `roles/tak_cluster`
+and `roles/tak_lb`, run by `site.yml` (stage 6). Steps: `iac/proxmox/README.md`, "The TAK
+cluster, and adding or removing a member".
+
+**Adding** is `site.yml` with the new VM in the inventory. A member counts as joined when
+`tak-cluster-start` is enabled and `/etc/takguard/cluster.json` exists; members that have
+joined skip infra-TAK's install steps. In order:
+
+1. The load balancers first, before infra-TAK installs TAK: the database is reached through
+   them, and they list the new member **disabled**. Between the install and the join its TAK
+   runs standalone (embedded Ignite, its own messaging) and must not take clients.
+2. infra-TAK installs TAK on the new member only.
+3. Stage 6 on every member: the running ones add the new peer to their overlay in place
+   (no restart), reload NATS's routes (HUP), and write the larger `cluster.json`; the new one
+   gets the cluster's CA, a server certificate, NATS and an Ignite server. A running Ignite
+   server is never restarted.
+4. The running members must be healthy (Guard Dog `/health`); the new member's standalone TAK
+   stops and it starts as a member.
+5. The load balancers enable it. Then `cluster-ops.yml` (imported) refreshes the runner's
+   inventory on the management VM.
+
+**Removing** is `cluster-member-remove.yml -e member=<name>`: refused for the primary, for the
+last secondary and when another member is unhealthy. The load balancers drop it first; it
+drains with Guard Dog's stop; its member start, Ignite server and NATS server are stopped and
+disabled; the others drop it from their overlay, NATS routes, `cluster.json` and firewall; if it
+ran the second config service, the next secondary takes that over (restarted alone); and every
+remaining member's Guard Dog must see the smaller cluster, healthy. While its Ignite server is
+gone but the others still count it, nothing drains: Guard Dog fails the grid check only on a
+strict minority.
+
+**Lab (2026-12-07):** a fifth member added to the running four and removed again, with the
+cluster's address answering on every 2-second sample and no TAK, Ignite or NATS process on the
+four restarted; `site.yml` run again after each changes nothing on the members.
+`the lab tools/member-test.sh` repeats both.
 
 ## Operation 7: OS patches
 

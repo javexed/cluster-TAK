@@ -71,7 +71,7 @@ ansible-playbook site.yml --ask-vault-pass
 | Database TLS | Microsoft's certificate, `verify-full` possible | Self-signed snakeoil, so `sslmode=require` |
 | Certificate store | Azure Files over SMB | Local disk — one host, nothing to share |
 | Secrets | Key Vault | `ansible-vault` |
-| Monitoring | App Insights available | Not wired up |
+| Monitoring | App Insights available | A cluster: Nuthatch on the management VM, SigNoz on its own VM |
 | Service DNS | Private DNS zone or central | Whatever your resolvers already do |
 
 The database TLS difference is the one with teeth: the traffic is encrypted but the
@@ -91,6 +91,38 @@ With `cluster_mode` on, `./configure.sh` also asks for:
 
 Single and two server builds are not asked, and have neither. See
 `docs/cluster-ops-design.md`, "The management VM".
+
+## The TAK cluster, and adding or removing a member
+
+With `cluster_mode` on, `site.yml` ends with one running cluster: infra-TAK installs TAK on
+every member, then stage 6 (`roles/tak_cluster`, `--tags cluster`) joins them - the VXLAN
+overlay between them, one CA with server certificates that name the cluster, a NATS server
+and an Ignite server on each member, TAK's cluster settings, Guard Dog's cluster monitors -
+and `roles/tak_lb` puts HAProxy and keepalived on the load balancer VMs, with the cluster's
+address (`tak_lb_vip`). Running `site.yml` again on a running cluster changes nothing and
+restarts nothing.
+
+**Adding a member:** its address in `tak_secondary_ips` (and an ID in `tak_secondary_vm_ids`),
+`tofu plan` (only the new VM and its cloud-init file are added), `tofu apply`,
+`inventory-from-outputs.sh`, then `site.yml`. The new member is installed, joins while the
+others keep serving (they reload their overlay peers and NATS routes; nothing of theirs
+restarts), and only then do the load balancers send it clients. The database's access list,
+monitoring and the management VM's runner follow the inventory in the same run.
+
+**Removing one** (a secondary; never the primary):
+
+```bash
+cd ansible
+ansible-playbook cluster-member-remove.yml -e member=<prefix>-host-N --ask-vault-pass
+```
+
+The load balancers drop it, it drains (its clients reconnect to the others through the
+cluster's address), and the others stop counting it. Then take its address out of
+`tak_secondary_ips` (the plan must destroy only that VM and its cloud-init file), apply,
+`inventory-from-outputs.sh`, and `site.yml`.
+
+Keep the number of members odd where you can: Guard Dog's quorum and grid checks treat an
+exact half as no majority.
 
 ## A highly available database (Patroni)
 
