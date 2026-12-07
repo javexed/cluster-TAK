@@ -1,0 +1,7 @@
+{{ {
+  'version': 1,
+  'cluster': cluster_ops_cluster_name,
+  'inventory': cluster_ops_dir ~ '/inventory.yml',
+  'playbook_dir': cluster_ops_dir,
+  'operations': cluster_ops_operations,
+} | to_nice_json(indent=2) }}

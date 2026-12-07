@@ -1,0 +1,13 @@
+# Managed by infra-TAK-deploy (roles/cluster_ops): Ansible as the cluster-operation runner uses it.
+[defaults]
+inventory          = {{ cluster_ops_dir }}/inventory.yml
+host_key_checking  = True
+stdout_callback    = default
+callback_result_format = yaml
+interpreter_python = auto_silent
+forks              = {{ cluster_ops_forks }}
+local_tmp          = {{ cluster_ops_home }}/.ansible/tmp
+retry_files_enabled = False
+
+[ssh_connection]
+pipelining = True

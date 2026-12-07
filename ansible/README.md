@@ -18,6 +18,11 @@ ansible/
   verify.yml                  drift check for the basic build, safe any time
   verify.cluster.yml          drift check for the (dormant) cluster build
   chaos.yml                   cluster failure drills - cluster only
+  cluster-restart.yml         cluster operation: ordered restart of every member
+  cluster-heap.yml            cluster operation: TAK heap on every member, then restart
+  cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
+  cluster-ops.yml             installs the cluster-operation runner on the management VM
+                              (docs/cluster-ops-design.md)
   ansible.cfg
   requirements.yml
   inventory-from-outputs.sh   writes hosts.yml + 91-infra.yml from the deployment
@@ -38,6 +43,7 @@ ansible/
     certstore/                Azure only: shared Azure Files certificate store
     guarddog/                 deploy, and disable the monitors that do not apply here
     appinsights/              optional: Application Insights Java agent
+    cluster_ops/              cluster only: runner unit + operations list, management VM
   files/                      staged binaries - see files/README.md
 ```
 
