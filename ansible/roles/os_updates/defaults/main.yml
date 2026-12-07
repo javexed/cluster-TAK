@@ -1,5 +1,5 @@
 ---
-# Automatic OS upgrades. Off: updates are installed when an operator decides (on a cluster, by
-# the OS-patch operation, docs/cluster-ops-design.md operation 7, one VM at a time), and nothing
+# Automatic OS upgrades. Off: updates are installed when an operator decides (by the OS-patch
+# operation, docs/cluster-ops-design.md operation 7, one VM at a time, in every layout), and nothing
 # restarts a service on its own timer. true gives Ubuntu's behaviour back.
 os_auto_upgrades: false

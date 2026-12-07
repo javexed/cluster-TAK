@@ -19,7 +19,7 @@
     mode: '0644'
     content: |
       // Managed by infra-TAK-deploy (roles/os_updates, os_auto_upgrades: false). Read after
-      // 20auto-upgrades, so this wins. Updates are installed by the cluster OS-patch operation.
+      // 20auto-upgrades, so this wins. Updates are installed by the OS-patch operation.
       APT::Periodic::Update-Package-Lists "1";
       APT::Periodic::Unattended-Upgrade "0";
   when: not os_auto_upgrades | bool
