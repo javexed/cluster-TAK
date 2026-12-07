@@ -1,36 +1,35 @@
 ---
-# Unattended upgrades and needrestart, per os_auto_upgrades. Ubuntu's own files are left as
-# they are; one file of ours overrides them, and is removed again when os_auto_upgrades is on.
+# Automatic OS upgrades, per os_auto_upgrades, switched the way infra-TAK's own switch does it
+# (app.py, /api/unattended-upgrades): unattended-upgrades and apt-daily-upgrade.timer
+# disabled. So the console shows the truth, and the operator can turn them back on there.
+# apt-daily.timer stays on: the package lists are refreshed daily, so infra-TAK's OS updates
+# panel and Guard Dog's security-update email still see what is waiting.
 #
-# Why off: updates are installed when an operator decides. In the cluster lab one zlib
-# update, installed by each VM's own timer, restarted etcd and Patroni on the database VMs,
-# HAProxy and keepalived on a load balancer, the console and Docker on every TAK host, and
-# etcd and a running cluster operation on the witness, all within about 20 minutes and in
-# no order.
+# Why off: updates are installed when an operator decides: from infra-TAK's OS updates panel
+# on a single server or two server build, by the OS-patch operation on a cluster. In the
+# cluster lab one zlib update, installed by each VM's own timer, restarted etcd and Patroni on
+# the database VMs, HAProxy and keepalived on a load balancer, the console and Docker on every
+# TAK host, and etcd and a running cluster operation on the witness, all within about 20
+# minutes and in no order.
 - name: Only Ubuntu and Debian are handled
   ansible.builtin.meta: end_host
   when: ansible_facts.os_family != 'Debian'
 
-- name: Unattended upgrades off; package lists still refreshed daily (what waits stays known)
-  ansible.builtin.copy:
-    dest: /etc/apt/apt.conf.d/99infratak-no-unattended-upgrades
-    owner: root
-    group: root
-    mode: '0644'
-    content: |
-      // Managed by infra-TAK-deploy (roles/os_updates, os_auto_upgrades: false). Read after
-      // 20auto-upgrades, so this wins. Updates are installed by the OS-patch operation.
-      APT::Periodic::Update-Package-Lists "1";
-      APT::Periodic::Unattended-Upgrade "0";
-  when: not os_auto_upgrades | bool
+- name: Automatic upgrades {{ 'on' if os_auto_upgrades | bool else 'off' }}
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: "{{ os_auto_upgrades | bool }}"
+    state: "{{ 'started' if os_auto_upgrades | bool else 'stopped' }}"
+  loop: [unattended-upgrades.service, apt-daily-upgrade.timer]
 
 - name: Is needrestart installed
   ansible.builtin.stat:
     path: /etc/needrestart/conf.d
   register: os_updates_needrestart
 
-# needrestart also runs after every apt install, including the OS-patch operation's: it must
-# list what needs a restart, and the operation decides when.
+# needrestart runs after every apt install: it lists what needs a restart, and the operator
+# (or the OS-patch operation) decides when. infra-TAK's own installs already ask for that
+# (NEEDRESTART_MODE=l); this makes it the rule for every apt run.
 - name: needrestart lists services, never restarts them
   ansible.builtin.copy:
     dest: /etc/needrestart/conf.d/infratak-list-only.conf
@@ -44,24 +43,23 @@
     - not os_auto_upgrades | bool
     - os_updates_needrestart.stat.isdir | default(false)
 
-- name: Ubuntu's own behaviour when os_auto_upgrades is on
+- name: needrestart as Ubuntu ships it when os_auto_upgrades is on
   ansible.builtin.file:
-    path: "{{ item }}"
+    path: /etc/needrestart/conf.d/infratak-list-only.conf
     state: absent
-  loop:
-    - /etc/apt/apt.conf.d/99infratak-no-unattended-upgrades
-    - /etc/needrestart/conf.d/infratak-list-only.conf
   when: os_auto_upgrades | bool
 
-- name: What apt will do
-  ansible.builtin.command: apt-config dump APT::Periodic::Unattended-Upgrade
-  register: os_updates_apt
+# What infra-TAK reads to show automatic updates on or off.
+- name: What infra-TAK will show
+  ansible.builtin.command: systemctl is-enabled unattended-upgrades.service
+  register: os_updates_uu
   changed_when: false
-  when: not os_auto_upgrades | bool and not ansible_check_mode
+  failed_when: false
+  when: not ansible_check_mode
 
-- name: apt has unattended upgrades off
+- name: Automatic upgrades are as asked
   ansible.builtin.assert:
-    that: os_updates_apt.stdout is search('"0"')
-    fail_msg: "apt says: {{ os_updates_apt.stdout | trim }}"
+    that: (os_updates_uu.stdout | trim) == ('enabled' if os_auto_upgrades | bool else 'disabled')
+    fail_msg: "systemctl is-enabled unattended-upgrades says: {{ os_updates_uu.stdout | trim }}"
     quiet: true
-  when: not os_auto_upgrades | bool and not ansible_check_mode
+  when: not ansible_check_mode

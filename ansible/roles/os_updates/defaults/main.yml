@@ -1,5 +1,7 @@
 ---
-# Automatic OS upgrades. Off: updates are installed when an operator decides (by the OS-patch
-# operation, docs/cluster-ops-design.md operation 7, one VM at a time, in every layout), and nothing
-# restarts a service on its own timer. true gives Ubuntu's behaviour back.
+# Automatic OS upgrades. Off: updates are installed when an operator decides (infra-TAK's OS
+# updates panel on a single server or two server build; the OS-patch operation on a cluster,
+# docs/cluster-ops-design.md operation 7, one VM at a time), and nothing restarts a service
+# on its own timer. Switched as infra-TAK's own switch does it, so the console can turn them
+# back on; true gives Ubuntu's behaviour back.
 os_auto_upgrades: false
