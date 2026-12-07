@@ -30,7 +30,7 @@ ansible/
       91-infra.yml            generated from Bicep / OpenTofu outputs - wins over 90
       99-vault.yml            secrets, ansible-vault encrypted (copy the .example)
   roles/
-    os_updates/               every VM: automatic OS upgrades off, as infra-TAK switches them
+    os_updates/               cluster/Patroni builds: automatic OS upgrades off
     postgres/                 Proxmox (or local_database) only: PostgreSQL + PostGIS;
                               with pg_ha: patroni, a Patroni + etcd cluster
     preflight/                data disk, egress, overlay (cluster) - fails loudly

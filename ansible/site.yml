@@ -11,8 +11,9 @@
 #   ansible-playbook site.yml --ask-vault-pass
 #   ansible-playbook site.yml --tags preflight     # stage 1 only - checks, safe to repeat
 
-# Every VM: automatic OS upgrades off (os_auto_upgrades, roles/os_updates). In every stage
-# (tag always), so no VM upgrades on its own timer in the middle of a build either.
+# Cluster and Patroni builds: automatic OS upgrades off on every VM (os_auto_upgrades,
+# roles/os_updates); single server and two server are left as upstream has them. In every
+# stage (tag always), so no VM upgrades on its own timer in the middle of a build either.
 - name: Automatic OS upgrades
   hosts: all
   tags: [always]

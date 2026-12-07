@@ -1,7 +1,13 @@
 ---
-# Automatic OS upgrades. Off: updates are installed when an operator decides (infra-TAK's OS
-# updates panel on a single server or two server build; the OS-patch operation on a cluster,
-# docs/cluster-ops-design.md operation 7, one VM at a time), and nothing restarts a service
-# on its own timer. Switched as infra-TAK's own switch does it, so the console can turn them
-# back on; true gives Ubuntu's behaviour back.
+# Which builds this role touches: a cluster (cluster_mode) and a build with Patroni (pg_ha:
+# patroni). Their database VMs, witness and load balancers have no infra-TAK console switch
+# for automatic updates, and one update installed on each VM's own timer restarts them all
+# in no order. A single server or two server build is left as upstream infra-TAK has it:
+# the operator switches automatic updates and installs patches from the console.
+os_updates_managed: "{{ cluster_mode | bool or pg_ha == 'patroni' }}"
+
+# Automatic OS upgrades, where os_updates_managed. Off: the OS-patch operation installs
+# updates one VM at a time (docs/cluster-ops-design.md operation 7), and nothing restarts a
+# service on its own timer. Switched as infra-TAK's own switch does it; true gives Ubuntu's
+# behaviour back.
 os_auto_upgrades: false
