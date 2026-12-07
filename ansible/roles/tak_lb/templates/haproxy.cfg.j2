@@ -1,0 +1,82 @@
+# Managed by infra-TAK-deploy (roles/tak_lb).
+global
+    log /dev/log local0
+    maxconn 20000
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    mode tcp
+    log global
+    option tcplog
+    option dontlognull
+    # CoT connections are long-lived; TAK clients ping well inside this.
+    timeout connect 5s
+    timeout client 10m
+    timeout server 10m
+    option clitcpka
+    option srvtcpka
+{% if tak_lb_stats %}
+
+listen stats
+    bind {{ ansible_host }}:8404
+    mode http
+    stats enable
+    stats uri /
+    stats refresh 5s
+{% endif %}
+
+{% for p in tak_lb_ports %}
+frontend tak_{{ p.name }}
+    bind :{{ p.port }}
+    default_backend tak_{{ p.name }}
+
+# A member is in rotation while Guard Dog's /health answers 200; when it drains (minority
+# side of a split, no NATS link, grid lost), shutdown-sessions moves its clients at once.
+backend tak_{{ p.name }}
+    balance {{ p.balance }}
+    option httpchk GET /health
+    http-check expect status 200
+    default-server check port 8080 inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
+{% for h in tak_lb_members %}
+    server {{ h }} {{ hostvars[h].ansible_host }}:{{ p.port }}
+{% endfor %}
+
+{% endfor %}
+{% if tak_lb_pg_backends %}
+# PostgreSQL under Patroni: 5432 to the leader only, 5433 to the standbys. Patroni's REST
+# API answers 200 on /primary only on the leader (/replica only on a running standby);
+# shutdown-sessions cuts connections to a member the moment it stops being leader.
+frontend pg_primary
+    bind :5432
+    timeout client 1h
+    # Only the members reach the database through here.
+    tcp-request connection reject unless { src {{ tak_lb_members | map('extract', hostvars, 'ansible_host') | join(' ') }} }
+    default_backend pg_primary
+
+backend pg_primary
+    timeout server 1h
+    option httpchk GET /primary
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
+{% for b in tak_lb_pg_backends %}
+    server pg{{ loop.index }} {{ b }}:5432 check port 8008
+{% endfor %}
+
+frontend pg_replicas
+    bind :5433
+    timeout client 1h
+    tcp-request connection reject unless { src {{ tak_lb_members | map('extract', hostvars, 'ansible_host') | join(' ') }} }
+    default_backend pg_replicas
+
+backend pg_replicas
+    timeout server 1h
+    balance leastconn
+    option httpchk GET /replica
+    http-check expect status 200
+    default-server inter 2s fall 2 rise 2 on-marked-down shutdown-sessions
+{% for b in tak_lb_pg_backends %}
+    server pg{{ loop.index }} {{ b }}:5432 check port 8008
+{% endfor %}
+{% endif %}

@@ -1,0 +1,60 @@
+---
+# One NATS server per member, the servers joined into one NATS cluster over the overlay.
+# TAK uses core NATS only (publish/subscribe, no JetStream), so NATS keeps no state: the
+# NATS cluster is for availability, not quorum. Listens only on the overlay address.
+- name: NATS's directory
+  ansible.builtin.file:
+    path: /etc/{{ tak_nats_name }}
+    state: directory
+    mode: '0755'
+
+- name: NATS's configuration
+  ansible.builtin.copy:
+    dest: /etc/{{ tak_nats_name }}/nats.conf
+    mode: '0644'
+    content: |
+      server_name: {{ inventory_hostname }}
+      listen: {{ tak_overlay_ip }}:4222
+      http: {{ tak_overlay_ip }}:8222
+      cluster {
+        name: {{ tak_nats_cluster }}
+        listen: {{ tak_overlay_ip }}:6222
+        routes: [ {{ tak_cluster_members | map('extract', hostvars, 'tak_overlay_ip') | map('regex_replace', '^', 'nats-route://') | map('regex_replace', '$', ':6222') | join(', ') }} ]
+        # Do not hand clients the other servers' addresses: TAK on each member stays on its
+        # own NATS (natsURL nats://{{ tak_nats_host }}:4222, /etc/hosts) instead of drifting.
+        no_advertise: true
+      }
+  register: nats_conf
+
+- name: Is NATS running
+  ansible.builtin.command: docker inspect -f '{{ '{{' }}.State.Running{{ '}}' }}' {{ tak_nats_name }}
+  register: nats_running
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+# A running server re-reads its configuration, routes included, on HUP: a member joining or
+# leaving never stops NATS on the others (recreating them all at once did, in the lab).
+- name: A running NATS reloads a changed configuration
+  ansible.builtin.command: docker kill -s HUP {{ tak_nats_name }}
+  changed_when: true
+  when: nats_conf is changed and nats_running.stdout == 'true'
+
+- name: A stopped container goes
+  ansible.builtin.command: docker rm -f {{ tak_nats_name }}
+  changed_when: true
+  when: nats_running.rc == 0 and nats_running.stdout != 'true'
+
+- name: NATS runs (host network, so it binds the overlay address itself)
+  ansible.builtin.command: >-
+    docker run -d --name {{ tak_nats_name }} --restart unless-stopped --network host
+    -v /etc/{{ tak_nats_name }}/nats.conf:/etc/nats/nats.conf:ro
+    {{ tak_nats_image }} -c /etc/nats/nats.conf
+  when: nats_running.stdout != 'true'
+  changed_when: true
+
+- name: NATS answers
+  ansible.builtin.wait_for:
+    host: "{{ tak_overlay_ip }}"
+    port: 8222
+    timeout: 60

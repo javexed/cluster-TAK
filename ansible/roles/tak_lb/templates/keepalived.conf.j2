@@ -1,0 +1,35 @@
+# Managed by infra-TAK-deploy (roles/tak_lb).
+global_defs {
+    enable_script_security
+    script_user root
+}
+
+vrrp_script chk_haproxy {
+    script "/usr/bin/systemctl is-active --quiet haproxy"
+    interval 2
+    fall 2
+    rise 2
+}
+
+# Both start as BACKUP with nopreempt: a load balancer that comes back does not take the
+# address back, which would disconnect every client a second time.
+vrrp_instance TAK_VIP {
+    state BACKUP
+    nopreempt
+    interface {{ ansible_default_ipv4.interface }}
+    virtual_router_id {{ tak_lb_vrid }}
+    priority {{ 150 if inventory_hostname == groups['tak_lb'][0] else 100 }}
+    advert_int 1
+    unicast_src_ip {{ ansible_host }}
+    unicast_peer {
+{% for h in groups['tak_lb'] if h != inventory_hostname %}
+        {{ hostvars[h].ansible_host }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ tak_lb_vip }}/{{ tak_lb_vip_prefix }} dev {{ ansible_default_ipv4.interface }}
+    }
+    track_script {
+        chk_haproxy
+    }
+}

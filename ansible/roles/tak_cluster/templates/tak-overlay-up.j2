@@ -1,0 +1,33 @@
+#!/bin/bash
+# Managed by infra-TAK-deploy (roles/tak_cluster). The members' VXLAN overlay, unicast:
+# broadcast and multicast are replicated to each peer as ordinary UDP (head-end
+# replication), so the network under it never carries multicast. Safe to run on a live
+# overlay: it adds new peers and removes old ones without touching the others.
+set -euo pipefail
+. /etc/tak-overlay.env
+
+ip link show "$BRIDGE_DEV" >/dev/null 2>&1 || ip link add "$BRIDGE_DEV" type bridge
+ip link set "$BRIDGE_DEV" mtu "$OVERLAY_MTU" up
+
+if ! ip link show "$VXLAN_DEV" >/dev/null 2>&1; then
+  ip link add "$VXLAN_DEV" type vxlan id "$VXLAN_ID" dstport 4789 local "$SELF_IP" nolearning
+fi
+ip link set "$VXLAN_DEV" mtu "$OVERLAY_MTU" up
+ip link set "$VXLAN_DEV" master "$BRIDGE_DEV"
+
+# One all-zeros FDB entry per peer; none for a member that has left.
+for peer in $PEER_IPS; do
+  bridge fdb append 00:00:00:00:00:00 dev "$VXLAN_DEV" dst "$peer" 2>/dev/null || true
+done
+for dst in $(bridge fdb show dev "$VXLAN_DEV" | awk '$1 == "00:00:00:00:00:00" && $2 == "dst" {print $3}'); do
+  case " $PEER_IPS " in *" $dst "*) ;; *) bridge fdb del 00:00:00:00:00:00 dev "$VXLAN_DEV" dst "$dst" ;; esac
+done
+
+# No IGMP querier on this segment: flood multicast rather than snoop it.
+echo 0 > "/sys/class/net/$BRIDGE_DEV/bridge/multicast_snooping"
+
+# TAK's JVMs run on the host, not in containers on the bridge: the host has an address on
+# it, and Ignite's discovery multicast (228.1.2.4:47400) goes into the tunnel.
+ip addr replace "$OVERLAY_IP" dev "$BRIDGE_DEV"
+ip route replace 224.0.0.0/4 dev "$BRIDGE_DEV"
+echo "overlay up: $VXLAN_DEV on $BRIDGE_DEV, $OVERLAY_IP, peers: $PEER_IPS"

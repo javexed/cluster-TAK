@@ -1,0 +1,13 @@
+---
+# Load balancers on VMs of their own (group tak_lb; Proxmox), in front of a cluster's members:
+# HAProxy forwards TAK's client ports (TLS passed through) to every member that Guard Dog
+# calls healthy, and keepalived floats the cluster's address (tak_lb_vip) between them.
+# With a Patroni database, HAProxy also offers its leader (5432) and its standbys (5433).
+tak_lb_vrid: 125
+tak_lb_vip_prefix: 24
+tak_lb_ports:
+  - {name: cot, port: 8089, balance: leastconn}
+  - {name: https, port: 8443, balance: source}
+  - {name: enroll, port: 8446, balance: source}
+# Per-backend state on http://<lb>:8404/, from the load balancer's own address only.
+tak_lb_stats: true

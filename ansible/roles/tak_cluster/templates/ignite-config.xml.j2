@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Managed by infra-TAK-deploy (roles/tak_cluster). -->
+<beans xmlns="http://www.springframework.org/schema/beans"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       xsi:schemaLocation="http://www.springframework.org/schema/beans
+                           http://www.springframework.org/schema/beans/spring-beans.xsd">
+  <bean class="org.apache.ignite.configuration.IgniteConfiguration">
+    <!-- As TAK's own chart: no peer class loading, no persistence. -->
+    <property name="peerClassLoadingEnabled" value="false"/>
+    <property name="igniteInstanceName" value="{{ tak_ignite_name }}-{{ inventory_hostname }}"/>
+    <property name="localHost" value="{{ tak_overlay_ip }}"/>
+
+    <!-- TAK's shared caches keep data only on nodes whose tak-profile is messaging or api, or
+         that carry isUnitTesting=true (IgniteCacheHolder$ProfileNodeFilter). Every TAK process
+         is an Ignite client in cluster mode and holds no data, so without this the caches have
+         no data node: subscription queries hang and mission subscribe fails ("Client Messaging
+         Node Not Reachable"). isUnitTesting makes these servers data nodes without posing as
+         messaging/api nodes, which TAK sends service calls to. -->
+    <property name="userAttributes">
+      <map>
+        <entry key="isUnitTesting" value="true"/>
+      </map>
+    </property>
+
+    <property name="dataStorageConfiguration">
+      <bean class="org.apache.ignite.configuration.DataStorageConfiguration">
+        <property name="defaultDataRegionConfiguration">
+          <bean class="org.apache.ignite.configuration.DataRegionConfiguration">
+            <property name="maxSize" value="#{ {{- tak_ignite_data_region_mb }}L * 1024 * 1024}"/>
+          </bean>
+        </property>
+      </bean>
+    </property>
+
+{% if tak_ignite_calcite %}
+    <!-- TAK's client turns on the Calcite engine in cluster mode; match it. -->
+    <property name="sqlConfiguration">
+      <bean class="org.apache.ignite.configuration.SqlConfiguration">
+        <property name="queryEnginesConfiguration">
+          <list>
+            <bean class="org.apache.ignite.calcite.CalciteQueryEngineConfiguration">
+              <property name="default" value="true"/>
+            </bean>
+          </list>
+        </property>
+      </bean>
+    </property>
+{% endif %}
+
+    <!-- Multicast discovery, as TAK's clients use (igniteMulticast=true), bound to the overlay
+         so it travels through the VXLAN tunnel. -->
+    <property name="discoverySpi">
+      <bean class="org.apache.ignite.spi.discovery.tcp.TcpDiscoverySpi">
+        <property name="localAddress" value="{{ tak_overlay_ip }}"/>
+        <property name="ipFinder">
+          <bean class="org.apache.ignite.spi.discovery.tcp.ipfinder.multicast.TcpDiscoveryMulticastIpFinder">
+            <property name="localAddress" value="{{ tak_overlay_ip }}"/>
+          </bean>
+        </property>
+      </bean>
+    </property>
+
+    <property name="communicationSpi">
+      <bean class="org.apache.ignite.spi.communication.tcp.TcpCommunicationSpi">
+        <property name="localAddress" value="{{ tak_overlay_ip }}"/>
+      </bean>
+    </property>
+  </bean>
+</beans>

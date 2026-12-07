@@ -1,0 +1,47 @@
+---
+# TAK's own cluster settings: TAKIgniteConfig (cluster, no Kubernetes, multicast discovery on
+# the overlay) and CoreConfig's <cluster> element (NATS). The stock files are kept once.
+# Takes effect when the member's TAK next starts.
+- name: The stock files, once
+  ansible.builtin.copy:
+    src: /opt/tak/{{ item }}
+    dest: /opt/tak/{{ item }}.stock
+    remote_src: true
+    force: false
+    owner: tak
+    group: tak
+    mode: preserve
+  loop: [TAKIgniteConfig.xml, CoreConfig.xml]
+
+- name: TAKIgniteConfig - a cluster member, discovering over the overlay
+  ansible.builtin.copy:
+    dest: /opt/tak/TAKIgniteConfig.xml
+    owner: tak
+    group: tak
+    mode: '0664'
+    content: |
+      <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      <TAKIgniteConfiguration xmlns="http://bbn.com/marti/xml/config"
+          clusterEnabled="true" clusterKubernetes="false" igniteMulticast="true"
+          igniteHost="{{ tak_overlay_ip }}" embeddedIgnite="false">
+      </TAKIgniteConfiguration>
+
+# One name on every member, each resolving it to its own NATS server: the primary serves its
+# CoreConfig to every messaging process, so natsURL cannot differ per member, and with every
+# server listed the NATS client picks one at random (lab N10).
+- name: "{{ tak_nats_host }} is this member's own NATS server"
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '\s{{ tak_nats_host }}$'
+    line: "{{ tak_overlay_ip }} {{ tak_nats_host }}"
+
+# TAK 5.8 runs from conf/CoreConfig.xml once it exists (written at the first start, rewritten
+# at every start), not /opt/tak/CoreConfig.xml: every copy says the same.
+- name: CoreConfig - cluster enabled, NATS through {{ tak_nats_host }}
+  ansible.builtin.replace:
+    path: "{{ item }}"
+    # Only an element that lacks either setting: TAK rewrites the attributes in its own order.
+    regexp: '<cluster\b(?![^>]*\benabled="true")[^>]*/>|<cluster\b(?![^>]*\bnatsURL="nats://{{ tak_nats_host }}:4222")[^>]*/>'
+    replace: '<cluster enabled="true" kubernetes="false" natsURL="nats://{{ tak_nats_host }}:4222"/>'
+  loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+  failed_when: false

@@ -1,0 +1,35 @@
+---
+# A member's firewall rules and fail2ban. (Its infra-TAK console stays: with cluster support it
+# refuses what would break the cluster and names the management VM's console instead.)
+- name: Firewall - what a member serves
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.port }}"
+    proto: "{{ item.proto }}"
+    from_ip: "{{ item.src | default('any') }}"
+    comment: "tak-cluster (Ansible): {{ item.why }}"
+  loop: >-
+    {{ [{'port': '22', 'proto': 'tcp', 'why': 'ssh'},
+        {'port': '8089', 'proto': 'tcp', 'why': 'TAK clients (TLS)'},
+        {'port': '8443', 'proto': 'tcp', 'why': 'TAK web/API'},
+        {'port': '8446', 'proto': 'tcp', 'why': 'TAK cert enrolment'}]
+       + (tak_health_from | map('community.general.dict_kv', 'src')
+          | map('combine', {'port': '8080', 'proto': 'tcp', 'why': 'Guard Dog health for the load balancers'}) | list) }}
+  loop_control:
+    label: "{{ item.why }} {{ item.src | default('') }}"
+
+- name: Is fail2ban installed
+  ansible.builtin.stat:
+    path: /etc/fail2ban/jail.d
+  register: fail2ban_dir
+
+- name: fail2ban never bans the load balancers, the cluster's address, the members or the overlay
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/00-tak-cluster-ignoreip.local
+    mode: '0644'
+    content: |
+      # Managed by infra-TAK-deploy (roles/tak_cluster). Every client connection reaches a
+      # member through a load balancer: a TAK jail would otherwise ban it, and every client.
+      [DEFAULT]
+      ignoreip = 127.0.0.1/8 ::1 {{ (tak_health_from + ([tak_cluster_address] if tak_cluster_address else []) + (tak_cluster_members | map('extract', hostvars, 'ansible_host') | list)) | join(' ') }} {{ tak_overlay_net }}
+  when: fail2ban_dir.stat.isdir | default(false)
