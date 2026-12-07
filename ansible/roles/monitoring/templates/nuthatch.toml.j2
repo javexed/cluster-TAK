@@ -12,11 +12,19 @@ authorized_for_{{ r }} = ["{{ nuthatch_admin_user }}"]
 [[backend]]
 name = "checkd"
 livestatus = "unix:/run/checkd/live"
+http_url = "http://{{ checkd_http }}"
 
 [backend.config]
 dir = "/etc/checkd/managed"
 main = "/etc/checkd/naemon.cfg"
 verify = ["/usr/local/bin/checkd", "verify", "--quiet", "{main}"]
+
+# The agents Ansible installs (monitoring_agent role); nuthatch's Agents page shows them.
+[backend.agents]
+dir = "{{ checkd_workers_dir }}/agents"
+engine = "{{ ansible_host }}:{{ checkd_workers_port }}"
+ca = "{{ checkd_workers_dir }}/ca.crt"
+server_name = "{{ checkd_engine_name }}"
 
 # No proxy on the witness: nuthatch serves HTTPS with a certificate it makes, naming this
 # machine; its SHA-256 fingerprint is in `journalctl -u nuthatch`.

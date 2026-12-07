@@ -1,0 +1,21 @@
+# Managed by infra-TAK-deploy (roles/monitoring_agent). As nuthatch's installer writes it,
+# without self-updates: Ansible installs the release this deployment pins.
+[Unit]
+Description=checkd-agent: this host's checks for checkd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=checkd-agent
+Group=checkd-agent
+ExecStart=/usr/local/bin/checkd-agent --engine {{ checkd_engine_host }}:{{ checkd_workers_port }} --server-name {{ checkd_engine_name }} --name {{ inventory_hostname }} --token-file /etc/checkd-agent/token --ca /etc/checkd-agent/ca.crt{% for d in checkd_agent_plugin_dirs %} --restrict-path {{ d }}{% endfor %}
+
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

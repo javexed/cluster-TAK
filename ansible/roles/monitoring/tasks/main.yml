@@ -25,6 +25,31 @@
     create_home: false
     shell: /usr/sbin/nologin
 
+# checkd:ping uses Linux's ICMP sockets, which need no root but do need the process's group
+# inside net.ipv4.ping_group_range. Some images ship it as "1 0" (no group), and every host
+# then shows DOWN. Widen the range to take in checkd's group; never narrow it.
+- name: checkd's group
+  ansible.builtin.getent:
+    database: group
+    key: checkd
+
+- name: The groups that may ping now
+  ansible.builtin.command: sysctl -n net.ipv4.ping_group_range
+  register: ping_range
+  changed_when: false
+
+- name: checkd's group may ping
+  vars:
+    gid: "{{ ansible_facts.getent_group.checkd[1] | int }}"
+    lo: "{{ ping_range.stdout.split()[0] | int }}"
+    hi: "{{ ping_range.stdout.split()[1] | int }}"
+    empty: "{{ lo | int > hi | int }}"
+  ansible.posix.sysctl:
+    name: net.ipv4.ping_group_range
+    value: "{{ gid if empty | bool else [lo | int, gid | int] | min }} {{ gid if empty | bool else [hi | int, gid | int] | max }}"
+    sysctl_file: /etc/sysctl.d/60-checkd-ping.conf
+  when: empty | bool or not (lo | int <= gid | int <= hi | int)
+
 - name: checkd's config directories
   ansible.builtin.file:
     path: "{{ item }}"
@@ -46,10 +71,19 @@
 - name: checkd's resource file
   ansible.builtin.copy:
     dest: /etc/checkd/resource.cfg
-    content: "$USER1$=/usr/lib/monitoring-plugins\n"
+    content: "$USER1$=/usr/lib/nagios/plugins\n"
     owner: checkd
     group: checkd
     mode: '0644'
+
+# The checks (below) draw the apt-based checks only for Debian and Ubuntu VMs.
+- name: Each agent VM's OS
+  ansible.builtin.setup:
+    gather_subset: ['!all']
+  delegate_to: "{{ item }}"
+  delegate_facts: true
+  loop: "{{ monitoring_agent_hosts }}"
+  when: hostvars[item].ansible_facts.os_family is not defined
 
 - name: The checks, from the inventory
   ansible.builtin.template:
@@ -60,12 +94,131 @@
     mode: '0644'
   notify: reload checkd
 
+# --- agents: checkd's workers listener ----------------------------------------------
+# The other VMs' agents connect here over TLS (checkd's docs/workers.md and docs/agent.md).
+# This VM's own checks run here, with the same plugins.
+- name: The plugins this VM's own checks run
+  ansible.builtin.include_role:
+    name: monitoring_agent
+    tasks_from: plugins
+
+- name: The workers' directory, and the agents' (nuthatch's Agents page writes there too)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: checkd
+    group: checkd
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ checkd_workers_dir }}", mode: '0750'}
+    - {path: "{{ checkd_workers_dir }}/agents", mode: '2770'}
+
+# They do not expire. The CA key is deleted at once: nothing needs it again, and new
+# certificates mean new ones for every agent, which a rerun after deleting engine.crt gives.
+- name: The engine's certificate and the agents' CA (made once)
+  ansible.builtin.command: /usr/local/bin/checkd make-certs {{ checkd_workers_dir }} {{ checkd_engine_name }}
+  args:
+    creates: "{{ checkd_workers_dir }}/engine.crt"
+  notify: restart checkd
+
+- name: No CA key on the engine
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/ca.key"
+    state: absent
+
+- name: The certificates are checkd's
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/{{ item.name }}"
+    owner: checkd
+    group: checkd
+    mode: "{{ item.mode }}"
+  loop:
+    - {name: engine.key, mode: '0600'}
+    - {name: engine.crt, mode: '0644'}
+    - {name: ca.crt, mode: '0644'}
+
+- name: A token for each agent (made once)
+  ansible.builtin.shell: umask 027 && openssl rand -hex 24 > {{ checkd_workers_dir }}/agents/{{ item }}.token
+  args:
+    creates: "{{ checkd_workers_dir }}/agents/{{ item }}.token"
+  loop: "{{ monitoring_agent_hosts }}"
+  notify: restart checkd
+
+- name: The tokens are checkd's
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/agents/{{ item }}.token"
+    owner: checkd
+    group: checkd
+    mode: '0640'
+  loop: "{{ monitoring_agent_hosts }}"
+
+- name: The workers' file
+  ansible.builtin.template:
+    src: workers.cfg.j2
+    dest: "{{ checkd_workers_dir }}/workers.cfg"
+    owner: checkd
+    group: checkd
+    mode: '0640'
+  notify: restart checkd
+
+- name: Firewall - the agents reach the workers listener
+  community.general.ufw:
+    rule: allow
+    port: "{{ checkd_workers_port | string }}"
+    proto: tcp
+    src: "{{ hostvars[item].ansible_host }}"
+  loop: "{{ monitoring_agent_hosts }}"
+
+# A VM gone from the inventory: its token stops being accepted and its firewall rule goes.
+# Only agents this role made, listed in infratak-agents.json: nuthatch's Agents page adds
+# tokens of its own to agents/, and those are the operator's.
+- name: The agents this role made before
+  ansible.builtin.slurp:
+    src: "{{ checkd_workers_dir }}/infratak-agents.json"
+  register: monitoring_agents_before
+  failed_when: false
+
+- name: Agents gone from the inventory
+  ansible.builtin.set_fact:
+    monitoring_agents_gone: >-
+      {{ (monitoring_agents_before.content | default('e30=') | b64decode | from_json)
+         | dict2items | rejectattr('key', 'in', monitoring_agent_hosts) | list }}
+
+- name: Their tokens and inventories
+  ansible.builtin.file:
+    path: "{{ checkd_workers_dir }}/agents/{{ item.0.key }}.{{ item.1 }}"
+    state: absent
+  loop: "{{ monitoring_agents_gone | product(['token', 'inventory.json']) | list }}"
+  loop_control:
+    label: "{{ item.0.key }}.{{ item.1 }}"
+  notify: restart checkd
+
+- name: Their firewall rules
+  community.general.ufw:
+    rule: allow
+    port: "{{ checkd_workers_port | string }}"
+    proto: tcp
+    src: "{{ item.value }}"
+    delete: true
+  loop: "{{ monitoring_agents_gone }}"
+  loop_control:
+    label: "{{ item.key }} {{ item.value }}"
+  when: item.value not in monitoring_agent_hosts | map('extract', hostvars, 'ansible_host')
+
+- name: The agents this role made now
+  ansible.builtin.copy:
+    dest: "{{ checkd_workers_dir }}/infratak-agents.json"
+    content: "{{ dict(monitoring_agent_hosts | zip(monitoring_agent_hosts | map('extract', hostvars, 'ansible_host'))) | to_nice_json }}\n"
+    owner: root
+    group: checkd
+    mode: '0640'
+
 - name: checkd service
   ansible.builtin.copy:
     dest: /etc/systemd/system/checkd.service
     mode: '0644'
     content: |
-      # As checkd's contrib/systemd/checkd.service.
+      # As checkd's contrib/systemd/checkd.service, with the agents' listener and the HTTP API.
       [Unit]
       Description=checkd monitoring engine
       After=network-online.target
@@ -76,7 +229,7 @@
       User=checkd
       Group=checkd
       ExecStartPre=/usr/local/bin/checkd verify --quiet /etc/checkd/naemon.cfg
-      ExecStart=/usr/local/bin/checkd run /etc/checkd/naemon.cfg
+      ExecStart=/usr/local/bin/checkd run --workers {{ checkd_workers_dir }}/workers.cfg --http {{ checkd_http }} /etc/checkd/naemon.cfg
       ExecReload=/usr/local/bin/checkd verify --quiet /etc/checkd/naemon.cfg
       ExecReload=/bin/kill -HUP $MAINPID
       Restart=on-failure
@@ -89,12 +242,15 @@
       RuntimeDirectoryMode=0750
       RuntimeDirectoryPreserve=yes
       ProtectSystem=full
+      # Each agent's inventory, <host>.inventory.json beside its token.
+      ReadWritePaths={{ checkd_workers_dir }}/agents
       PrivateTmp=yes
       LimitNOFILE=65536
 
       [Install]
       WantedBy=multi-user.target
   register: checkd_unit
+  notify: restart checkd
 
 # --- Node and nuthatch -------------------------------------------------------------
 - name: NodeSource's signing key
@@ -202,7 +358,8 @@
     dest: /etc/systemd/system/nuthatch.service
     mode: '0644'
     content: |
-      # As nuthatch's contrib/systemd/nuthatch.service, writing /etc/checkd/managed.
+      # As nuthatch's contrib/systemd/nuthatch.service, writing /etc/checkd/managed and the
+      # agents' directory.
       [Unit]
       Description=nuthatch web interface
       After=network-online.target checkd.service
@@ -219,7 +376,7 @@
       StateDirectory=nuthatch
       NoNewPrivileges=yes
       ProtectSystem=full
-      ReadWritePaths=-/etc/checkd/managed
+      ReadWritePaths=-/etc/checkd/managed -{{ checkd_workers_dir }}/agents
       RuntimeDirectory=nuthatch
       RuntimeDirectoryMode=0750
       ProtectHome=yes

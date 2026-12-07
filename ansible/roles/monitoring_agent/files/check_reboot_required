@@ -1,0 +1,11 @@
+#!/bin/sh
+# A reboot is waiting on this machine (Ubuntu's /run/reboot-required, written by the packages
+# that need one). WARNING: the next patch run reboots it.
+# Managed by infra-TAK-deploy (roles/monitoring_agent).
+if [ -e /run/reboot-required ]; then
+  pkgs=$(sort -u /run/reboot-required.pkgs 2>/dev/null | tr '\n' ' ')
+  echo "REBOOT WARNING - a reboot is waiting${pkgs:+, for: $pkgs}"
+  exit 1
+fi
+echo "REBOOT OK - no reboot waiting"
+exit 0

@@ -56,6 +56,26 @@ define command {
     command_name  unit
     command_line  checkd:service -s $ARG1$
 }
+# A page on the machine itself, from its agent (Guard Dog's /health on a TAK host: port 8080
+# admits only the load balancers, and the answer is the same from here).
+define command {
+    command_name  local_http_code
+    command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -e $ARG3$
+}
+# A text on such a page. checkd fills in $ARGn$ and then splits the line into words, so a text
+# with spaces or double quotes in it is given in single quotes.
+define command {
+    command_name  local_http_text
+    command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -s $ARG3$
+}
+define command {
+    command_name  security_updates
+    command_line  /usr/local/lib/checkd-agent/check_security_updates
+}
+define command {
+    command_name  reboot_required
+    command_line  /usr/local/lib/checkd-agent/check_reboot_required
+}
 define host {
     name                   machine
     register               0
@@ -67,6 +87,8 @@ define host {
     contacts               {{ nuthatch_admin_user }}
     notification_period    24x7
 }
+# Checks from here, of a machine from outside (a port, a page): on the engine even when the
+# machine has an agent.
 define service {
     name                   check
     register               0
@@ -76,6 +98,22 @@ define service {
     check_period           24x7
     contacts               {{ nuthatch_admin_user }}
     notification_period    24x7
+    _CHECKD_RUN_ON         engine
+}
+# Checks of the machine itself, by its agent (UNKNOWN while the agent is not connected).
+define service {
+    name                   on-host
+    use                    check
+    register               0
+    _CHECKD_RUN_ON         agent
+}
+# Updates and reboots waiting: hourly is plenty.
+define service {
+    name                   hourly
+    use                    on-host
+    register               0
+    check_interval         60
+    retry_interval         10
 }
 define hostgroup {
     hostgroup_name  tak
@@ -84,6 +122,16 @@ define hostgroup {
 define hostgroup {
     hostgroup_name  database
     alias           Database cluster
+}
+{% if groups['tak_lb'] | default([]) %}
+define hostgroup {
+    hostgroup_name  loadbalancer
+    alias           Load balancers
+}
+{% endif %}
+define hostgroup {
+    hostgroup_name  other
+    alias           Other VMs of this deployment
 }
 
 # --- TAK Server ------------------------------------------------------------------
@@ -112,6 +160,36 @@ define service {
     service_description  Enrolment (8446)
     check_command        tcp!8446
 }
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  Guard Dog health
+    check_command        local_http_code!8080!/health!200
+}
+{% if cluster_mode | default(false) | bool %}
+{# A cluster member: Guard Dog's cluster watch (infra-TAK, every 20 s) writes what it found
+   to /cluster. Each of these is one reason /health answers 503, or one it does not cover. #}
+{% for name, text in [
+     ['Cluster quorum', '"quorum_ok": true'],
+     ['Cluster every NATS server', '"members": ' ~ (groups['tak_hosts'] | length) ~ ', "reachable": ' ~ (groups['tak_hosts'] | length)],
+     ['Cluster NATS link', '"nats_link_ok": true'],
+     ['Cluster Ignite grid', '"grid_ok": true'],
+     ['Cluster users agree', '"users_ok": true'],
+     ['Cluster subscriptions', '"subscriptions_ok": true']] %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  {{ name }}
+    check_command        local_http_text!8080!/cluster!'{{ text }}'
+}
+{% endfor %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  Guard Dog cluster watch
+    check_command        unit!takclusterguard.timer
+}
+{% endif %}
 {% endfor %}
 
 # --- the database cluster --------------------------------------------------------
@@ -162,6 +240,87 @@ define service {
 }
 {% endif %}
 
+# --- load balancers (tak_lb): HAProxy in front of the TAK hosts, keepalived the address --
+{% for h in groups['tak_lb'] | default([]) %}
+define host {
+    use         machine
+    host_name   {{ h }}
+    address     {{ hostvars[h].ansible_host }}
+    hostgroups  loadbalancer
+}
+{% for u in ['haproxy', 'keepalived'] %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  {{ u }}
+    check_command        unit!{{ u }}
+}
+{% endfor %}
+{% endfor %}
+{% if groups['tak_lb'] | default([]) and hostvars[groups['tak_lb'][0]].tak_lb_vip is defined %}
+define host {
+    use         machine
+    host_name   tak-address
+    alias       The floating TAK address (keepalived)
+    address     {{ hostvars[groups['tak_lb'][0]].tak_lb_vip }}
+    hostgroups  loadbalancer
+}
+{% for port, what in [[8089, 'CoT'], [8443, 'API'], [8446, 'Enrolment']] %}
+define service {
+    use                  check
+    host_name            tak-address
+    service_description  {{ what }} ({{ port }})
+    check_command        tcp!{{ port }}
+}
+{% endfor %}
+{% endif %}
+
+# --- other VMs with an agent ---------------------------------------------------------
+{% for h in monitoring_agent_hosts if h not in (groups['tak_hosts'] | default([])) + (groups['tak_db'] | default([])) + (groups['tak_lb'] | default([])) %}
+define host {
+    use         machine
+    host_name   {{ h }}
+    address     {{ hostvars[h].ansible_host }}
+    hostgroups  other
+}
+{% endfor %}
+
+# --- each VM with an agent: the machine itself ---------------------------------------
+{% for h in monitoring_agent_hosts %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  Disk /
+    check_command        disk!/
+}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  Memory
+    check_command        memory
+}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  Load
+    check_command        load
+}
+{% if hostvars[h].ansible_facts.os_family == 'Debian' %}
+define service {
+    use                  hourly
+    host_name            {{ h }}
+    service_description  Security updates
+    check_command        security_updates
+}
+define service {
+    use                  hourly
+    host_name            {{ h }}
+    service_description  Reboot waiting
+    check_command        reboot_required
+}
+{% endif %}
+{% endfor %}
+
 # --- this witness ----------------------------------------------------------------
 define host {
     use         machine
@@ -194,3 +353,21 @@ define service {
     check_command        unit!{{ u }}
 }
 {% endfor %}
+{% if ansible_facts.os_family == 'Debian' %}
+define service {
+    use                  check
+    host_name            {{ inventory_hostname }}
+    service_description  Security updates
+    check_command        security_updates
+    check_interval       60
+    retry_interval       10
+}
+define service {
+    use                  check
+    host_name            {{ inventory_hostname }}
+    service_description  Reboot waiting
+    check_command        reboot_required
+    check_interval       60
+    retry_interval       10
+}
+{% endif %}
