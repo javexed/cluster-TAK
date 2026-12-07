@@ -1,0 +1,67 @@
+---
+# Automatic OS upgrades on a cluster or Patroni build (os_updates_managed), per
+# os_auto_upgrades, switched the way infra-TAK's own switch does it (app.py,
+# /api/unattended-upgrades): unattended-upgrades and apt-daily-upgrade.timer disabled.
+# apt-daily.timer stays on: the package lists are refreshed daily, so what waits stays known.
+# A single server or two server build is not touched: upstream infra-TAK's console owns it.
+#
+# Why off there: in the cluster lab one zlib update, installed by each VM's own timer,
+# restarted etcd and Patroni on the database VMs, HAProxy and keepalived on a load balancer,
+# the console and Docker on every TAK host, and etcd and a running cluster operation on the
+# witness, all within about 20 minutes and in no order.
+- name: Single server and two server are left as upstream infra-TAK has them
+  ansible.builtin.meta: end_host
+  when: not os_updates_managed | bool
+
+- name: Only Ubuntu and Debian are handled
+  ansible.builtin.meta: end_host
+  when: ansible_facts.os_family != 'Debian'
+
+- name: Automatic upgrades {{ 'on' if os_auto_upgrades | bool else 'off' }}
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: "{{ os_auto_upgrades | bool }}"
+    state: "{{ 'started' if os_auto_upgrades | bool else 'stopped' }}"
+  loop: [unattended-upgrades.service, apt-daily-upgrade.timer]
+
+- name: Is needrestart installed
+  ansible.builtin.stat:
+    path: /etc/needrestart/conf.d
+  register: os_updates_needrestart
+
+# needrestart runs after every apt install: it lists what needs a restart, and the OS-patch
+# operation decides when. infra-TAK's own installs already ask for that (NEEDRESTART_MODE=l);
+# this makes it the rule for every apt run.
+- name: needrestart lists services, never restarts them
+  ansible.builtin.copy:
+    dest: /etc/needrestart/conf.d/infratak-list-only.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by infra-TAK-deploy (roles/os_updates, os_auto_upgrades: false).
+      $nrconf{restart} = 'l';
+  when:
+    - not os_auto_upgrades | bool
+    - os_updates_needrestart.stat.isdir | default(false)
+
+- name: needrestart as Ubuntu ships it when os_auto_upgrades is on
+  ansible.builtin.file:
+    path: /etc/needrestart/conf.d/infratak-list-only.conf
+    state: absent
+  when: os_auto_upgrades | bool
+
+# What infra-TAK reads to show automatic updates on or off.
+- name: What infra-TAK will show
+  ansible.builtin.command: systemctl is-enabled unattended-upgrades.service
+  register: os_updates_uu
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Automatic upgrades are as asked
+  ansible.builtin.assert:
+    that: (os_updates_uu.stdout | trim) == ('enabled' if os_auto_upgrades | bool else 'disabled')
+    fail_msg: "systemctl is-enabled unattended-upgrades says: {{ os_updates_uu.stdout | trim }}"
+    quiet: true
+  when: not ansible_check_mode
