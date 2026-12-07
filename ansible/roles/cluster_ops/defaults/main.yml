@@ -139,7 +139,7 @@ cluster_ops_monitoring: >-
      + ([{'id': 'signoz', 'label': 'SigNoz',
           'url': 'http://' ~ hostvars[groups['signoz'][0]].ansible_host ~ ':' ~ signoz_port ~ '/',
           'status': 'http://' ~ hostvars[groups['signoz'][0]].ansible_host ~ ':' ~ signoz_port ~ '/api/v1/version'}]
-        if groups['signoz'] | default([]) else []) }}
+        if signoz_enabled | bool else []) }}
 
 # The VMs the operations reach: the TAK members; for OS patches also the database VMs, the
 # witness, the load balancers, the SigNoz VM and the management VM (this one), when the

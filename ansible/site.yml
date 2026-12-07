@@ -21,6 +21,23 @@
   roles:
     - os_updates
 
+# Every cluster build has a management VM (Proxmox: mgmt_ip; Azure: the coordinator): the
+# console, the runner and Nuthatch run there, and the agents connect to it.
+- name: A cluster has its management VM
+  hosts: localhost
+  connection: local
+  tags: [always]
+  gather_facts: false
+  tasks:
+    - name: The management group has one VM
+      ansible.builtin.assert:
+        that: groups['management'] | default([]) | length == 1
+        fail_msg: >-
+          cluster_mode needs one VM in the inventory's management group: mgmt_ip on Proxmox,
+          the coordinator (enableCoordinator) on Azure. Re-run inventory-from-outputs.sh.
+        quiet: true
+      when: hostvars[groups['all'][0]].cluster_mode | default(false) | bool
+
 # pg_ha: patroni only. etcd on the database VMs and the witness at once - a member
 # starting a new etcd cluster waits for the others - before PostgreSQL and Patroni.
 - name: etcd for the Patroni cluster
@@ -58,25 +75,23 @@
         - cluster_mode | bool
         - cluster_monitoring | default(true) | bool
 
-# A cluster's application monitoring on its SigNoz VM (configure.sh asks whether to have one).
+# A cluster's application monitoring (signoz_enabled: Proxmox, with a SigNoz VM).
 - name: SigNoz
   hosts: signoz
   tags: [monitoring]
   gather_facts: true
   roles:
     - role: signoz
-      when: cluster_mode | bool
+      when: signoz_enabled | bool
 
-# Every cluster VM's telemetry to SigNoz, when the build has a SigNoz VM.
+# Every cluster VM's telemetry to SigNoz.
 - name: OpenTelemetry collectors
   hosts: all
   tags: [monitoring]
   gather_facts: true
   roles:
     - role: otel_agent
-      when:
-        - cluster_mode | bool
-        - groups['signoz'] | default([]) | length > 0
+      when: signoz_enabled | bool
 
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts

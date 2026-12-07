@@ -109,6 +109,40 @@ var coordSshRule = empty(coordSubnetPrefix) ? [] : [
   }
 ]
 
+// Nuthatch on the coordinator (the cluster's management VM) checks each host from outside:
+// ping, and TAK's client ports. Everything else it learns from checkd-agent on the host,
+// which connects out to the coordinator.
+var coordMonitorRules = empty(coordSubnetPrefix) ? [] : [
+  {
+    name: 'allow-coordinator-checks'
+    properties: {
+      priority: 126
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: 'Tcp'
+      sourceAddressPrefix: coordSubnetPrefix
+      sourcePortRange: '*'
+      destinationAddressPrefix: hostsSubnetPrefix
+      destinationPortRanges: [ '8089', '8443', '8446' ]
+      description: 'Nuthatch on the coordinator checks that TAK answers on its client ports.'
+    }
+  }
+  {
+    name: 'allow-coordinator-ping'
+    properties: {
+      priority: 127
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: 'Icmp'
+      sourceAddressPrefix: coordSubnetPrefix
+      sourcePortRange: '*'
+      destinationAddressPrefix: hostsSubnetPrefix
+      destinationPortRange: '*'
+      description: 'Nuthatch on the coordinator: is the host up.'
+    }
+  }
+]
+
 var coordSshRuleSvc = empty(coordSubnetPrefix) ? [] : [
   {
     name: 'allow-coordinator-ssh'
@@ -178,7 +212,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
           destinationPortRange: '*'
         }
       }
-    ], probeRule, overlayRule, coordSshRule)
+    ], probeRule, overlayRule, coordSshRule, coordMonitorRules)
   }
 }
 
@@ -281,7 +315,35 @@ resource coordNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = if (!em
           sourcePortRange: '*'
           destinationAddressPrefix: coordSubnetPrefix
           destinationPortRange: '22'
-          description: 'The only inbound rule the coordinator has. No client traffic ever reaches it.'
+          description: 'Ansible and the operator. No client traffic ever reaches the coordinator.'
+        }
+      }
+      {
+        name: 'allow-mgmt-console'
+        properties: {
+          priority: 110
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: mgmtSourcePrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: coordSubnetPrefix
+          destinationPortRanges: [ '5001', '7780' ]
+          description: 'The management VM: infra-TAK console with Cluster operations (5001), Nuthatch (7780).'
+        }
+      }
+      {
+        name: 'allow-agents'
+        properties: {
+          priority: 120
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: hostsSubnetPrefix
+          sourcePortRange: '*'
+          destinationAddressPrefix: coordSubnetPrefix
+          destinationPortRange: '4730'
+          description: 'checkd-agent on each TAK host connects to checkd here (TLS, per-host certificate).'
         }
       }
       {

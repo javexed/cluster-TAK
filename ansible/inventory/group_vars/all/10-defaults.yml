@@ -236,7 +236,12 @@ pg_ha: none
 # menu. Its admin password is nuthatch_admin_password in the vault. Single and two server
 # builds have no management VM, and no Nuthatch.
 cluster_monitoring: true
-# cluster_mode only, with a SigNoz VM (group signoz; configure.sh asks): application monitoring.
+# Application monitoring, cluster_mode only. Proxmox: SigNoz on a VM of its own (group
+# signoz; configure.sh asks) and an OpenTelemetry Collector on every cluster VM. Azure: never
+# SigNoz - Application Insights is Azure's (backlog) - so neither is installed there.
+signoz_enabled: >-
+  {{ cluster_mode | bool and platform | default('proxmox') != 'azure'
+     and groups['signoz'] | default([]) | length > 0 }}
 # Its web interface's port; OpenTelemetry comes in on 4317 (gRPC) and 4318 (HTTP).
 signoz_port: 8080
 # Every other cluster VM runs checkd-agent (monitoring_agent role), which connects out to

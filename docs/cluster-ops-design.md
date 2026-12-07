@@ -365,8 +365,13 @@ asked, and get none of this):
 | SigNoz (`<prefix>-signoz`, `signoz`), when `configure.sh`'s "Application monitoring (SigNoz) on its own VM?" says yes | SigNoz (ClickHouse, its collector) | 4 vCPU, 8 GB, 100 GB |
 
 - **Proxmox:** `mgmt_ip` and `signoz_ip` in tofu; `configure.sh` asks for both when
-  `cluster_mode` is on. **Azure:** the coordinator VM from the Bicep (`enableCoordinator`, see
-  `iac/azure/README.md`): no TAK, the only cluster SSH key (from Key Vault).
+  `cluster_mode` is on. **Azure:** the coordinator VM from the Bicep (`enableCoordinator`,
+  always on for a cluster; see `iac/azure/README.md`): no TAK, the only cluster SSH key (from
+  Key Vault). Its NSG admits the console, Nuthatch and the agents; no SigNoz VM on Azure.
+- **Application monitoring by platform** (`signoz_enabled`): SigNoz and the collectors on a
+  Proxmox cluster with a SigNoz VM; on Azure, Application Insights (backlog) instead, so never
+  SigNoz. Nuthatch is on both.
+- Ansible refuses `cluster_mode` without exactly one VM in the `management` group.
 - **Why not the witness** (the lab's first home for all this): the witness is a quorum voter, and
   whatever runs there shares its fate; a three-database cluster has no witness at all. Moved in
   the lab on 2026-12-07: the witness now uses about 410 MB.

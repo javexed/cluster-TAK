@@ -1,10 +1,10 @@
 ---
 # SigNoz on the cluster's SigNoz VM: Docker, SigNoz's Foundry (foundryctl) and the casting it
 # deploys from, pinned images, the firewall for the published ports, and the admin account.
-- name: A cluster build only
+- name: A cluster build, not on Azure
   ansible.builtin.assert:
-    that: cluster_mode | bool
-    fail_msg: SigNoz is for cluster_mode builds.
+    that: signoz_enabled | bool
+    fail_msg: SigNoz is for cluster_mode builds on Proxmox (Azure has Application Insights).
     quiet: true
 
 # SigNoz's own rule: 12 characters or more, with an upper and a lower case letter, a digit

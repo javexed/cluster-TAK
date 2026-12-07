@@ -421,9 +421,20 @@ name**, because that name is in the certificate.
 `enableCoordinator = true` (the default) adds a fourth VM, `<prefix>-COORD-VM`, and changes
 the trust model of the whole deployment.
 
-**What it gets.** Its own subnet (`<prefix>-COORD-SNET`) and NSG with exactly one inbound rule:
-SSH from `mgmtSourcePrefix`. No client-facing ports, not in the load balancer's backend
-pool, no Docker, no TAK. `Standard_D2s_v5` — it runs Ansible and SSH.
+**What it gets.** Its own subnet (`<prefix>-COORD-SNET`) and NSG. Inbound: SSH, the infra-TAK
+console (5001) and Nuthatch (7780) from `mgmtSourcePrefix`, and checkd-agent's connections
+(4730) from the hosts subnet. No client-facing ports, not in the load balancer's backend
+pool, no TAK (infra-TAK's installer adds Docker; nothing runs in it). `Standard_D2s_v5`.
+
+**It is the cluster's management VM.** `configure.sh` always builds it for a cluster, and
+`inventory-from-outputs.sh` lists it in the inventory's `management` group; Ansible refuses
+`cluster_mode` without one. `cluster-ops.yml` puts the infra-TAK console with its Cluster
+operations page and the operations runner on it, and `site.yml` (the monitoring role) Nuthatch,
+which checks the hosts from here (ping and 8089/8443/8446, host NSG rules
+`allow-coordinator-checks` and `allow-coordinator-ping`) and takes the rest from checkd-agent
+on each host. Application monitoring on Azure is Application Insights, not SigNoz: there is
+no SigNoz VM and no OpenTelemetry Collector on Azure builds (`signoz_enabled`). See
+`docs/cluster-ops-design.md`, "The management VM".
 
 **What it holds.** A system-assigned identity with **Key Vault Secrets User** on the vault,
 and it is the only principal with that role. At boot `tak-cluster-key.service` fetches

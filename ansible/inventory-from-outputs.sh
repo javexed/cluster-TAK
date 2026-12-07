@@ -80,7 +80,7 @@ azure)
   # which costs seconds apiece under WSL, and eight of them was a silent minute. Arrays
   # are joined with commas, so each output is one value. A missing array becomes [] rather
   # than null, which join() would refuse - and that refusal would read as "no deployment".
-  FIELDS="name, join(',', properties.outputs.hostNames.value || \`[]\`), join(',', properties.outputs.hostPrivateAddresses.value || \`[]\`), properties.outputs.postgresFqdn.value, properties.outputs.pgNetworkModeUsed.value, properties.outputs.pgPrivateEndpointIp.value, properties.outputs.certStorageAccount.value, properties.outputs.filePrivateEndpointIp.value, properties.outputs.dockerPoolBase.value"
+  FIELDS="name, join(',', properties.outputs.hostNames.value || \`[]\`), join(',', properties.outputs.hostPrivateAddresses.value || \`[]\`), properties.outputs.postgresFqdn.value, properties.outputs.pgNetworkModeUsed.value, properties.outputs.pgPrivateEndpointIp.value, properties.outputs.certStorageAccount.value, properties.outputs.filePrivateEndpointIp.value, properties.outputs.dockerPoolBase.value, properties.outputs.coordinatorName.value, properties.outputs.coordinatorPrivateAddress.value"
   read_outputs() {
     # az prints a list as one item per LINE in tsv. Tabs are turned into line breaks too,
     # so a tab-separated row reads the same way. mapfile keeps empty lines, so an empty
@@ -89,7 +89,7 @@ azure)
     mapfile -t v < <(tsv | tr '\t' '\n')
     DEPLOYMENT="${v[0]:-}" HOSTS_CSV="${v[1]:-}" ADDRS_CSV="${v[2]:-}" PG_HOST="${v[3]:-}"
     PG_MODE="${v[4]:-}" PG_PE_IP="${v[5]:-}" ACCOUNT="${v[6]:-}" FILE_PE_IP="${v[7]:-}"
-    DOCKER_POOL="${v[8]:-}"
+    DOCKER_POOL="${v[8]:-}" COORD_NAME="${v[9]:-}" COORD_ADDR="${v[10]:-}"
   }
   read_outputs < <(az deployment group list -g "$RG" \
     --query "sort_by([?starts_with(name,'tak-') && properties.provisioningState=='Succeeded'], &properties.timestamp)[-1].[$FIELDS]" \
@@ -152,6 +152,16 @@ azure)
     echo "    # The database is Flexible Server, which Bicep built. Nothing to configure."
     echo "    tak_db:"
     echo "      hosts: {}"
+    # A cluster's management VM is the coordinator: the console, cluster operations, Nuthatch.
+    if [[ -n "$COORD_NAME" && "$COORD_NAME" != "None" ]]; then
+      echo "    management:"
+      echo "      hosts:"
+      printf '        %s:\n' "$COORD_NAME"
+      printf '          ansible_host: %s\n' "$COORD_ADDR"
+      echo "      vars:"
+      echo "        ansible_user: $ADMIN"
+      echo "        ansible_become: true"
+    fi
   } > "$HOSTS_OUT.tmp"
 
   {
