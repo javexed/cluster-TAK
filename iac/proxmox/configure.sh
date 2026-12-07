@@ -137,6 +137,15 @@ pg_count_help() {
   note "    from the database VMs - ideally a third physical machine."
   note "3 - three database VMs, no witness. Each holds a full copy of the data."
 }
+pg_failsafe_help() {
+  note "yes - when etcd stops answering (its VMs down, or too slow: etcd needs fast disks),"
+  note "      the leader asks the other database VMs directly, and stays leader if every"
+  note "      one of them answers. TAK keeps its database. (Patroni's failsafe_mode.)"
+  note "no  - the leader steps down whenever etcd stops answering, even with every"
+  note "      database VM fine: no database until etcd is back. Patroni's default."
+}
+PG_FS_ON="yes - stay leader while every database VM answers"
+PG_FS_OFF="no - step down (Patroni's default)"
 PG_HA_ONE="one VM"
 PG_HA_PAT="Patroni HA cluster"
 PG_REPLICA_IPS=(${PG_REPLICA_IPS:-}); PG_REPLICA_VMIDS=(${PG_REPLICA_VMIDS:-}); PG_REPLICA_NODES=(${PG_REPLICA_NODES:-})
@@ -178,6 +187,10 @@ if [[ "$PG_HA" == patroni ]]; then
   fi
   ask PG_VIP "Floating address for the database (on the leader; TAK connects to it)" "${PG_VIP:-}"
   while ! valid_ip "$PG_VIP"; do note "Not an IPv4 address."; ask PG_VIP "Floating address for the database" ""; done
+  [[ "${PG_FAILSAFE:-true}" == false ]] && PG_FAILSAFE_CHOICE="$PG_FS_OFF" || PG_FAILSAFE_CHOICE="$PG_FS_ON"
+  ask_explained PG_FAILSAFE_CHOICE "Keep the database leader when etcd stops answering?" pg_failsafe_help \
+    "$PG_FS_ON" "$PG_FS_OFF"
+  [[ "$PG_FAILSAFE_CHOICE" == "$PG_FS_OFF" ]] && PG_FAILSAFE=false || PG_FAILSAFE=true
 else
   PG_COUNT=1; PG_REPLICA_IPS=(); PG_REPLICA_VMIDS=(); PG_REPLICA_NODES=()
   WITNESS_IP=""; WITNESS_VMID=""; WITNESS_NODE=""; PG_VIP=""
@@ -258,6 +271,7 @@ WITNESS_IP='$WITNESS_IP'
 WITNESS_VMID='$WITNESS_VMID'
 WITNESS_NODE='$WITNESS_NODE'
 PG_VIP='$PG_VIP'
+PG_FAILSAFE='${PG_FAILSAFE:-true}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -356,6 +370,7 @@ set_site_var tak_db_mode "$DB_MODE"
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then
   set_site_var patroni_vip_manager true
+  set_site_var patroni_failsafe_mode "${PG_FAILSAFE:-true}"
 else
   set_site_var patroni_vip_manager false
 fi
