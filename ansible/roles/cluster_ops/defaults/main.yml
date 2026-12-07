@@ -38,6 +38,16 @@ cluster_ops_operations:
       plan lists the updates waiting on every cluster VM and changes nothing. apply installs
       them one VM at a time and reboots where needed, each VM back in service before the
       next; TAK members' clients reconnect to another member. With reboots, about an hour.
+  - id: db-maintenance
+    label: Database maintenance
+    playbook: cluster-db-maintenance.yml
+    vars:
+      db_maintenance_mode: {type: enum, values: [report, vacuum, reindex]}
+    confirm: >-
+      Once, on the database leader, while TAK keeps running. report lists sizes, dead rows and
+      replication, and changes nothing. vacuum runs VACUUM (ANALYZE): dead rows become reusable
+      and the statistics fresh (worth it after a failover). reindex rebuilds every index beside
+      the old one; it needs the database's size free on the leader's disk.
 
 # Users and groups: only where the members' user files hold them (cluster_user_store: file).
 # A password is never asked for: add and password make one, and the run offers it as a file.
@@ -87,6 +97,7 @@ cluster_ops_files:
   - tasks/os_patch_apply.yml
   - tasks/os_patch_vm.yml
   - tasks/os_patch_cluster_whole.yml
+  - cluster-db-maintenance.yml
   - cluster-user.yml
   - cluster-user-add.yml
   - cluster-user-groups.yml
