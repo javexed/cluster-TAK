@@ -154,7 +154,7 @@
     # What pg_rewind needs, without superuser.
     - name: Rewind role's functions
       community.postgresql.postgresql_privs:
-        db: postgres
+        login_db: postgres
         type: function
         privs: EXECUTE
         roles: "{{ patroni_rewind_user }}"

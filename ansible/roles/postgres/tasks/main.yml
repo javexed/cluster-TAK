@@ -47,6 +47,7 @@
   ansible.builtin.command: "findmnt -n -o SOURCE --target {{ postgres_data_dir }}"
   register: pg_mount
   changed_when: false
+  check_mode: false    # only reads: a dry run needs the answer too
   when: not local_database | bool
 
 # A failure, not a warning: a full database on the OS disk takes the machine down with
@@ -57,6 +58,7 @@
   ansible.builtin.command: findmnt -n -o SOURCE --target /
   register: root_mount
   changed_when: false
+  check_mode: false    # only reads: a dry run needs the answer too
   when: not local_database | bool
 
 - name: Fail if the database is on the OS disk

@@ -98,7 +98,7 @@
     pg_leader_ip: "{{ hostvars[groups['tak_db'][0]].patroni_leader | default('') if (groups['tak_db'] | default([])) else '' }}"
   community.postgresql.postgresql_ext:
     name: "{{ item }}"
-    db: "{{ pg_db }}"
+    login_db: "{{ pg_db }}"
     state: present
   loop: [ postgis, pgcrypto ]
   when:
