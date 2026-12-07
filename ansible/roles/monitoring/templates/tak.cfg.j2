@@ -62,6 +62,12 @@ define command {
     command_name  local_http_code
     command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -e $ARG3$
 }
+# A text on such a page. checkd fills in $ARGn$ and then splits the line into words, so a text
+# with spaces or double quotes in it is given in single quotes.
+define command {
+    command_name  local_http_text
+    command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -s $ARG3$
+}
 define command {
     command_name  security_updates
     command_line  /usr/local/lib/checkd-agent/check_security_updates
@@ -117,6 +123,12 @@ define hostgroup {
     hostgroup_name  database
     alias           Database cluster
 }
+{% if groups['tak_lb'] | default([]) %}
+define hostgroup {
+    hostgroup_name  loadbalancer
+    alias           Load balancers
+}
+{% endif %}
 define hostgroup {
     hostgroup_name  other
     alias           Other VMs of this deployment
@@ -154,6 +166,30 @@ define service {
     service_description  Guard Dog health
     check_command        local_http_code!8080!/health!200
 }
+{% if cluster_mode | default(false) | bool %}
+{# A cluster member: Guard Dog's cluster watch (infra-TAK, every 20 s) writes what it found
+   to /cluster. Each of these is one reason /health answers 503, or one it does not cover. #}
+{% for name, text in [
+     ['Cluster quorum', '"quorum_ok": true'],
+     ['Cluster every NATS server', '"members": ' ~ (groups['tak_hosts'] | length) ~ ', "reachable": ' ~ (groups['tak_hosts'] | length)],
+     ['Cluster NATS link', '"nats_link_ok": true'],
+     ['Cluster Ignite grid', '"grid_ok": true'],
+     ['Cluster users agree', '"users_ok": true'],
+     ['Cluster subscriptions', '"subscriptions_ok": true']] %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  {{ name }}
+    check_command        local_http_text!8080!/cluster!'{{ text }}'
+}
+{% endfor %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  Guard Dog cluster watch
+    check_command        unit!takclusterguard.timer
+}
+{% endif %}
 {% endfor %}
 
 # --- the database cluster --------------------------------------------------------
@@ -204,8 +240,43 @@ define service {
 }
 {% endif %}
 
-# --- other VMs with an agent (load balancers, ...) ---------------------------------
-{% for h in monitoring_agent_hosts if h not in (groups['tak_hosts'] | default([])) + (groups['tak_db'] | default([])) %}
+# --- load balancers (tak_lb): HAProxy in front of the TAK hosts, keepalived the address --
+{% for h in groups['tak_lb'] | default([]) %}
+define host {
+    use         machine
+    host_name   {{ h }}
+    address     {{ hostvars[h].ansible_host }}
+    hostgroups  loadbalancer
+}
+{% for u in ['haproxy', 'keepalived'] %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  {{ u }}
+    check_command        unit!{{ u }}
+}
+{% endfor %}
+{% endfor %}
+{% if groups['tak_lb'] | default([]) and hostvars[groups['tak_lb'][0]].tak_lb_vip is defined %}
+define host {
+    use         machine
+    host_name   tak-address
+    alias       The floating TAK address (keepalived)
+    address     {{ hostvars[groups['tak_lb'][0]].tak_lb_vip }}
+    hostgroups  loadbalancer
+}
+{% for port, what in [[8089, 'CoT'], [8443, 'API'], [8446, 'Enrolment']] %}
+define service {
+    use                  check
+    host_name            tak-address
+    service_description  {{ what }} ({{ port }})
+    check_command        tcp!{{ port }}
+}
+{% endfor %}
+{% endif %}
+
+# --- other VMs with an agent ---------------------------------------------------------
+{% for h in monitoring_agent_hosts if h not in (groups['tak_hosts'] | default([])) + (groups['tak_db'] | default([])) + (groups['tak_lb'] | default([])) %}
 define host {
     use         machine
     host_name   {{ h }}

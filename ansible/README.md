@@ -133,6 +133,15 @@ certificates do not expire, and the CA key is deleted once they are made.
 | each VM, hourly | Security updates | an update from `-security` is waiting (WARNING) |
 | each VM, hourly | Reboot waiting | `/run/reboot-required` is there (WARNING) |
 | TAK host, its agent | Guard Dog health | `/health` is not 200 |
+| cluster member, its agent | Cluster quorum, NATS link, Ignite grid, users agree, subscriptions | that field of Guard Dog's `/cluster` is not `true` |
+| cluster member, its agent | Cluster every NATS server | it does not reach every member's NATS server |
+| cluster member, its agent | Guard Dog cluster watch | `takclusterguard.timer` is not active |
+| load balancer (`tak_lb`), its agent | haproxy, keepalived | the unit is not active |
+| witness, from outside | `tak-address` (`tak_lb_vip`): CoT, API, enrolment ports | not answering |
+
+The cluster checks need `cluster_mode: true` and infra-TAK's Guard Dog cluster watch on the
+members. Every host is pinged from the witness: the role puts checkd's group inside
+`net.ipv4.ping_group_range` (some images allow no group, and every host then shows DOWN).
 
 Automatic OS upgrades are off (`roles/os_updates`), so these two warnings are how a patch
 run comes due. A check whose agent is down shows UNKNOWN.

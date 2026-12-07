@@ -25,6 +25,31 @@
     create_home: false
     shell: /usr/sbin/nologin
 
+# checkd:ping uses Linux's ICMP sockets, which need no root but do need the process's group
+# inside net.ipv4.ping_group_range. Some images ship it as "1 0" (no group), and every host
+# then shows DOWN. Widen the range to take in checkd's group; never narrow it.
+- name: checkd's group
+  ansible.builtin.getent:
+    database: group
+    key: checkd
+
+- name: The groups that may ping now
+  ansible.builtin.command: sysctl -n net.ipv4.ping_group_range
+  register: ping_range
+  changed_when: false
+
+- name: checkd's group may ping
+  vars:
+    gid: "{{ ansible_facts.getent_group.checkd[1] | int }}"
+    lo: "{{ ping_range.stdout.split()[0] | int }}"
+    hi: "{{ ping_range.stdout.split()[1] | int }}"
+    empty: "{{ lo | int > hi | int }}"
+  ansible.posix.sysctl:
+    name: net.ipv4.ping_group_range
+    value: "{{ gid if empty | bool else [lo | int, gid | int] | min }} {{ gid if empty | bool else [hi | int, gid | int] | max }}"
+    sysctl_file: /etc/sysctl.d/60-checkd-ping.conf
+  when: empty | bool or not (lo | int <= gid | int <= hi | int)
+
 - name: checkd's config directories
   ansible.builtin.file:
     path: "{{ item }}"
