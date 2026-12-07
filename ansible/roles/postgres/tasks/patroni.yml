@@ -244,6 +244,16 @@
     ((dcs_config.stdout | from_yaml).synchronous_node_count | default(1) | int)
     != (patroni_synchronous_node_count | int)
 
+- name: failsafe_mode for the cluster
+  ansible.builtin.command:
+    argv: [patronictl, -c, /etc/patroni/config.yml, edit-config, --force,
+           -s, "failsafe_mode={{ patroni_failsafe_mode | bool | lower }}"]
+  become_user: postgres
+  run_once: true
+  when: >-
+    ((dcs_config.stdout | from_yaml).failsafe_mode | default(false) | bool)
+    != (patroni_failsafe_mode | bool)
+
 - name: Restart members whose settings need it, standbys first
   ansible.builtin.include_tasks: patroni_rolling_restart.yml
 

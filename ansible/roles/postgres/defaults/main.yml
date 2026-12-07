@@ -43,6 +43,13 @@ patroni_synchronous_mode: true
 # standby together leaves no member that is sure to have every commit, and Patroni promotes
 # none. With 2 (four or more database members), any two can be lost together.
 patroni_synchronous_node_count: 1
+# When etcd stops answering, the leader asks every other Patroni member over its REST API
+# instead of demoting itself, and stays leader if all of them answer (Patroni's
+# failsafe_mode). Without it a slow or unreachable etcd takes the database down although
+# every database VM is fine (measured: storage stalls made etcd miss its deadlines on every
+# member, and the leader demoted itself: 40 s with no database). It does not cover a
+# member lost at the same time: then the leader demotes as before.
+patroni_failsafe_mode: true
 etcd_client_port: 2379
 etcd_peer_port: 2380
 # Hold pg_host (pg_address in tofu) on the leader with vip-manager. Dormant: a Patroni
