@@ -1,0 +1,25 @@
+---
+# Stop TAK on every cluster member (the first half of tasks/cluster_ordered_restart.yml).
+# Included by a play on tak_hosts after tasks/cluster_member_check.yml: Guard Dog's alerts are
+# held for 20 minutes, and each member's components stop with Guard Dog's gd_cluster_stop (only
+# TAK's own JVMs, never the member's Ignite server). Guard Dog leaves a stopped member alone.
+- name: Hold Guard Dog's alerts for the restart
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 20 cluster ordered restart
+  args:
+    removes: /opt/tak-guarddog/gd-quiet.sh
+  changed_when: true
+
+- name: Stop this member's TAK components
+  # No set -e: Guard Dog's functions end && lists with commands that may fail (pkill finding
+  # nothing). The check after them is what decides.
+  ansible.builtin.shell: |
+    source /opt/tak-guarddog/_gd-tak-lib.sh || exit 1
+    systemctl stop tak-cluster-start.service
+    gd_cluster_stop {{ cluster_member.components | join(' ') }}
+    for c in {{ cluster_member.components | join(' ') }}; do
+      p=$(gd_tak_component_pattern "$c")
+      if [ -n "$p" ] && pgrep -u tak -f "$p" >/dev/null; then echo "still running: $c"; exit 1; fi
+    done
+  args:
+    executable: /bin/bash
+  changed_when: true

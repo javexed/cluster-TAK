@@ -1,0 +1,54 @@
+---
+# Find TAK's database leader, for the operations that work on the database: the database VM
+# whose Patroni answers 200 on /primary; with one database VM and no Patroni, that VM. It is
+# added to the group db_leader. Anything but exactly one leader refuses; so does a managed
+# database (no tak_db hosts): its own tools do this. Patroni is asked whatever pg_ha says: a
+# wrong answer here would run the work on a standby. The plays that use db_leader check again
+# that it is not in recovery before they change anything (tasks/db_not_standby.yml).
+- name: A database this repo built
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Database VMs in the inventory
+      ansible.builtin.assert:
+        that: groups['tak_db'] | default([]) | length > 0
+        fail_msg: No tak_db hosts - a managed database. Use its own maintenance tools.
+        quiet: true
+
+- name: Find the database leader
+  hosts: tak_db
+  gather_facts: false
+  become: true
+  tasks:
+    # Asked whatever pg_ha says: a wrong answer here would run the work on a standby.
+    - name: Patroni's answer on /primary (200 on the leader only; none without Patroni)
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_restapi_port | default(8008) }}/primary"
+        status_code: [200, 503]
+        timeout: 5
+      register: primary
+      failed_when: false
+
+    - name: The leader
+      vars:
+        answered: "{{ ansible_play_hosts | map('extract', hostvars, 'primary') | selectattr('status', 'in', [200, 503]) | list }}"
+      ansible.builtin.set_fact:
+        db_leaders: >-
+          {{ ansible_play_hosts | map('extract', hostvars) | selectattr('primary.status', 'eq', 200)
+             | map(attribute='inventory_hostname') | list
+             if answered | length > 0 or ansible_play_hosts | length > 1 else ansible_play_hosts }}
+      run_once: true
+
+    - name: Exactly one leader
+      ansible.builtin.assert:
+        that: db_leaders | length == 1
+        fail_msg: "Leaders found: {{ db_leaders | join(', ') or 'none' }}. Not now: the database cluster is not settled."
+        quiet: true
+      run_once: true
+
+    - name: Remember it
+      ansible.builtin.add_host:
+        name: "{{ db_leaders[0] }}"
+        groups: db_leader
+      run_once: true
+      changed_when: false

@@ -1,0 +1,60 @@
+---
+# Start TAK on every cluster member in TAK's order (the second half of
+# tasks/cluster_ordered_restart.yml): with cluster_user_store 'file' every secondary first gets
+# the primary's user file; the primary starts (config first) and its API port answers; then the
+# secondaries together; then every member's Guard Dog /health says healthy, and the alerts
+# held by tasks/cluster_stop.yml are released.
+- name: The primary's user file, for the secondaries
+  ansible.builtin.slurp:
+    src: /opt/tak/UserAuthenticationFile.xml
+  register: primary_user_file
+  run_once: true
+  delegate_to: "{{ groups['tak_primary'][0] }}"
+  when: cluster_user_store | default('file') == 'file'
+
+- name: Secondaries take the primary's user file before messaging starts
+  ansible.builtin.copy:
+    content: "{{ primary_user_file.content | b64decode }}"
+    dest: /opt/tak/UserAuthenticationFile.xml
+    owner: tak
+    group: tak
+    mode: '0664'
+  when:
+    - cluster_user_store | default('file') == 'file'
+    - inventory_hostname not in groups['tak_primary']
+
+- name: Start the primary (config first, then its other components)
+  ansible.builtin.systemd_service:
+    name: tak-cluster-start.service
+    state: started
+    no_block: true
+  when: inventory_hostname in groups['tak_primary']
+
+- name: Wait for the primary's API port
+  ansible.builtin.wait_for:
+    port: 8443
+    timeout: 900
+  when: inventory_hostname in groups['tak_primary']
+
+- name: Start the secondaries
+  ansible.builtin.systemd_service:
+    name: tak-cluster-start.service
+    state: started
+    no_block: true
+  when: inventory_hostname not in groups['tak_primary']
+
+- name: Wait until Guard Dog reports this member healthy
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+    return_content: true
+    status_code: [200, 503]
+  register: member_health
+  until: member_health.json.healthy | default(false)
+  retries: 60
+  delay: 10
+
+- name: Release Guard Dog's alerts
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
+  args:
+    removes: /opt/tak-guarddog/gd-quiet.sh
+  changed_when: true

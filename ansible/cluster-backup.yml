@@ -1,0 +1,241 @@
+---
+# Cluster operation 9a: back up the TAK cluster while it runs.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-backup.yml
+#
+# One file, cluster-backup.tar, in the run's directory (artifact_dir; infratak-cluster-op sets it,
+# by hand ./out/backup-<UTC time>), offered by the console as the run's download:
+#   manifest.json        when, the cluster, each member's role, components and TAK version, the
+#                        database's leader, size and PostgreSQL version, and every file's sha256
+#   cot.pgdump           pg_dump -Fc of TAK's database, on the leader (as infra-TAK's snapshot:
+#                        tables locked for at most 120 s, then it gives up rather than wait)
+#   members/<host>.tar   each member's CoreConfig.xml, TAKIgniteConfig.xml,
+#                        UserAuthenticationFile.xml and certs/files/ (the CA and every key)
+# The tar holds the cluster's private keys: the run's directory is the runner's and the console's
+# group's only, and a copy kept off the management VM must be kept as carefully.
+# The newest cluster_backup_keep (3) backups stay on the management VM; older ones are removed.
+# cluster-restore.yml puts one back.
+- name: Where the backup goes
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: The run's directory and a private staging directory in it
+      ansible.builtin.set_fact:
+        backup_out: "{{ artifact_dir | default(playbook_dir ~ '/out/backup-' ~ lookup('ansible.builtin.pipe', 'date -u +%Y%m%dT%H%M%SZ')) }}"
+
+    - name: Staging a failed run left (a dump and keys)
+      ansible.builtin.find:
+        paths: "{{ backup_out | dirname }}"
+        patterns: staging
+        file_type: directory
+        recurse: true
+        depth: 2
+      register: stale_staging
+
+    - name: Remove it
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ stale_staging.files | map(attribute='path') | list }}"
+
+    - name: Staging, readable by the runner alone
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0700'
+      loop: ["{{ backup_out }}/staging", "{{ backup_out }}/staging/members"]
+
+- name: The database leader
+  ansible.builtin.import_playbook: cluster-db-leader.yml
+
+- name: Dump TAK's database on the leader
+  hosts: db_leader
+  gather_facts: false
+  become: true
+  vars:
+    db: "{{ pg_db | default('cot') }}"
+    out: "{{ hostvars['localhost'].backup_out }}"
+    dump: /var/tmp/cluster-backup-{{ out | basename }}.pgdump
+  tasks:
+    - name: Not a standby
+      ansible.builtin.include_tasks: tasks/db_not_standby.yml
+      args:
+        apply: {become_user: postgres}
+
+    - name: The database's size and PostgreSQL's version
+      ansible.builtin.command: >-
+        psql -XAt -F ' ' -d {{ db }} -c "SELECT pg_database_size(current_database()), current_setting('server_version')"
+      become_user: postgres
+      register: db_info
+      changed_when: false
+
+    - name: Room for the dump here (twice the database's size)
+      ansible.builtin.shell: |
+        set -o pipefail
+        [ "$(df -B1 --output=avail {{ dump | dirname }} | tail -1)" -gt {{ db_info.stdout.split()[0] | int * 2 }} ]
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: And on the management VM
+      ansible.builtin.shell: |
+        set -o pipefail
+        [ "$(df -B1 --output=avail {{ out }} | tail -1)" -gt {{ db_info.stdout.split()[0] | int * 2 }} ]
+      args:
+        executable: /bin/bash
+      delegate_to: localhost
+      become: false
+      changed_when: false
+
+    - name: Dump, then fetch it to the management VM
+      block:
+        # 10 minutes plus 15 per GB, at most 6 hours: infra-TAK's window for the same dump.
+        - name: pg_dump
+          ansible.builtin.command: >-
+            pg_dump -Fc --lock-wait-timeout=120s -d {{ db }} -f {{ dump }}
+          become_user: postgres
+          timeout: "{{ [600 + (db_info.stdout.split()[0] | int) * 900 // 1073741824, 21600] | min }}"
+          changed_when: true
+
+        - name: pg_restore can read it
+          ansible.builtin.shell: pg_restore -l {{ dump }} > /dev/null
+          become_user: postgres
+          changed_when: false
+
+        # Fetched as the SSH user: a fetch with become reads the whole file into memory.
+        - name: Readable by the SSH user alone
+          ansible.builtin.file:
+            path: "{{ dump }}"
+            owner: "{{ ansible_user }}"
+            mode: '0600'
+
+        - name: Fetch the dump
+          ansible.builtin.fetch:
+            src: "{{ dump }}"
+            dest: "{{ out }}/staging/cot.pgdump"
+            flat: true
+          become: false
+      always:
+        - name: No dump left on the leader
+          ansible.builtin.file:
+            path: "{{ dump }}"
+            state: absent
+
+- name: Each member's configuration, users and certificates
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    out: "{{ hostvars['localhost'].backup_out }}"
+    member_tar: /var/tmp/cluster-backup-{{ out | basename }}-{{ inventory_hostname }}.tar
+    member_files: [CoreConfig.xml, TAKIgniteConfig.xml, UserAuthenticationFile.xml, certs/files]
+  tasks:
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: TAK's version
+      ansible.builtin.shell: |
+        dpkg-query -W -f='${Version}' takserver 2>/dev/null || rpm -q --qf '%{VERSION}-%{RELEASE}' takserver
+      register: tak_version
+      changed_when: false
+
+    - name: Pack them, then fetch them to the management VM
+      block:
+        - name: Pack them
+          ansible.builtin.command:
+            argv: "{{ ['tar', '-C', '/opt/tak', '-cf', member_tar] + member_files }}"
+          changed_when: true
+
+        - name: Readable by the SSH user alone
+          ansible.builtin.file:
+            path: "{{ member_tar }}"
+            owner: "{{ ansible_user }}"
+            mode: '0600'
+
+        - name: Fetch them
+          ansible.builtin.fetch:
+            src: "{{ member_tar }}"
+            dest: "{{ out }}/staging/members/{{ inventory_hostname }}.tar"
+            flat: true
+          become: false
+      always:
+        - name: Nothing left on the member
+          ansible.builtin.file:
+            path: "{{ member_tar }}"
+            state: absent
+
+- name: One file, with its manifest
+  hosts: localhost
+  gather_facts: false
+  vars:
+    staging: "{{ backup_out }}/staging"
+    leader: "{{ groups['db_leader'][0] }}"
+    keep: "{{ cluster_backup_keep | default(3) | int }}"
+    members: >-
+      {%- set m = {} -%}
+      {%- for h in groups['tak_hosts'] -%}
+        {%- set _ = m.update({h: {'role': hostvars[h].cluster_member.role,
+                                  'components': hostvars[h].cluster_member.components,
+                                  'tak_version': hostvars[h].tak_version.stdout}}) -%}
+      {%- endfor -%}
+      {{ m }}
+  tasks:
+    - name: The staged files' sha256
+      ansible.builtin.command: find . -type f -exec sha256sum {} +
+      args:
+        chdir: "{{ staging }}"
+      register: staged
+      changed_when: false
+
+    - name: The manifest
+      ansible.builtin.copy:
+        dest: "{{ staging }}/manifest.json"
+        mode: '0600'
+        content: >-
+          {{ {
+            'version': 1,
+            'backup': backup_out | basename,
+            'created': lookup('ansible.builtin.pipe', 'date -u +%Y-%m-%dT%H:%M:%SZ'),
+            'members': members,
+            'database': {'leader': leader, 'name': hostvars[leader].pg_db | default('cot'),
+                         'size': hostvars[leader].db_info.stdout.split()[0] | int,
+                         'postgresql': hostvars[leader].db_info.stdout.split()[1]},
+            'files': dict(staged.stdout_lines | map('split') | map('reverse')
+                          | map('map', 'regex_replace', '^[.]/', '') | map('list')),
+          } | to_nice_json(indent=2) }}
+
+    - name: One tar (cot.pgdump is compressed already)
+      ansible.builtin.command:
+        argv: [tar, -C, "{{ staging }}", -cf, "{{ backup_out }}/cluster-backup.tar", manifest.json, cot.pgdump, members]
+      changed_when: true
+
+    - name: The console's group may read it (the run's directory is theirs alone)
+      ansible.builtin.file:
+        path: "{{ backup_out }}/cluster-backup.tar"
+        mode: '0640'
+
+    - name: No staging left
+      ansible.builtin.file:
+        path: "{{ staging }}"
+        state: absent
+
+    - name: The backups kept here
+      ansible.builtin.find:
+        paths: "{{ backup_out | dirname }}"
+        patterns: cluster-backup.tar
+        recurse: true
+        depth: 2
+      register: kept
+
+    - name: Only the newest {{ keep }}
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ (kept.files | sort(attribute='mtime', reverse=true) | map(attribute='path') | list)[keep | int:] }}"
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: >-
+          Backup {{ backup_out | basename }}: {{ groups['tak_hosts'] | length }} members and the
+          database ({{ (hostvars[leader].db_info.stdout.split()[0] | int / 1048576) | round(1) }} MB,
+          from {{ leader }}) in cluster-backup.tar.
