@@ -196,6 +196,15 @@ else
   WITNESS_IP=""; WITNESS_VMID=""; WITNESS_NODE=""; PG_VIP=""
 fi
 
+# A cluster (cluster_mode in 90-site.yml) runs its operations on the witness, with the
+# infra-TAK console's Cluster operations page there (ansible/cluster-ops.yml).
+CONSOLE_ALLOW_YAML=""
+if [[ -n "$WITNESS_IP" && "$(site_var cluster_mode)" == true ]]; then
+  note "The witness is also the cluster's management VM: cluster operations and infra-TAK's"
+  note "console for them run there."
+  ask_console_access "$(network_of "$GATEWAY" "$NETMASK")"
+fi
+
 say "3. Access"
 ask ADMIN_USER "Admin username on both VMs" "${ADMIN_USER:-takadmin}"
 ask SSH_KEY_FILE "Path to the admin SSH public key" "${SSH_KEY_FILE:-$HOME/.ssh/id_ed25519.pub}"
@@ -272,6 +281,7 @@ WITNESS_VMID='$WITNESS_VMID'
 WITNESS_NODE='$WITNESS_NODE'
 PG_VIP='$PG_VIP'
 PG_FAILSAFE='${PG_FAILSAFE:-true}'
+CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -367,6 +377,7 @@ else
   set_site_var infratak_block_ip_echo false
 fi
 set_site_var tak_db_mode "$DB_MODE"
+[[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then
   set_site_var patroni_vip_manager true

@@ -31,6 +31,48 @@
         name: infratak
       when: cluster_ops_console | default(true) | bool
 
+    # infra-TAK's start.sh opens the console's port to every address. configure.sh asks who
+    # may reach it on a management VM: cluster_ops_console_allow_from, a list of CIDRs; empty
+    # keeps start.sh's rule.
+    - name: The console's rules now
+      ansible.builtin.command: ufw status
+      register: console_ufw
+      changed_when: false
+      when: cluster_ops_console | default(true) | bool
+
+    # ufw shows a /32 as the bare address.
+    - name: Networks no longer listed lose access
+      community.general.ufw:
+        rule: allow
+        src: "{{ item }}"
+        port: "{{ console_port | string }}"
+        proto: tcp
+        delete: true
+      loop: >-
+        {{ console_ufw.stdout_lines
+           | select('search', '# infra-TAK console [(]cluster operations[)]')
+           | map('split') | map(attribute=2)
+           | difference(cluster_ops_console_allow_from | default([]) | map('regex_replace', '/32$', '') | list) }}
+      when: cluster_ops_console | default(true) | bool
+
+    - name: The console only from the management network(s)
+      community.general.ufw:
+        rule: allow
+        src: "{{ item }}"
+        port: "{{ console_port | string }}"
+        proto: tcp
+        comment: infra-TAK console (cluster operations)
+      loop: "{{ cluster_ops_console_allow_from | default([]) }}"
+      when: cluster_ops_console | default(true) | bool
+
+    - name: From anywhere (start.sh's rule) only when no network is given
+      community.general.ufw:
+        rule: allow
+        port: "{{ console_port | string }}"
+        proto: tcp
+        delete: "{{ cluster_ops_console_allow_from | default([]) | length > 0 }}"
+      when: cluster_ops_console | default(true) | bool
+
     - name: Install the runner
       ansible.builtin.include_role:
         name: cluster_ops

@@ -761,6 +761,17 @@ ask_explained BLOB_CHOICE "Create the blob private endpoint as well?" blob_help 
 ENABLE_BLOB="false"
 [[ "$BLOB_CHOICE" == yes* ]] && ENABLE_BLOB="true"
 
+# A cluster runs its operations on the coordinator, with the infra-TAK console's Cluster
+# operations page there (ansible/cluster-ops.yml). The default is the management prefix the
+# NSG rules use (mgmtSourcePrefix below).
+CONSOLE_ALLOW_YAML=""
+if [[ "$CLUSTER_MODE" == true ]]; then
+  say "6c. Cluster operations"
+  note "The coordinator is the cluster's management VM: cluster operations and infra-TAK's"
+  note "console for them run there."
+  ask_console_access "10.0.0.0/8"
+fi
+
 say "7. Host"
 
 vm_size_help() {
@@ -946,6 +957,7 @@ SSH_KEY_FILE='$SSH_KEY_FILE'
 DOCKER_POOL='$DOCKER_POOL'
 EGRESS_CHOICE='${EGRESS_CHOICE:-}'
 ONPREM_NEXTHOP='${ONPREM_NEXTHOP:-}'
+CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -1069,6 +1081,7 @@ chmod 600 "$STATE"
 } > "$OUT"
 
 say "Wrote $OUT"
+[[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 # Whatever preflight found: a standalone binary, or az's own managed copy.
 read -r -a BICEP_CMD <<<"$(bicep_cmd)" || true
 if (( ${#BICEP_CMD[@]} )); then
