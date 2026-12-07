@@ -3,5 +3,6 @@
   'cluster': cluster_ops_cluster_name,
   'inventory': cluster_ops_dir ~ '/inventory.yml',
   'playbook_dir': cluster_ops_dir,
-  'operations': cluster_ops_operations,
+  'operations': cluster_ops_operations
+                + (cluster_ops_user_operations if cluster_user_store | default('file') == 'file' else []),
 } | to_nice_json(indent=2) }}

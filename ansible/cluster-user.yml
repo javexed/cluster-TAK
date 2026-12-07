@@ -1,0 +1,182 @@
+---
+# Cluster operation 4: TAK users and groups, when the cluster keeps them in the members'
+# UserAuthenticationFile.xml (cluster_user_store: file). With a directory (LDAP / Authentik)
+# users are the directory's, and this refuses.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-user-add.yml -e username=alice -e user_groups=ops,blue -e role=user
+#   ansible-playbook ... cluster-user-groups.yml   -e username=alice -e user_groups=ops
+#   ansible-playbook ... cluster-user-password.yml -e username=alice
+#   ansible-playbook ... cluster-user-delete.yml   -e username=alice
+#
+# Those four set user_action and import this. TAK's UserManager.jar runs once, on the primary;
+# the running cluster carries the change to every member's file within seconds (lab,
+# 2026-12-07). A member that is not running misses it, so every member must be healthy first,
+# and afterwards every member's file must equal the primary's.
+#
+# A password is never given: add and password make one, and it is the run's file
+# (artifact_dir/<username>.txt; infratak-cluster-op sets artifact_dir, by hand ./out). A
+# request's values are kept and listed, a password must not be. Each member then signs the
+# user in with it (TAK's OAuth password grant on 8446).
+#
+# admin and webadmin are refused (cluster_users_protected): infra-TAK sets webadmin's password.
+# A partial usermod keeps what it is not given: groups keep the password and role, and a new
+# password keeps the groups and role.
+- name: TAK users and groups on every cluster member
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    artifact_dir: "{{ playbook_dir }}/out"
+    user_file: /opt/tak/UserAuthenticationFile.xml
+    users_protected: "{{ cluster_users_protected | default(['admin', 'webadmin']) }}"
+    needs_groups: "{{ user_action in ['add', 'groups'] }}"
+    needs_password: "{{ user_action in ['add', 'password'] }}"
+    group_list: "{{ (user_groups | default('') | string).split(',') | select | list }}"
+  tasks:
+    - name: Users are kept in the members' files on this cluster
+      ansible.builtin.assert:
+        that: cluster_user_store | default('file') == 'file'
+        fail_msg: >-
+          cluster_user_store is {{ cluster_user_store }}: users are the directory's. Change them there.
+        quiet: true
+      run_once: true
+
+    - name: What to do, to whom
+      ansible.builtin.assert:
+        that:
+          - user_action | default('') in ['add', 'groups', 'password', 'delete']
+          - username is defined and username is match('^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$')
+          - username not in users_protected
+          - not needs_groups | bool or user_groups | default('') | string is match('^[A-Za-z0-9_.-]{1,64}(,[A-Za-z0-9_.-]{1,64}){0,15}$')
+          - user_action != 'add' or role | default('') in ['user', 'admin']
+        fail_msg: >-
+          Give -e username=<letters, digits, . _ @ ->, not {{ users_protected | join(' or ') }};
+          for add and groups -e user_groups=<group>[,<group>...]; for add -e role=user|admin.
+        quiet: true
+      run_once: true
+
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: Every member is healthy (one that is not would miss the change)
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+        status_code: 200
+      changed_when: false
+
+    - name: The primary's users
+      ansible.builtin.slurp:
+        src: "{{ user_file }}"
+      register: users_before
+      run_once: true
+      delegate_to: "{{ groups['tak_primary'][0] }}"
+
+    - name: The user exists for groups, password and delete, and not yet for add
+      vars:
+        exists: "{{ (users_before.content | b64decode) is search('identifier=\"' ~ (username | regex_escape) ~ '\"') }}"
+      ansible.builtin.assert:
+        that: (exists | bool) == (user_action != 'add')
+        fail_msg: "{{ username }} {{ 'already exists' if exists | bool else 'is not a user' }}."
+        quiet: true
+      run_once: true
+
+    # 24 random letters and digits, then one of each kind TAK's rule asks for (15 or more
+    # characters, an upper and a lower case letter, a digit, one of its special characters).
+    - name: A new password
+      ansible.builtin.set_fact:
+        new_password: "{{ lookup('ansible.builtin.password', '/dev/null', length=24, chars=['ascii_letters', 'digits']) }}Kq7-"
+      no_log: true
+      run_once: true
+      when: needs_password | bool
+
+    - name: TAK's UserManager, on the primary
+      ansible.builtin.command:
+        argv: >-
+          {{ ['java', '-jar', 'utils/UserManager.jar', 'usermod']
+             + (['-D'] if user_action == 'delete' else [])
+             + (['-A'] if user_action == 'add' and role == 'admin' else [])
+             + (['-g'] | product(group_list) | flatten if needs_groups | bool else [])
+             + (['-p', new_password] if needs_password | bool else [])
+             + [username] }}
+        chdir: /opt/tak
+      become_user: tak
+      register: usermod
+      no_log: "{{ needs_password | bool }}"
+      changed_when: true
+      when: inventory_hostname in groups['tak_primary']
+
+    # As soon as it is set: a run that fails after this still hands over what the user now has.
+    - name: The password, for whoever asked
+      ansible.builtin.copy:
+        content: |
+          TAK user: {{ username }}
+          Password: {{ new_password }}
+        dest: "{{ artifact_dir }}/{{ username }}.txt"
+        mode: '0640'
+      delegate_to: localhost
+      become: false
+      run_once: true
+      no_log: true
+      when: needs_password | bool
+
+    - name: The primary's file now
+      ansible.builtin.stat:
+        path: "{{ user_file }}"
+        checksum_algorithm: sha256
+      register: primary_file
+      run_once: true
+      delegate_to: "{{ groups['tak_primary'][0] }}"
+
+    - name: Every member's file equals the primary's
+      ansible.builtin.stat:
+        path: "{{ user_file }}"
+        checksum_algorithm: sha256
+      register: member_file
+      until: member_file.stat.checksum == primary_file.stat.checksum
+      retries: 12
+      delay: 5
+      failed_when: member_file.stat.checksum != primary_file.stat.checksum
+
+    - name: The primary's users after
+      ansible.builtin.slurp:
+        src: "{{ user_file }}"
+      register: users_after
+      run_once: true
+      delegate_to: "{{ groups['tak_primary'][0] }}"
+
+    - name: The user is there, with these groups, or gone
+      vars:
+        text: "{{ users_after.content | b64decode }}"
+        entry: "{{ text | regex_search('(?s)<User identifier=\"' ~ (username | regex_escape) ~ '\".*?</User>') | default('', true) }}"
+      ansible.builtin.assert:
+        that: >-
+          {{ (entry == '') if user_action == 'delete' else
+             (entry != '' and (not needs_groups | bool or
+               (entry | regex_findall('<groupList>([^<]*)</groupList>') | sort) == (group_list | sort))) }}
+        fail_msg: "{{ username }} is not as asked in {{ user_file }}: {{ entry | regex_replace('password=\"[^\"]*\"', 'password=…') }}"
+        quiet: true
+      run_once: true
+
+    - name: Each member signs the user in with the new password
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8446/oauth/token
+        method: POST
+        body_format: form-urlencoded
+        body: {grant_type: password, username: "{{ username }}", password: "{{ new_password }}"}
+        validate_certs: false
+        status_code: 200
+      register: signin
+      until: signin.status == 200
+      retries: 6
+      delay: 5
+      no_log: true
+      when: needs_password | bool
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: >-
+          {{ username }}: {{ {'add': 'added', 'groups': 'groups set to ' ~ group_list | join(', '),
+          'password': 'new password', 'delete': 'deleted'}[user_action] }} on all
+          {{ ansible_play_hosts | length }} members{{ '; the password is in the file ' ~ username ~ '.txt'
+          if needs_password | bool else '' }}.
+      run_once: true

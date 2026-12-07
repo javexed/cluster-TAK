@@ -1,0 +1,6 @@
+---
+# Cluster operation 4, add: see cluster-user.yml.
+- name: TAK user, add
+  ansible.builtin.import_playbook: cluster-user.yml
+  vars:
+    user_action: add
