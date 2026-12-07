@@ -1,0 +1,29 @@
+---
+# A database VM: the monitoring login the collector uses, made on the leader (the standbys get
+# it by replication). Its password comes from the environment through psql's \getenv, never
+# on a command line.
+- name: Is this member the leader
+  ansible.builtin.command: psql -XAt -d postgres -c 'SELECT pg_is_in_recovery()'
+  become_user: postgres
+  register: otel_pg_recovery
+  changed_when: false
+
+- name: The monitoring login (pg_monitor only), with the vault's password
+  ansible.builtin.command:
+    cmd: psql -XAt -v ON_ERROR_STOP=1 -d postgres
+    stdin: |
+      \getenv pw OTEL_POSTGRES_PASSWORD
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{{ otel_postgres_user }}') THEN
+          CREATE ROLE {{ otel_postgres_user }} LOGIN;
+        END IF;
+      END $$;
+      ALTER ROLE {{ otel_postgres_user }} WITH LOGIN PASSWORD :'pw';
+      GRANT pg_monitor TO {{ otel_postgres_user }};
+  environment:
+    OTEL_POSTGRES_PASSWORD: "{{ otel_postgres_password }}"
+  become_user: postgres
+  no_log: true
+  # The password is set again on every run: the vault's is the one that counts.
+  changed_when: false
+  when: otel_pg_recovery.stdout | trim == 'f'

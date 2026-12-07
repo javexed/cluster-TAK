@@ -128,6 +128,19 @@ cluster_ops_files:
   - cluster-user-password.yml
   - cluster-user-delete.yml
 
+# The cluster's monitoring tools, each a menu entry in the console: Nuthatch on this VM (the
+# monitoring role, cluster_monitoring), SigNoz on the SigNoz VM. The console reads each one's
+# status URL from here, on this VM.
+cluster_ops_monitoring: >-
+  {{ ([{'id': 'nuthatch', 'label': 'Nuthatch',
+        'url': 'https://' ~ ansible_host ~ ':' ~ (nuthatch_port | default(7780)) ~ '/',
+        'status': 'http://' ~ checkd_http ~ '/metrics'}]
+      if cluster_monitoring | default(true) | bool else [])
+     + ([{'id': 'signoz', 'label': 'SigNoz',
+          'url': 'http://' ~ hostvars[groups['signoz'][0]].ansible_host ~ ':' ~ signoz_port ~ '/',
+          'status': 'http://' ~ hostvars[groups['signoz'][0]].ansible_host ~ ':' ~ signoz_port ~ '/api/v1/version'}]
+        if groups['signoz'] | default([]) else []) }}
+
 # The VMs the operations reach: the TAK members; for OS patches also the database VMs, the
 # witness, the load balancers, the SigNoz VM and the management VM (this one), when the
 # inventory has them.

@@ -47,8 +47,10 @@ ansible/
     guarddog/                 deploy, and disable the monitors that do not apply here
     appinsights/              optional: Application Insights Java agent
     cluster_ops/              cluster only: runner unit + operations list, management VM
-    monitoring/               the witness: checkd and nuthatch, and the agents' listener
-    monitoring_agent/         every other VM: checkd-agent, its plugins (updates, reboot waiting)
+    monitoring/               cluster only, the management VM: checkd and nuthatch, the agents' listener
+    monitoring_agent/         cluster only, every other VM: checkd-agent, its plugins (updates, reboot waiting)
+    signoz/                   cluster only, the SigNoz VM: SigNoz (Foundry, Docker Compose), its firewall
+    otel_agent/               cluster only, every VM: the OpenTelemetry Collector, sending to SigNoz
   files/                      staged binaries - see files/README.md
 ```
 

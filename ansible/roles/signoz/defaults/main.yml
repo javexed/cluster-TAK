@@ -21,7 +21,11 @@ signoz_admin_email: "admin@{{ tak_domain | default('signoz.local') }}"
 signoz_admin_name: admin
 signoz_org_name: "{{ name_prefix | default('TAK') }}"
 
-# Who may open the web interface: the console's networks (configure.sh asks), else anyone.
-signoz_allowed_from: "{{ cluster_ops_console_allow_from | default([]) }}"
+# Who may open the web interface: the console's networks (configure.sh asks), else anyone;
+# and always the management VM, whose console shows SigNoz's status.
+signoz_allowed_from: >-
+  {{ (cluster_ops_console_allow_from | default([]))
+     + ((groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list)
+        if cluster_ops_console_allow_from | default([]) else []) }}
 # Who may send telemetry: every other VM of the cluster.
 signoz_ingest_from: "{{ groups['all'] | reject('in', groups['signoz']) | map('extract', hostvars, 'ansible_host') | list }}"

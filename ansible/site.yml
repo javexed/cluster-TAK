@@ -67,6 +67,17 @@
     - role: signoz
       when: cluster_mode | bool
 
+# Every cluster VM's telemetry to SigNoz, when the build has a SigNoz VM.
+- name: OpenTelemetry collectors
+  hosts: all
+  tags: [monitoring]
+  gather_facts: true
+  roles:
+    - role: otel_agent
+      when:
+        - cluster_mode | bool
+        - groups['signoz'] | default([]) | length > 0
+
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts
   gather_facts: true

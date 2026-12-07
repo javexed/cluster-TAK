@@ -79,6 +79,19 @@ server is not authenticated, so a man in the middle on that segment is not detec
 It is fine for a lab. If this ever carries live traffic, put an enterprise PKI certificate on
 the database VM and move the client to `verify-full`.
 
+## A cluster's management VM and SigNoz VM
+
+With `cluster_mode` on, `./configure.sh` also asks for:
+
+- **the management VM** (`mgmt_ip`, `<prefix>-mgmt`; always) - the infra-TAK console with its
+  Cluster operations page, the runner that carries the operations out, and Nuthatch;
+- **a SigNoz VM** (`signoz_ip`, `<prefix>-signoz`), if "Application monitoring (SigNoz) on its
+  own VM?" is answered yes - SigNoz, which every cluster VM's OpenTelemetry Collector sends its
+  metrics and logs to. 4 vCPU, 8 GB and a 100 GB disk by default (`signoz_*`).
+
+Single and two server builds are not asked, and have neither. See
+`docs/cluster-ops-design.md`, "The management VM".
+
 ## A highly available database (Patroni)
 
 `./configure.sh` asks for one database VM or a Patroni cluster, and for a cluster how
