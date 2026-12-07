@@ -121,12 +121,119 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 4 | Users and groups | add/disable users, change groups, identically on every member's user file | new |
 | 5 | Plugins | install/remove a plugin on every member, then 1 | new |
 | 6 | TAK upgrade | stop all, upgrade packages on every member, start in order, verify | lab `run-cluster-upgrade*.sh` |
-| 7 | Rolling OS updates / reboots | one member at a time, drained at the load balancers | new |
+| 7 | OS patches | every cluster VM, one at a time, in an order that keeps the cluster serving; see [below](#operation-7-os-patches) | new |
 | 8 | Database maintenance | reindex / VACUUM once against the shared database | new |
 | 9 | Cluster backup / restore | CA, CoreConfig, user files, database together | new |
 | 10 | Add / remove a member | from lab `add-members.sh` | lab |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
 | 12 | CA / server cert rotation | new CA or certs once, distribute with truststores, ordered restart; needs a client re-enrolment plan | new, last |
+
+## Operation 7: OS patches
+
+Goal: the cluster's VMs are patched when an operator starts it from infra-TAK, and TAK users do
+not notice beyond a client reconnecting. The playbook, not the VMs' own timers, decides what is
+installed, what restarts, and when.
+
+### No automatic upgrades on cluster VMs
+
+In `cluster_mode`, every cluster VM (TAK hosts, database VMs, witness / management VM, load
+balancers):
+
+- `APT::Periodic::Unattended-Upgrade "0"`. The package lists are still refreshed daily, so what
+  is waiting stays known (below).
+- needrestart only lists (`$nrconf{restart} = 'l'`): it never restarts a service by itself,
+  including when the operation runs apt.
+
+Why: in the lab on 2026-12-05/06 one zlib update, installed by each VM's own timer, restarted
+etcd and Patroni on both database VMs, HAProxy and keepalived on a load balancer, the console,
+its broker and Docker on every TAK host, and etcd, Nuthatch and a running cluster operation on
+the witness, all within about 20 minutes and in no order. A later util-linux update re-executed
+systemd on a TAK host mid-operation.
+
+### What Nuthatch shows
+
+nuthatch's own agent (`checkd-agent`) on each cluster VM. It connects out to checkd on the
+management VM over TLS, so the VMs open no new port, and it brings each VM's disk, memory and
+load checks with it. Per VM:
+
+- **Security updates waiting:** `check_apt --only-critical` (monitoring-plugins).
+- **Reboot waiting:** `/run/reboot-required` is there.
+- **Last patch run:** the operation reports its result to checkd as a passive result, and checkd
+  raises an alert when none has come for 35 days.
+
+### The operation
+
+`os-patch`, with `mode` = `plan` or `apply`. infra-TAK shows a plan run's output before it
+offers apply.
+
+- **plan:** per VM, the upgrades waiting, which are security updates, and whether a reboot is
+  expected (a kernel is among them).
+- **apply:** only when the cluster is whole: every TAK host's Guard Dog `/health` is 200, Patroni
+  has a leader and a synchronous standby, etcd has every member, both load balancers are up. The
+  same checks run again after each VM. The first failure stops the run and leaves the VMs not
+  yet patched alone.
+- Never touched: TAK Server's own packages (operation 6 does those).
+
+One VM at a time, in this order. Each VM's step ends only when that VM serves again.
+
+| Step | VMs | How | What a user sees |
+|---|---|---|---|
+| 1 | database standbys | apt; restart what needrestart lists, or reboot; wait for Patroni streaming and etcd healthy | nothing |
+| 2 | database leader | Patroni switchover to a patched synchronous standby first, then as 1 | writes pause for seconds; TAK reconnects through the database address |
+| 3 | backup load balancer | as 1 | nothing |
+| 4 | active load balancer | as 1; HAProxy, keepalived or the VM restarted only when needed | when restarted, the address moves (lab: about 4 s, a few CoT messages); clients reconnect |
+| 5 | TAK members, the primary last | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
+| 6 | witness / management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
+
+**Two config services.** TAK's config service is the one component the other members cannot
+do without: with it on the primary only, the other members stop taking new subscriptions while
+the primary is down (lab test N10, 2026-12-01). A cluster therefore runs config on the primary
+and on one secondary (that secondary's `/etc/takguard/cluster.json` lists `config`; Guard Dog
+starts it first there, and does not wait for the primary). Then any one member, the primary
+included, can be patched and rebooted while the others serve. Measured on the lab (2026-12-06,
+four TAK hosts, `config-failover-test.sh` and `config-failover-repeat.sh` in the lab tools):
+
+| Event | CoT on existing connections | Longest delay | API calls | Back in the load balancers |
+|---|---|---|---|---|
+| primary rebooted (twice) | 14,400 and 5,760, none lost | 5.4 s, 2.9 s | 2,416 and 976, none failed | 4 min 13 s, 3 min 33 s |
+| second config's member rebooted | 5,760, none lost | 3.9 s | 976, 8 failed (below) | 3 min 39 s |
+| second config started (three times) | none lost | 0.2 s twice; once a 25 s stall, not seen again | - | - |
+
+New connections made while a member was down received messages every time, and no member's
+messaging restarted. The 8 failed API calls were sent to the rebooted member by the load
+balancer: 1 as it went down, and 7 in the 30 s after it came back, when Guard Dog's `/health`
+already said 200 (messaging serves 8089) but the API did not yet listen on 8443. Guard Dog's
+`/health` on a member now requires 8443 as well (infra-TAK review PR 6).
+
+**A member cut off the network** (the primary, three minutes, `net-cut-test.sh`). While cut
+off, the rest served without loss. After the network healed, Guard Dog's grid rejoin restarted
+the member's Ignite server while its TAK processes still ran; they came back into the grid with
+the cut-off side's state, and messaging halted on every other member (Ignite's service
+redeployment). Fixed in Guard Dog (infra-TAK review PR 6, `ea010fad`): stop the member's TAK
+first. With the fix, 10,800 CoT messages none lost and 1,816 API calls none failed. Left for
+Guard Dog:
+
+- a cut-off member stays in the load balancers about 2 min 20 s (the cluster check runs every
+  minute and needs two failures); a client sent there meanwhile is isolated;
+- after the heal its `/health` returned to 200 about a minute before its grid rejoin; it should
+  stay 503 until it is back in the grid.
+
+**Cold boot of every TAK host** (three times, `cold-boot-compare-run.sh`): every member back in
+the load balancers within 6-8 minutes, nothing done by hand, with one or two config services.
+Once, the first time, the primary's messaging failed to add new subscriptions for a few minutes
+after it was back ("Failed to find atomic long: subscriptionCounter"): two clients there could
+send but received nothing, while `/health` said 200. It did not happen in the next two cold
+boots (a fresh client on every member every ~30 s for 10 minutes), with one config service or
+two. Guard Dog should count a new subscription failure as unhealthy whatever its cause.
+
+Other notes:
+
+- PostgreSQL's packages restart the database under Patroni only through Patroni (standbys first,
+  the leader after a switchover), never by the package's own scripts.
+- A run over every VM with reboots takes about an hour, so the runner's 2-hour limit is raised for
+  this operation.
+- Lab test: plan; apply where nothing needs a reboot; apply with reboots forced, measured with
+  cotprobe through the load-balancer address and with the database write probe.
 
 ## The management VM
 
@@ -172,6 +279,10 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
    (coordinator bootstrap, `tak-heal`; Docker-era) is not available, so the operations are built
    from the lab's native-cluster playbooks, which are the tested code. `ansible/chaos.yml` is
    already in this repo.
+5. **OS patches (decided, 2026-12-06):** no automatic upgrades on cluster VMs. Patches are
+   started from infra-TAK as operation 7, and Nuthatch alerts when patches or a reboot are
+   waiting. With config on two members (above) the primary is patched like any member, without
+   a maintenance window.
 
 ## Review flow
 
