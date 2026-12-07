@@ -1,0 +1,129 @@
+---
+# Patch this VM (cluster-os-patch.yml, one VM at a time), os_patch_kind = db | lb | tak |
+# witness. Install, then reboot when the VM needs it, else restart what needrestart lists;
+# the step ends only when the VM serves again.
+#   tak: Guard Dog's alerts held, the member drained (/health 503, the load balancers take
+#        it out) and its components stopped first (needs cluster_member, from
+#        tasks/cluster_member_check.yml); started again with tak-cluster-start, done when
+#        its /health is 200 (back in the grid).
+#   db:  a standby by now (the leader was switched over); done when Patroni says streaming.
+#   witness: the management VM, where this runs: never rebooted here (the play's last task
+#        schedules it, and nothing is restarted before it) and the operation's own unit is
+#        never restarted.
+# Included only when the VM has something to install or a reboot pending (os_patch_needed).
+- name: Hold Guard Dog's alerts
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 40 OS patches
+  changed_when: true
+  when: os_patch_kind == 'tak'
+
+- name: Drain this member (/health 503; the load balancers take it out)
+  ansible.builtin.command: /opt/tak-guarddog/tak-cluster-start.sh drain
+  changed_when: true
+  when: os_patch_kind == 'tak'
+
+# As tasks/cluster_ordered_restart.yml. Stopping tak-cluster-start.service also lets the start
+# below run again, which ends the drain.
+- name: Stop this member's TAK components
+  ansible.builtin.shell: |
+    source /opt/tak-guarddog/_gd-tak-lib.sh || exit 1
+    systemctl stop tak-cluster-start.service
+    gd_cluster_stop {{ cluster_member.components | join(' ') }}
+    for c in {{ cluster_member.components | join(' ') }}; do
+      p=$(gd_tak_component_pattern "$c")
+      if [ -n "$p" ] && pgrep -u tak -f "$p" >/dev/null; then echo "still running: $c"; exit 1; fi
+    done
+  args:
+    executable: /bin/bash
+  changed_when: true
+  when: os_patch_kind == 'tak'
+
+- name: Install the updates
+  ansible.builtin.apt:
+    upgrade: dist
+    update_cache: true
+    cache_valid_time: 3600
+    dpkg_options: force-confdef,force-confold
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+    NEEDRESTART_MODE: l
+
+- name: What needs a restart now
+  ansible.builtin.command: needrestart -b -r l
+  register: os_patch_nr
+  changed_when: false
+  failed_when: false
+
+- name: Is a reboot waiting
+  ansible.builtin.stat:
+    path: /run/reboot-required
+  register: os_patch_reboot_file
+
+# needrestart -b: "NEEDRESTART-KSTA: 2|3" = a newer kernel is installed than the one running;
+# "NEEDRESTART-SVC: <unit>" = a service running old code.
+- name: Reboot or restart
+  ansible.builtin.set_fact:
+    os_patch_services: "{{ os_patch_nr.stdout_lines | default([]) | select('match', '^NEEDRESTART-SVC: ') | map('regex_replace', '^NEEDRESTART-SVC: ', '') | reject('match', os_patch_skip_services) | list }}"
+    os_patch_reboot: >-
+      {{ os_patch_reboot_file.stat.exists
+         or (os_patch_nr.stdout | default('') | regex_search('NEEDRESTART-KSTA: [23]') is not none)
+         or (os_patch_nr.stdout_lines | default([]) | select('match', '^NEEDRESTART-SVC: ') | map('regex_replace', '^NEEDRESTART-SVC: ', '') | select('match', os_patch_reboot_services) | list | length > 0) }}
+
+- name: "{{ inventory_hostname }}: reboot or restart"
+  ansible.builtin.debug:
+    msg: "{{ 'reboot' if os_patch_reboot else ('restart: ' ~ (os_patch_services | join(' ')) if os_patch_services else 'nothing to restart') }}"
+
+# Done when the boot is: SSH answers before name resolution does, and sudo on a VM whose
+# hostname is not in /etc/hosts then fails (lab: a member read as unreachable 26 s after boot).
+- name: Reboot
+  ansible.builtin.reboot:
+    reboot_timeout: "{{ os_patch_reboot_timeout }}"
+    msg: infra-TAK OS patches
+    test_command: systemctl is-system-running --wait >/dev/null; systemctl is-active systemd-resolved || ! systemctl is-enabled systemd-resolved
+  when: os_patch_reboot and os_patch_kind != 'witness'
+
+- name: Restart what runs old code
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: restarted
+  loop: "{{ os_patch_services }}"
+  when: not os_patch_reboot
+
+- name: Start this member's TAK again (takes it out of the drain)
+  ansible.builtin.systemd_service:
+    name: tak-cluster-start.service
+    state: started
+    no_block: true
+  when: os_patch_kind == 'tak'
+
+- name: Wait until Guard Dog reports this member healthy
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+  register: os_patch_back
+  until: os_patch_back.status == 200
+  retries: "{{ os_patch_tak_back_retries }}"
+  delay: 10
+  when: os_patch_kind == 'tak'
+
+- name: Release Guard Dog's alerts
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
+  changed_when: true
+  when: os_patch_kind == 'tak'
+
+- name: Wait until Patroni has this member streaming again
+  ansible.builtin.uri:
+    url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/patroni"
+    return_content: true
+  register: os_patch_member
+  until: os_patch_member.json is defined and os_patch_member.json.state | default('') in ['streaming', 'running']
+  retries: 60
+  delay: 5
+  when: os_patch_kind == 'db' and groups['pg_witness'] | default([]) | length > 0
+
+- name: HAProxy and keepalived run again
+  ansible.builtin.command: systemctl is-active haproxy keepalived
+  register: os_patch_lb_back
+  until: os_patch_lb_back.rc == 0
+  retries: 24
+  delay: 5
+  changed_when: false
+  when: os_patch_kind == 'lb'

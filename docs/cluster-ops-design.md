@@ -1,7 +1,8 @@
 # Cluster operations from the management VM — design
 
-Status: **draft for review** (2026-12-06). The runner and operations 1-3 are built and tested
-on the lab (`ansible/cluster-*.yml`, `ansible/roles/cluster_ops`); the infra-TAK part is not.
+Status: **draft for review** (2026-12-07). The runner and operations 1-3 and 7 are built and
+tested on the lab (`ansible/cluster-*.yml`, `ansible/roles/cluster_ops`); the infra-TAK part is
+not.
 
 ## Why
 
@@ -163,8 +164,10 @@ load checks with it. Per VM:
 
 ### The operation
 
-`os-patch`, with `mode` = `plan` or `apply`. infra-TAK shows a plan run's output before it
-offers apply.
+`os-patch` (`ansible/cluster-os-patch.yml`), with `os_patch_mode` = `plan` or `apply`.
+infra-TAK shows a plan run's output before it offers apply. The runner reaches every VM below
+(its inventory has `tak_db`, `pg_witness` and, for load balancers on VMs, `tak_lb` with
+`tak_lb_vip`), and its time limit is 4 hours.
 
 - **plan:** per VM, the upgrades waiting, which are security updates, and whether a reboot is
   expected (a kernel is among them).
@@ -172,6 +175,7 @@ offers apply.
   has a leader and a synchronous standby, etcd has every member, both load balancers are up. The
   same checks run again after each VM. The first failure stops the run and leaves the VMs not
   yet patched alone.
+- A VM with nothing waiting and no reboot pending is left alone (no drain, no switchover).
 - Never touched: TAK Server's own packages (operation 6 does those).
 
 One VM at a time, in this order. Each VM's step ends only when that VM serves again.
@@ -230,10 +234,29 @@ Other notes:
 
 - PostgreSQL's packages restart the database under Patroni only through Patroni (standbys first,
   the leader after a switchover), never by the package's own scripts.
-- A run over every VM with reboots takes about an hour, so the runner's 2-hour limit is raised for
-  this operation.
-- Lab test: plan; apply where nothing needs a reboot; apply with reboots forced, measured with
-  cotprobe through the load-balancer address and with the database write probe.
+- A run over every VM with reboots takes about an hour, so the runner's limit is 4 hours.
+- A step waits for the rebooted VM's boot to finish, name resolution included: on the lab, SSH
+  answered before systemd-resolved had started, and sudo on a VM whose hostname is not in
+  `/etc/hosts` then failed.
+- `any_errors_fatal` does not count a VM that stops answering, so each step first checks that
+  every VM before it in the same play came back.
+
+**Lab test** (2026-12-07; four TAK hosts, four database VMs, the witness, two load balancers;
+run through the runner as the console runs it; `os-patch-test.sh` in the lab tools: four CoT
+clients and the API probe through the load balancers' address, the database primary logged
+every 2 s):
+
+| Run | What it did | CoT | API calls | Database primary |
+|---|---|---|---|---|
+| plan | 36-37 updates per VM (systemd, a kernel), reboot expected on each | - | - | - |
+| apply (B) | databases, both load balancers, three TAK secondaries patched and rebooted; stopped before the primary (the unreachable VM above, now fixed) | 50,842, 38 lost, longest delay 8.4 s | 8,496, none failed | switched over once, none for about 3 s |
+| apply (C) | the primary and the witness patched and rebooted; the witness's reboot after the result | 22,050, 42 lost | 3,700, none failed | switched over (needlessly, now fixed) |
+| apply (D) | nothing waiting on any VM: nothing changed anywhere | 2,916, none lost | 504, none failed | unchanged |
+
+The CoT lost in B were at the active load balancer's reboot (all four clients reset, back within
+a second) and when each TAK member stopped (its clients reconnected to another member). The
+database switchover lost none. In C the members with nothing to install were still drained and
+restarted; since then a VM with nothing waiting is skipped, which D shows.
 
 ## The management VM
 

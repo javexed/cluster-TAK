@@ -28,6 +28,15 @@ cluster_ops_operations:
     vars:
       cert_name: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$', max_length: 64}
     artifact: "{cert_name}.p12"
+  - id: os-patch
+    label: OS patches
+    playbook: cluster-os-patch.yml
+    vars:
+      os_patch_mode: {type: enum, values: [plan, apply]}
+    confirm: >-
+      plan lists the updates waiting on every cluster VM and changes nothing. apply installs
+      them one VM at a time and reboots where needed, each VM back in service before the
+      next; TAK members' clients reconnect to another member. With reboots, about an hour.
 
 # The playbooks and the task files they include.
 cluster_ops_files:
@@ -36,6 +45,18 @@ cluster_ops_files:
   - cluster-client-cert.yml
   - tasks/cluster_member_check.yml
   - tasks/cluster_ordered_restart.yml
+  - cluster-os-patch.yml
+  - tasks/os_patch_vars.yml
+  - tasks/os_patch_plan.yml
+  - tasks/os_patch_apply.yml
+  - tasks/os_patch_vm.yml
+  - tasks/os_patch_cluster_whole.yml
+
+# The VMs the operations reach: the TAK members; for OS patches also the database VMs, the
+# witness (this VM) and the load balancers, when the inventory has them.
+cluster_ops_hosts: >-
+  {{ (groups['tak_hosts'] + groups['tak_db'] | default([]) + groups['pg_witness'] | default([])
+      + groups['tak_lb'] | default([])) | unique }}
 
 # The runner must never starve what else runs here (the lab: the PostgreSQL witness's etcd).
 cluster_ops_forks: 5

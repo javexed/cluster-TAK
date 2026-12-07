@@ -1,0 +1,37 @@
+---
+# Cluster operation 7: OS patches (docs/cluster-ops-design.md, "Operation 7: OS patches").
+# Automatic upgrades are off on a cluster (roles/os_updates); this is how its VMs are patched.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-os-patch.yml -e os_patch_mode=plan
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-os-patch.yml -e os_patch_mode=apply
+#
+# plan: on every VM, the updates waiting, which are security fixes, and whether a reboot is
+#       expected. Changes nothing but apt's package lists.
+# apply: only when the cluster is whole, then one VM at a time, each back in service before
+#       the next: database standbys, the database leader after a switchover, the backup then
+#       the active load balancer (tak_lb, if the inventory has one), the TAK members drained
+#       one by one with the primary last, and the witness, whose reboot (when needed) is the
+#       run's last act. The cluster is checked again after every VM, and the first failure
+#       stops the run with the VMs not yet patched left alone. TAK Server's own packages are
+#       never touched (operation 6 does those).
+#
+# Also run by infratak-cluster-op on the management VM (roles/cluster_ops).
+- name: OS patches - what is waiting
+  hosts: tak_hosts:tak_db:pg_witness:tak_lb
+  gather_facts: false
+  become: true
+  vars_files: [tasks/os_patch_vars.yml]
+  tasks:
+    - name: plan or apply
+      ansible.builtin.assert:
+        that: os_patch_mode | default('plan') in ['plan', 'apply']
+        fail_msg: "os_patch_mode is plan or apply, not {{ os_patch_mode }}"
+        quiet: true
+      run_once: true
+
+    - name: What is waiting here
+      ansible.builtin.include_tasks: tasks/os_patch_plan.yml
+
+- name: OS patches - apply
+  ansible.builtin.import_playbook: tasks/os_patch_apply.yml
+  when: os_patch_mode | default('plan') == 'apply'

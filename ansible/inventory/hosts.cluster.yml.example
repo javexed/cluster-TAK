@@ -29,3 +29,17 @@ all:
       vars:
         ansible_user: takadmin
         ansible_become: true
+    # Load balancers on VMs of your own (HAProxy + keepalived), if the cluster has them: the OS
+    # patch operation (cluster-os-patch.yml) patches the backup first, then the one holding
+    # tak_lb_vip. A cloud load balancer is not listed. The database VMs and the witness come
+    # from the build's inventory as usual (tak_db, pg_witness).
+    # tak_lb:
+    #   hosts:
+    #     tak-lb-1:
+    #       ansible_host: 192.168.1.74
+    #     tak-lb-2:
+    #       ansible_host: 192.168.1.75
+    #   vars:
+    #     ansible_user: takadmin
+    #     ansible_become: true
+    #     tak_lb_vip: 192.168.1.76

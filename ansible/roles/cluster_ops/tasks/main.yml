@@ -31,22 +31,22 @@
     path: "{{ cluster_ops_home }}"
     mode: '0700'
 
-- name: Members accept the runner's key
+- name: The cluster's VMs accept the runner's key
   ansible.posix.authorized_key:
     user: "{{ hostvars[item].ansible_user | default('takadmin') }}"
     key: "{{ runner_user.ssh_public_key }}"
     comment: "{{ cluster_ops_user }}@{{ inventory_hostname }} cluster operations"
   delegate_to: "{{ item }}"
-  loop: "{{ groups['tak_hosts'] }}"
+  loop: "{{ cluster_ops_hosts }}"
 
-- name: Members' host keys, read from the members over the connection already trusted
+- name: Their host keys, read over the connection already trusted
   ansible.builtin.slurp:
     src: /etc/ssh/ssh_host_ed25519_key.pub
   delegate_to: "{{ item }}"
-  loop: "{{ groups['tak_hosts'] }}"
+  loop: "{{ cluster_ops_hosts }}"
   register: member_host_keys
 
-- name: Runner knows the members' host keys
+- name: Runner knows their host keys
   ansible.builtin.known_hosts:
     path: "{{ cluster_ops_home }}/.ssh/known_hosts"
     name: "{{ hostvars[item.item].ansible_host | default(item.item) }}"
