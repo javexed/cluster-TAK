@@ -1,8 +1,12 @@
 ---
-# Install the cluster-operation runner on the management VM (docs/cluster-ops-design.md).
-# cluster_mode only. Needs the TAK members reachable, as the cluster playbooks do.
+# Install the cluster-operation runner on the management VM (docs/cluster-ops-design.md), and
+# with cluster_ops_console the infra-TAK console there, whose Cluster operations page starts
+# them. cluster_mode only. Needs the cluster's VMs reachable, as the cluster playbooks do.
 #
 #   ansible-playbook -i inventory/hosts.cluster.yml cluster-ops.yml
+#
+# The console listens on the VM's own address (console_port); the TAK members' consoles name
+# it in their refusals when /etc/takguard/cluster.json carries management_url.
 #
 # Then, on the management VM, an operation by hand (the infra-TAK console does the same):
 #   id=$(openssl rand -hex 8)
@@ -10,8 +14,11 @@
 #   sudo systemctl start infratak-cluster-op@$id; journalctl -fu infratak-cluster-op@$id
 - name: Cluster operations on the management VM
   hosts: "{{ cluster_ops_host_group | default('pg_witness') }}"
-  gather_facts: false
+  gather_facts: true
   become: true
+  vars:
+    # Not a TAK host: no overlay, the console is on the VM's own address.
+    overlay_self_ip: "{{ ansible_host }}"
   tasks:
     - name: A cluster build only
       ansible.builtin.assert:
@@ -19,6 +26,13 @@
         fail_msg: cluster-ops.yml is for cluster_mode builds.
         quiet: true
 
+    - name: The infra-TAK console
+      ansible.builtin.include_role:
+        name: infratak
+      when: cluster_ops_console | default(true) | bool
+
     - name: Install the runner
       ansible.builtin.include_role:
         name: cluster_ops
+      vars:
+        cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"

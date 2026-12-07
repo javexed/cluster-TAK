@@ -18,6 +18,10 @@ cluster_mode: false
 cluster_user_store: file
 # cluster_mode only: the VM that runs cluster operations (cluster-ops.yml, roles/cluster_ops).
 cluster_ops_host_group: pg_witness
+# cluster_mode only: the infra-TAK console on that VM too, with its Cluster operations page
+# (infra-TAK with the page: the review forge infra-TAK patch/cluster-ops-page until upstream has it).
+# false = the runner only; operations are started by hand there.
+cluster_ops_console: true
 
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"

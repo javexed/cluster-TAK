@@ -2,3 +2,9 @@
 - name: Reload systemd
   ansible.builtin.systemd_service:
     daemon_reload: true
+
+# A process sees a new group only when it starts again.
+- name: Restart the console
+  ansible.builtin.systemd_service:
+    name: takwerx-console
+    state: restarted

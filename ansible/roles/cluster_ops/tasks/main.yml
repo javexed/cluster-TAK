@@ -26,6 +26,16 @@
     ssh_key_comment: "{{ cluster_ops_user }}@{{ inventory_hostname }} cluster operations"
   register: runner_user
 
+# The infra-TAK console's user, when the console runs on this VM: the group lets it write
+# requests and read the list and the results; the key and the vault password stay takops's.
+- name: Who may request operations
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: ["{{ cluster_ops_requester_group }}"]
+    append: true
+  loop: "{{ cluster_ops_requesters }}"
+  notify: Restart the console
+
 - name: Runner home is private
   ansible.builtin.file:
     path: "{{ cluster_ops_home }}"
@@ -97,8 +107,11 @@
     group: "{{ item.group }}"
     mode: "{{ item.mode }}"
   loop:
-    - {path: /var/lib/infratak-ops, owner: root, group: "{{ cluster_ops_user }}", mode: '0775'}
-    - {path: /var/lib/infratak-ops/requests, owner: root, group: "{{ cluster_ops_requester_group }}", mode: '1770'}
+    # The runner's own (its lock); a requester can write requests/ and nothing else here.
+    - {path: /var/lib/infratak-ops, owner: "{{ cluster_ops_user }}", group: "{{ cluster_ops_user }}", mode: '0755'}
+    # Sticky: a requester cannot remove another's request. Setgid: a request is readable by
+    # the runner through the group, whoever wrote it.
+    - {path: /var/lib/infratak-ops/requests, owner: root, group: "{{ cluster_ops_requester_group }}", mode: '3770'}
     - {path: /var/lib/infratak-ops/out, owner: "{{ cluster_ops_user }}", group: "{{ cluster_ops_requester_group }}", mode: '2750'}
     - {path: /var/lib/infratak-ops/private, owner: "{{ cluster_ops_user }}", group: "{{ cluster_ops_user }}", mode: '0700'}
 

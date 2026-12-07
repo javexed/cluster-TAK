@@ -1,8 +1,8 @@
 # Cluster operations from the management VM — design
 
 Status: **draft for review** (2026-12-07). The runner and operations 1-3 and 7 are built and
-tested on the lab (`ansible/cluster-*.yml`, `ansible/roles/cluster_ops`); the infra-TAK part is
-not.
+tested on the lab (`ansible/cluster-*.yml`, `ansible/roles/cluster_ops`). The infra-TAK page is
+built (infra-TAK review PR 9) and installed on the management VM by `cluster-ops.yml`.
 
 ## Why
 
@@ -269,7 +269,11 @@ restarted; since then a VM with nothing waiting is skipped, which D shows.
   - etcd stays the priority: the runner gets `CPUWeight=20`, `IOWeight=20`, `Nice=10`, and
     Ansible `forks` is capped at 5, so a run cannot starve etcd's heartbeats;
   - the console's Guard Dog and TAK modules stay uninstalled there (no TAK on that VM);
-  - port 5001 open only from the management network.
+  - port 5001 open only from the management network (infra-TAK's `start.sh` opens it to all; still
+    to do).
+- **Access:** the console's user (`takwerx`) joins the runner's group (`takops`), which may write
+  `requests/` and read the list and `out/`; the SSH key, the vault password and the runner's own
+  state stay `takops`'s alone.
 - **Trade-off:** the witness is a quorum voter; whatever runs there shares its fate. For
   production we keep a separate VM (the Azure coordinator); the witness is a lab economy.
 
