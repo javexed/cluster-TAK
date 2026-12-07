@@ -1,5 +1,5 @@
 ---
-# checkd-agent: this VM's checks for checkd on the monitoring VM (the witness), which it
+# checkd-agent: this VM's checks for checkd on the cluster's management VM, which it
 # connects out to over TLS. The checks themselves are in roles/monitoring/templates/tak.cfg.j2.
 # checkd_version, checkd_workers_port, checkd_workers_dir, checkd_engine_name and checkd_http
 # are the engine's too: group_vars/all/10-defaults.yml.
@@ -7,8 +7,8 @@
 # SHA256SUMS of the release: https://github.com/javexed/checkd/releases
 checkd_agents_sha256: d9c974e0c021797c05890d2bae1d19dd00f20f64dd3052d1c9836614ab8f1527
 checkd_agents_url: "https://github.com/javexed/checkd/releases/download/v{{ checkd_version }}/checkd-agents-{{ checkd_version }}.tar.gz"
-# The engine: the witness, as this VM reaches it.
-checkd_engine_host: "{{ hostvars[groups['pg_witness'][0]].ansible_host }}"
+# The engine: the management VM, as this VM reaches it.
+checkd_engine_host: "{{ hostvars[groups['management'][0]].ansible_host }}"
 # Programs the agent may run: the monitoring plugins and ours (Debian and Ubuntu; elsewhere
 # none: checkd's own checks need none).
 checkd_agent_plugin_dirs: "{{ ['/usr/lib/nagios/plugins', '/usr/local/lib/checkd-agent'] if ansible_facts.os_family == 'Debian' else [] }}"

@@ -1,0 +1,27 @@
+---
+# SigNoz on the cluster's SigNoz VM (group signoz): application monitoring, installed with
+# SigNoz's Foundry (Docker Compose). cluster_mode only; signoz_port is in group_vars (shared
+# with the monitoring role's check of it).
+
+foundry_version: 0.5.0
+# foundry_<version>_checksums.txt of the release: https://github.com/SigNoz/foundry/releases
+foundry_sha256: b2f21e0cf12e9fa0f32dcaf414ec97823b32a29c3252bee23b896d158af2c650
+foundry_url: "https://github.com/SigNoz/foundry/releases/download/v{{ foundry_version }}/foundry_linux_amd64.tar.gz"
+
+# Pinned: Foundry's own default is the latest image, which would change under a running
+# install. The install refuses a manifest that still names a :latest image.
+signoz_image: signoz/signoz:v0.153.0
+signoz_otel_collector_image: signoz/signoz-otel-collector:v0.166.0
+
+signoz_dir: /opt/signoz
+
+# The first account is SigNoz's admin; the role makes it, so nobody else can by opening the
+# page first. Its password is signoz_admin_password in the vault.
+signoz_admin_email: "admin@{{ tak_domain | default('signoz.local') }}"
+signoz_admin_name: admin
+signoz_org_name: "{{ name_prefix | default('TAK') }}"
+
+# Who may open the web interface: the console's networks (configure.sh asks), else anyone.
+signoz_allowed_from: "{{ cluster_ops_console_allow_from | default([]) }}"
+# Who may send telemetry: every other VM of the cluster.
+signoz_ingest_from: "{{ groups['all'] | reject('in', groups['signoz']) | map('extract', hostvars, 'ansible_host') | list }}"

@@ -1,13 +1,15 @@
 ---
 # Patch this VM (cluster-os-patch.yml, one VM at a time), os_patch_kind = db | lb | tak |
-# witness. Install, then reboot when the VM needs it, else restart what needrestart lists;
+# other | management. Install, then reboot when the VM needs it, else restart what needrestart lists;
 # the step ends only when the VM serves again.
 #   tak: Guard Dog's alerts held, the member drained (/health 503, the load balancers take
 #        it out) and its components stopped first (needs cluster_member, from
 #        tasks/cluster_member_check.yml); started again with tak-cluster-start, done when
 #        its /health is 200 (back in the grid).
 #   db:  a standby by now (the leader was switched over); done when Patroni says streaming.
-#   witness: the management VM, where this runs: never rebooted here (the play's last task
+#   other: the witness and the SigNoz VM: done when the boot is (the witness's etcd is in the
+#        cluster check that follows each VM).
+#   management: the management VM, where this runs: never rebooted here (the play's last task
 #        schedules it, and nothing is restarted before it) and the operation's own unit is
 #        never restarted.
 # Included only when the VM has something to install or a reboot pending (os_patch_needed).
@@ -79,7 +81,7 @@
     reboot_timeout: "{{ os_patch_reboot_timeout }}"
     msg: infra-TAK OS patches
     test_command: systemctl is-system-running --wait >/dev/null; systemctl is-active systemd-resolved || ! systemctl is-enabled systemd-resolved
-  when: os_patch_reboot and os_patch_kind != 'witness'
+  when: os_patch_reboot and os_patch_kind != 'management'
 
 - name: Restart what runs old code
   ansible.builtin.systemd_service:
@@ -117,7 +119,7 @@
   until: os_patch_member.json is defined and os_patch_member.json.state | default('') in ['streaming', 'running']
   retries: 60
   delay: 5
-  when: os_patch_kind == 'db' and groups['pg_witness'] | default([]) | length > 0
+  when: os_patch_kind == 'db' and pg_ha | default('none') == 'patroni'
 
 - name: HAProxy and keepalived run again
   ansible.builtin.command: systemctl is-active haproxy keepalived

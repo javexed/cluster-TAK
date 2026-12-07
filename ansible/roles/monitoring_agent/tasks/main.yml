@@ -66,7 +66,7 @@
   loop:
     - "{{ checkd_workers_dir }}/agents/{{ inventory_hostname }}.token"
     - "{{ checkd_workers_dir }}/ca.crt"
-  delegate_to: "{{ groups['pg_witness'][0] }}"
+  delegate_to: "{{ groups['management'][0] }}"
   register: agent_secrets
   no_log: true
 
@@ -106,7 +106,7 @@
   ansible.builtin.uri:
     url: "http://{{ checkd_http }}/metrics"
     return_content: true
-  delegate_to: "{{ groups['pg_witness'][0] }}"
+  delegate_to: "{{ groups['management'][0] }}"
   register: engine_metrics
   until: ('checkd_pool_workers{pool="host_' ~ inventory_hostname ~ '"} 1') in engine_metrics.content
   retries: 12

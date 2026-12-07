@@ -47,16 +47,25 @@
     - role: postgres
       when: tak_db_mode != 'two_server'
 
-# Monitoring on the witness, from outside the TAK hosts and the database members.
-- name: Monitoring on the witness
-  hosts: pg_witness
-  tags: [database, monitoring]
+# A cluster's monitoring on its management VM, from outside every other cluster VM.
+- name: Monitoring on the management VM
+  hosts: management
+  tags: [monitoring]
   gather_facts: true
   roles:
     - role: monitoring
       when:
-        - witness_monitoring | default(true) | bool
-        - pg_ha | default('none') == 'patroni'
+        - cluster_mode | bool
+        - cluster_monitoring | default(true) | bool
+
+# A cluster's application monitoring on its SigNoz VM (configure.sh asks whether to have one).
+- name: SigNoz
+  hosts: signoz
+  tags: [monitoring]
+  gather_facts: true
+  roles:
+    - role: signoz
+      when: cluster_mode | bool
 
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts
@@ -65,17 +74,17 @@
   roles:
     - preflight
 
-# Every other VM: checkd-agent, connecting out to checkd on the witness (above). After
-# preflight, so nothing is installed on a TAK host before it passes.
+# Every other cluster VM: checkd-agent, connecting out to checkd on the management VM
+# (above). After preflight, so nothing is installed on a TAK host before it passes.
 - name: Monitoring agents
-  hosts: all:!pg_witness
-  tags: [database, monitoring]
+  hosts: all:!management
+  tags: [monitoring]
   gather_facts: true
   roles:
     - role: monitoring_agent
       when:
-        - witness_monitoring | default(true) | bool
-        - pg_ha | default('none') == 'patroni'
+        - cluster_mode | bool
+        - cluster_monitoring | default(true) | bool
 
 # The stopgap: PostgreSQL on the TAK host itself, when local_database is set. After
 # preflight, so the disk and network checks have passed before anything is installed.

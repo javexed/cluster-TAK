@@ -26,7 +26,7 @@ engine = "{{ ansible_host }}:{{ checkd_workers_port }}"
 ca = "{{ checkd_workers_dir }}/ca.crt"
 server_name = "{{ checkd_engine_name }}"
 
-# No proxy on the witness: nuthatch serves HTTPS with a certificate it makes, naming this
+# No proxy on the management VM: nuthatch serves HTTPS with a certificate it makes, naming this
 # machine; its SHA-256 fingerprint is in `journalctl -u nuthatch`.
 [tls]
 self_signed = true

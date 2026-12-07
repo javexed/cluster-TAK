@@ -2,7 +2,7 @@
 # Is the cluster whole? Before cluster-os-patch.yml touches anything, and again after each VM.
 # Run once, from any host of the play; every check runs on the VM it asks about.
 #   - each TAK member: Guard Dog's /health 200 (members, quorum, grid, NATS link, API);
-#   - Patroni (when there is a witness): one leader, a synchronous standby, every member
+#   - Patroni (pg_ha patroni): one leader, a synchronous standby, every member
 #     running or streaming;
 #   - etcd: every member healthy;
 #   - the load balancers (tak_lb): HAProxy and keepalived running, the address on one of them.
@@ -18,7 +18,7 @@
   run_once: true
 
 - name: Patroni and etcd
-  when: groups['pg_witness'] | default([]) | length > 0
+  when: pg_ha | default('none') == 'patroni'
   run_once: true
   block:
     - name: Patroni has a leader and a synchronous standby, every member running or streaming
@@ -39,7 +39,7 @@
 
     - name: Every etcd member is healthy
       ansible.builtin.command:
-        argv: [etcdctl, "--endpoints={{ (groups['tak_db'] + groups['pg_witness']) | map('extract', hostvars, 'ansible_host') | map('regex_replace', '^(.*)$', 'http://\\1:' ~ etcd_client_port) | join(',') }}",
+        argv: [etcdctl, "--endpoints={{ (groups['tak_db'] + groups['pg_witness'] | default([])) | map('extract', hostvars, 'ansible_host') | map('regex_replace', '^(.*)$', 'http://\\1:' ~ etcd_client_port) | join(',') }}",
                endpoint, health]
       environment:
         ETCDCTL_API: '3'

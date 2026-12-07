@@ -39,6 +39,7 @@ locals {
     "\n            ${local.tak_secondary_names[i]}:\n              ansible_host: ${ip}\n              overlay_self_ip: ${ip}"
   ])
   witness_inventory = var.pg_witness_ip == "" ? " {}" : "\n        ${local.witness_name}:\n          ansible_host: ${var.pg_witness_ip}"
+  support_inventory = { for k in ["mgmt", "signoz"] : k => contains(keys(local.support_vms), k) ? "\n        ${local.support_vms[k].name}:\n          ansible_host: ${local.support_vms[k].ip}" : " {}" }
   pg_replica_inventory = join("", [
     for i, ip in var.pg_replica_ips :
     "\n        ${local.pg_replica_names[i]}:\n          ansible_host: ${ip}"
@@ -71,6 +72,16 @@ output "ansible_inventory" {
             ansible_become: true
         pg_witness:
           hosts:${local.witness_inventory}
+          vars:
+            ansible_user: ${var.admin_username}
+            ansible_become: true
+        management:
+          hosts:${local.support_inventory["mgmt"]}
+          vars:
+            ansible_user: ${var.admin_username}
+            ansible_become: true
+        signoz:
+          hosts:${local.support_inventory["signoz"]}
           vars:
             ansible_user: ${var.admin_username}
             ansible_become: true

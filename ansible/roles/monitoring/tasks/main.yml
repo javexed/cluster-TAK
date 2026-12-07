@@ -1,6 +1,7 @@
 ---
-# checkd and nuthatch on the witness. Watched from here, the TAK hosts and the database
-# cluster are seen from outside both - though not from outside the witness's own node.
+# checkd and nuthatch on the management VM. Watched from here, the TAK hosts, the database
+# cluster and the other support VMs are seen from outside them - though not from outside
+# this VM's own node.
 
 - name: Packages the build and the checks need
   ansible.builtin.apt:

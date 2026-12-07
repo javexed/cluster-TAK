@@ -129,12 +129,14 @@ cluster_ops_files:
   - cluster-user-delete.yml
 
 # The VMs the operations reach: the TAK members; for OS patches also the database VMs, the
-# witness (this VM) and the load balancers, when the inventory has them.
+# witness, the load balancers, the SigNoz VM and the management VM (this one), when the
+# inventory has them.
 cluster_ops_hosts: >-
   {{ (groups['tak_hosts'] + groups['tak_db'] | default([]) + groups['pg_witness'] | default([])
-      + groups['tak_lb'] | default([])) | unique }}
+      + groups['tak_lb'] | default([]) + groups['signoz'] | default([])
+      + groups['management'] | default([])) | unique }}
 
-# The runner must never starve what else runs here (the lab: the PostgreSQL witness's etcd).
+# The runner must never starve what else runs here (the console, Nuthatch).
 cluster_ops_forks: 5
 cluster_ops_cpu_weight: 20
 cluster_ops_io_weight: 20

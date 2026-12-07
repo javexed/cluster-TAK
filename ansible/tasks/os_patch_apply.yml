@@ -13,7 +13,7 @@
         return_content: true
       delegate_to: "{{ groups['tak_db'][0] }}"
       register: os_patch_members
-      when: groups['pg_witness'] | default([]) | length > 0
+      when: pg_ha | default('none') == 'patroni'
 
     - name: Where the load balancers' address is
       ansible.builtin.command: ip -o -4 addr show
@@ -45,7 +45,8 @@
           - "database leader, after a switchover: {{ os_patch_db_leader | join(', ') or '-' }}"
           - "load balancers: {{ (groups['tak_lb'] | default([]) | reject('in', os_patch_lb_active) | list + os_patch_lb_active) | join(', then ') or '-' }}"
           - "TAK members: {{ (groups['tak_secondary'] | default([]) + groups['tak_primary']) | join(', then ') }}"
-          - "witness: {{ groups['pg_witness'] | default([]) | join(', ') or '-' }}"
+          - "then: {{ (groups['pg_witness'] | default([]) + groups['signoz'] | default([])) | join(', then ') or '-' }}"
+          - "last, the management VM (this run's own): {{ groups['management'] | default([]) | join(', ') or '-' }}"
 
     - name: The cluster is whole
       ansible.builtin.include_tasks: os_patch_cluster_whole.yml
@@ -219,10 +220,9 @@
     - name: The cluster is whole again
       ansible.builtin.include_tasks: os_patch_cluster_whole.yml
 
-# The management VM: this run's own. A reboot, when needed, is scheduled a minute after the
-# run ends, so the run's result is written first; after the boot a plan shows nothing waiting.
-- name: OS patches - the witness
-  hosts: pg_witness
+# The witness and the SigNoz VM: nothing serves TAK from them.
+- name: OS patches - the witness and the SigNoz VM
+  hosts: pg_witness:signoz
   serial: 1
   any_errors_fatal: true
   gather_facts: false
@@ -239,14 +239,28 @@
     - name: Patch
       ansible.builtin.include_tasks: os_patch_vm.yml
       vars:
-        os_patch_kind: witness
+        os_patch_kind: other
       when: os_patch_needed | bool
     - name: The cluster is whole again
       ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+# The management VM: this run's own. A reboot, when needed, is scheduled a minute after the
+# run ends, so the run's result is written first; after the boot a plan shows nothing waiting.
+- name: OS patches - the management VM
+  hosts: management
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: management
+      when: os_patch_needed | bool
     - name: Reboot a minute after this run
       ansible.builtin.command: systemd-run --on-active=60 --unit=infratak-os-patch-reboot /usr/bin/systemctl reboot
       changed_when: true
       when: os_patch_needed | bool and os_patch_reboot
-    - name: The witness
+    - name: The management VM
       ansible.builtin.debug:
         msg: "{{ 'reboots in a minute' if os_patch_needed | bool and os_patch_reboot else 'no reboot needed' }}"

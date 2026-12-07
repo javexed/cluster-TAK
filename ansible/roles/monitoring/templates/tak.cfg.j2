@@ -283,6 +283,28 @@ define host {
     address     {{ hostvars[h].ansible_host }}
     hostgroups  other
 }
+{% if h in groups['pg_witness'] | default([]) %}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  etcd
+    check_command        tcp!2379
+}
+{% endif %}
+{% if h in groups['signoz'] | default([]) %}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  SigNoz
+    check_command        http_code!{{ signoz_port }}!/api/v1/health!200
+}
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  OpenTelemetry in (4317)
+    check_command        tcp!4317
+}
+{% endif %}
 {% endfor %}
 
 # --- each VM with an agent: the machine itself ---------------------------------------
@@ -321,7 +343,7 @@ define service {
 {% endif %}
 {% endfor %}
 
-# --- this witness ----------------------------------------------------------------
+# --- this VM (the management VM) -------------------------------------------------
 define host {
     use         machine
     host_name   {{ inventory_hostname }}
@@ -345,7 +367,7 @@ define service {
     service_description  Load
     check_command        load
 }
-{% for u in ['etcd', 'checkd', 'nuthatch'] %}
+{% for u in ['checkd', 'nuthatch'] %}
 define service {
     use                  check
     host_name            {{ inventory_hostname }}

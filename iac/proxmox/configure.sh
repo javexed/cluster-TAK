@@ -137,6 +137,16 @@ pg_count_help() {
   note "    from the database VMs - ideally a third physical machine."
   note "3 - three database VMs, no witness. Each holds a full copy of the data."
 }
+# ask_vm PREFIX "what": <PREFIX>_IP, <PREFIX>_VMID and <PREFIX>_NODE for one more VM.
+ask_vm() {
+  local p="$1" what="$2" ip="${1}_IP" id="${1}_VMID" node="${1}_NODE"
+  ask "$ip" "Address for $what" "${!ip:-}"
+  while ! valid_ip "${!ip}"; do note "Not an IPv4 address."; ask "$ip" "Address for $what" ""; done
+  ask "$id" "VM ID for $what (blank: Proxmox picks)" "${!id:-}"
+  while [[ -n "${!id}" && ! "${!id}" =~ ^[0-9]+$ ]]; do note "A number, or blank."; ask "$id" "VM ID for $what (blank: Proxmox picks)" ""; done
+  ask "$node" "Proxmox node for $what" "${!node:-$PVE_NODE}"
+}
+
 pg_failsafe_help() {
   note "yes - when etcd stops answering (its VMs down, or too slow: etcd needs fast disks),"
   note "      the leader asks the other database VMs directly, and stays leader if every"
@@ -196,13 +206,27 @@ else
   WITNESS_IP=""; WITNESS_VMID=""; WITNESS_NODE=""; PG_VIP=""
 fi
 
-# A cluster (cluster_mode in 90-site.yml) runs its operations on the witness, with the
-# infra-TAK console's Cluster operations page there (ansible/cluster-ops.yml).
+# A cluster (cluster_mode in 90-site.yml) has a management VM of its own, and may have a
+# SigNoz VM. Single and two server builds have neither, and are not asked.
 CONSOLE_ALLOW_YAML=""
-if [[ -n "$WITNESS_IP" && "$(site_var cluster_mode)" == true ]]; then
-  note "The witness is also the cluster's management VM: cluster operations and infra-TAK's"
-  note "console for them run there."
+if [[ "$(site_var cluster_mode)" == true ]]; then
+  say "2b. Cluster management and monitoring"
+  note "The management VM runs infra-TAK's console with its Cluster operations page, the"
+  note "runner that carries the operations out, and Nuthatch (is every VM and service up)."
+  ask_vm MGMT "the management VM"
   ask_console_access "$(network_of "$GATEWAY" "$NETMASK")"
+  note ""
+  note "SigNoz is application monitoring: every cluster VM's metrics and logs, and TAK's and"
+  note "PostgreSQL's, in one place, kept for weeks. It needs a VM of its own: 4 vCPU, 8 GB"
+  note "of memory and a 100 GB disk."
+  ask_yn SIGNOZ "Application monitoring (SigNoz) on its own VM?" "${SIGNOZ:-yes}"
+  if [[ "$SIGNOZ" == yes ]]; then
+    ask_vm SIGNOZ "the SigNoz VM"
+  else
+    SIGNOZ_IP=""; SIGNOZ_VMID=""; SIGNOZ_NODE=""
+  fi
+else
+  MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; SIGNOZ=no; SIGNOZ_IP=""; SIGNOZ_VMID=""; SIGNOZ_NODE=""
 fi
 
 say "3. Access"
@@ -282,6 +306,13 @@ WITNESS_NODE='$WITNESS_NODE'
 PG_VIP='$PG_VIP'
 PG_FAILSAFE='${PG_FAILSAFE:-true}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
+MGMT_IP='$MGMT_IP'
+MGMT_VMID='$MGMT_VMID'
+MGMT_NODE='$MGMT_NODE'
+SIGNOZ='$SIGNOZ'
+SIGNOZ_IP='$SIGNOZ_IP'
+SIGNOZ_VMID='$SIGNOZ_VMID'
+SIGNOZ_NODE='$SIGNOZ_NODE'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -311,6 +342,21 @@ if [[ "$PG_HA" == patroni ]]; then
     ha_block+="pg_witness_node  = \"$WITNESS_NODE\""$'\n'
     ha_block+="pg_witness_vm_id = ${WITNESS_VMID:-null}"$'\n'
   fi
+fi
+
+# A cluster's management VM and SigNoz VM.
+support_block=""
+if [[ -n "$MGMT_IP" ]]; then
+  support_block=$'\n# The cluster\'s management VM: infra-TAK console, cluster operations runner, Nuthatch.\n'
+  support_block+="mgmt_ip    = \"$MGMT_IP\""$'\n'
+  support_block+="mgmt_node  = \"$MGMT_NODE\""$'\n'
+  support_block+="mgmt_vm_id = ${MGMT_VMID:-null}"$'\n'
+fi
+if [[ -n "$SIGNOZ_IP" ]]; then
+  support_block+=$'\n# SigNoz: application monitoring for the cluster.\n'
+  support_block+="signoz_ip    = \"$SIGNOZ_IP\""$'\n'
+  support_block+="signoz_node  = \"$SIGNOZ_NODE\""$'\n'
+  support_block+="signoz_vm_id = ${SIGNOZ_VMID:-null}"$'\n'
 fi
 
 # "Edit freely" means a rerun must not silently throw those edits away.
@@ -361,7 +407,7 @@ pg_data_disk_gb  = $PG_DATA
 # Docker's default is 172.17.0.0/12; anything on-prem inside it becomes unreachable
 # from the TAK host, silently.
 docker_pool_base = "$DOCKER_POOL"
-$ha_block
+$ha_block$support_block
 TFEOF
 
 say "Wrote $OUT"

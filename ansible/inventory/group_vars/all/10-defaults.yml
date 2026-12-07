@@ -16,8 +16,9 @@ cluster_mode: false
 # made equal to the primary's on every ordered restart (cluster-restart.yml); 'directory' =
 # LDAP / Authentik, the files are unused.
 cluster_user_store: file
-# cluster_mode only: the VM that runs cluster operations (cluster-ops.yml, roles/cluster_ops).
-cluster_ops_host_group: pg_witness
+# cluster_mode only: the VM that runs cluster operations (cluster-ops.yml, roles/cluster_ops):
+# the management VM (mgmt_ip in tofu; the coordinator on Azure).
+cluster_ops_host_group: management
 # cluster_mode only: the infra-TAK console on that VM too, with its Cluster operations page
 # (infra-TAK with the page: the review forge infra-TAK patch/cluster-ops-page until upstream has it).
 # false = the runner only; operations are started by hand there.
@@ -230,15 +231,19 @@ local_database: false
 # build needs a third machine for the third member.
 pg_ha: none
 
-# A two-database Patroni cluster's witness also runs checkd and nuthatch (monitoring
-# role): the TAK hosts and the database cluster, at https://<witness>:7780/. Its admin
-# password is nuthatch_admin_password in the vault.
-witness_monitoring: true
-# Every other VM runs checkd-agent (monitoring_agent role), which connects out to checkd on the
-# witness over TLS and runs that VM's own checks: disk, memory, load, security updates and
-# reboots waiting, and on a TAK host Guard Dog's /health.
+# cluster_mode only: the management VM also runs checkd and nuthatch (monitoring role): every
+# cluster VM and service, at https://<management VM>:7780/, and an item in the console's
+# menu. Its admin password is nuthatch_admin_password in the vault. Single and two server
+# builds have no management VM, and no Nuthatch.
+cluster_monitoring: true
+# cluster_mode only, with a SigNoz VM (group signoz; configure.sh asks): application monitoring.
+# Its web interface's port; OpenTelemetry comes in on 4317 (gRPC) and 4318 (HTTP).
+signoz_port: 8080
+# Every other cluster VM runs checkd-agent (monitoring_agent role), which connects out to
+# checkd on the management VM over TLS and runs that VM's own checks: disk, memory, load,
+# security updates and reboots waiting, and on a TAK host Guard Dog's /health.
 checkd_version: 0.1.0
-checkd_workers_port: 4730                # the witness's workers listener (TLS)
+checkd_workers_port: 4730                # the management VM's workers listener (TLS)
 checkd_workers_dir: /etc/checkd/workers
 checkd_engine_name: checkd               # the name in the engine's certificate
 checkd_http: 127.0.0.1:6559              # checkd's HTTP API (/metrics), for nuthatch

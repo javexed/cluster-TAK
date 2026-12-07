@@ -13,7 +13,7 @@
 #   echo '{"op": "restart"}' | sudo tee /var/lib/infratak-ops/requests/$id.json
 #   sudo systemctl start infratak-cluster-op@$id; journalctl -fu infratak-cluster-op@$id
 - name: Cluster operations on the management VM
-  hosts: "{{ cluster_ops_host_group | default('pg_witness') }}"
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
   gather_facts: true
   become: true
   vars:
@@ -78,3 +78,28 @@
         name: cluster_ops
       vars:
         cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
+
+# Each member's Guard Dog names the console in what it refuses ("use Cluster operations at
+# ..."): management_url in /etc/takguard/cluster.json, where the member has one.
+- name: The members know where the console is
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    mgmt: "{{ groups[cluster_ops_host_group | default('management')][0] }}"
+    management_url: "https://{{ hostvars[mgmt].ansible_host }}:{{ console_port }}"
+  tasks:
+    - name: The member's cluster.json
+      ansible.builtin.slurp:
+        src: /etc/takguard/cluster.json
+      register: member_cluster_json
+      failed_when: false
+
+    - name: With the console's address
+      ansible.builtin.copy:
+        content: "{{ member_cluster_json.content | b64decode | from_json | combine({'management_url': management_url}) | to_nice_json }}\n"
+        dest: /etc/takguard/cluster.json
+        mode: preserve
+      when:
+        - member_cluster_json.content is defined
+        - cluster_ops_console | default(true) | bool

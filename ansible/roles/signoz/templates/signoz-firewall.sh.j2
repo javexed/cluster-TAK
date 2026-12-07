@@ -1,0 +1,19 @@
+#!/bin/bash
+# Managed by infra-TAK-deploy (roles/signoz). Docker publishes SigNoz's ports through its own
+# iptables chains, which ufw's rules never see: the filter is DOCKER-USER, which Docker sends
+# every forwarded packet through first. Run by signoz-firewall.service after Docker starts.
+set -eu
+iptables -N DOCKER-USER 2>/dev/null || true
+iptables -F DOCKER-USER
+iptables -A DOCKER-USER -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN
+# Containers talking to each other and out.
+iptables -A DOCKER-USER ! -i {{ ansible_default_ipv4.interface }} -j RETURN
+{% for src in signoz_allowed_from %}
+iptables -A DOCKER-USER -p tcp -s {{ src }} --dport {{ signoz_port }} -j RETURN
+{% else %}
+iptables -A DOCKER-USER -p tcp --dport {{ signoz_port }} -j RETURN
+{% endfor %}
+{% for src in signoz_ingest_from %}
+iptables -A DOCKER-USER -p tcp -s {{ src }} -m multiport --dports 4317,4318 -j RETURN
+{% endfor %}
+iptables -A DOCKER-USER -j DROP

@@ -1,6 +1,7 @@
 # Managed by infra-TAK-deploy (roles/cluster_ops): the cluster's VMs, from the build's
-# inventory. The TAK members; for OS patches also the database VMs, the witness and the load
-# balancers (tak_lb, with the address they share as tak_lb_vip), when the build has them.
+# inventory. The TAK members; for OS patches also the database VMs, the witness, the load
+# balancers (tak_lb, with the address they share as tak_lb_vip), the SigNoz VM and the
+# management VM (this one), when the build has them.
 {% macro host(h, indent) %}
 {{ ' ' * indent }}{{ h }}:
 {{ ' ' * indent }}  ansible_host: {{ hostvars[h].ansible_host | default(h) }}
@@ -20,7 +21,7 @@ all:
         ansible_become: true
         ansible_ssh_private_key_file: {{ cluster_ops_home }}/.ssh/id_ed25519
         cluster_user_store: {{ cluster_user_store | default('file') }}
-{% for group in ['tak_db', 'pg_witness', 'tak_lb'] if groups[group] | default([]) | length > 0 %}
+{% for group in ['tak_db', 'pg_witness', 'tak_lb', 'signoz', 'management'] if groups[group] | default([]) | length > 0 %}
     {{ group }}:
       hosts:
 {% for h in groups[group] %}{{ host(h, 8) }}{% endfor %}

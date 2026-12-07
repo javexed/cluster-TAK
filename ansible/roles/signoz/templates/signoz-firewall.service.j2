@@ -1,0 +1,14 @@
+# Managed by infra-TAK-deploy (roles/signoz).
+[Unit]
+Description=SigNoz: who may reach its published ports (DOCKER-USER)
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/signoz-firewall
+
+[Install]
+WantedBy=docker.service
