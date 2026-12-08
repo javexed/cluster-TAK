@@ -1,0 +1,130 @@
+---
+# Your own computer, for a cluster on private names (web_cert_mode internal or custom): the
+# names the management VM's console serves, in /etc/hosts, and with the console's own CA
+# (internal) its root in the system's trust store, so browsers trust the pages without a
+# warning. Run it on the computer you browse from, the one running Ansible; it needs sudo there:
+#
+#   ansible-playbook -i inventory/hosts.yml workstation.yml -K
+#   ansible-playbook -i inventory/hosts.yml workstation.yml -K -e workstation_state=absent
+#
+# The names come from the console's Caddyfile: each of its pages to the management VM, the
+# cluster's name to the load balancers' address. Phones and other computers are not covered:
+# give them the names in your network's DNS, and install the root from the console's Caddy page.
+# Linux only: Arch, Debian and Ubuntu, Fedora and RHEL trust stores.
+- name: The management console's names and root
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: A mode with private names
+      ansible.builtin.assert:
+        that: web_cert_mode in ['internal', 'custom']
+        fail_msg: >-
+          web_cert_mode is '{{ web_cert_mode }}': {{ 'nothing to add (no names, no CA)'
+          if web_cert_mode == 'self-signed' else "Let's Encrypt names are in public DNS, and its
+          root is already trusted" }}.
+        quiet: true
+      when: workstation_state | default('present') == 'present'
+
+    - name: The console's Caddyfile
+      ansible.builtin.slurp:
+        src: /etc/caddy/Caddyfile
+      register: ws_caddyfile
+
+    # A site's address line: a bare name opening a block at column 0 (not a comment, a snippet,
+    # the global block or an http:// site).
+    - name: The names it serves
+      ansible.builtin.set_fact:
+        ws_names: >-
+          {{ ws_caddyfile.content | b64decode
+             | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*[a-z0-9]) \{$') | unique }}
+
+    - name: The console's own CA root
+      ansible.builtin.slurp:
+        src: /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+      register: ws_root
+      when: web_cert_mode == 'internal'
+
+- name: This computer
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: "{{ workstation_become | default(true) }}"
+  vars:
+    mgmt: "{{ groups['management'][0] }}"
+    vip: "{{ hostvars[groups['tak_lb'][0]].tak_lb_vip if groups['tak_lb'] | default([]) | length > 0 else '' }}"
+    state: "{{ workstation_state | default('present') }}"
+    # Where this computer keeps them; the tests point them elsewhere.
+    hosts_file: "{{ workstation_hosts_file | default('/etc/hosts') }}"
+    anchor_name: "infra-tak-{{ web_domain | default('lab', true) }}.crt"
+  tasks:
+    - name: present or absent
+      ansible.builtin.assert:
+        that: state in ['present', 'absent']
+        fail_msg: workstation_state is present or absent.
+        quiet: true
+
+    - name: The names, in {{ hosts_file }}
+      ansible.builtin.blockinfile:
+        path: "{{ hosts_file }}"
+        marker: "# {mark} infra-TAK {{ web_domain }} (infra-TAK-deploy workstation.yml)"
+        block: |
+          {% for n in hostvars[mgmt].ws_names %}
+          {{ vip if (n == tak_cluster_name and vip) else hostvars[mgmt].ansible_host }}  {{ n }}
+          {% endfor %}
+        state: "{{ state }}"
+
+    # Which trust store: by what is installed, not by the distribution's name (Arch's
+    # derivatives call themselves something else).
+    - name: This computer's trust store
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/etc/ca-certificates/trust-source/anchors, /usr/local/share/ca-certificates, /etc/pki/ca-trust/source/anchors]
+      register: ws_stores
+      when: workstation_anchor_dir is not defined
+
+    - name: The anchors folder and how to refresh it
+      vars:
+        found: "{{ ws_stores.results | default([]) | selectattr('stat.isdir', 'defined') | selectattr('stat.isdir') | map(attribute='item') | list }}"
+      ansible.builtin.set_fact:
+        ws_anchor_dir: "{{ workstation_anchor_dir | default(found[0] | default('')) }}"
+        ws_refresh: >-
+          {{ workstation_refresh | default(
+             'update-ca-certificates --fresh' if (found[0] | default('')) == '/usr/local/share/ca-certificates'
+             else 'update-ca-trust') }}
+
+    - name: A trust store this playbook knows
+      ansible.builtin.assert:
+        that: ws_anchor_dir | length > 0
+        fail_msg: >-
+          No trust store found (Arch, Debian/Ubuntu or Fedora/RHEL layouts). Install the root
+          by hand: download it from the console's Caddy page, which has the steps for each system.
+        quiet: true
+      when: web_cert_mode == 'internal' or state == 'absent'
+
+    - name: The console's root, trusted
+      ansible.builtin.copy:
+        content: "{{ hostvars[mgmt].ws_root.content | b64decode }}"
+        dest: "{{ ws_anchor_dir }}/{{ anchor_name }}"
+        mode: '0644'
+      register: ws_anchor_added
+      when: state == 'present' and web_cert_mode == 'internal'
+
+    - name: Not any more
+      ansible.builtin.file:
+        path: "{{ ws_anchor_dir }}/{{ anchor_name }}"
+        state: absent
+      register: ws_anchor_removed
+      when: state == 'absent' or web_cert_mode != 'internal'
+
+    - name: The trust store takes it
+      ansible.builtin.command: "{{ ws_refresh }}"
+      changed_when: true
+      when: ws_anchor_added is changed or ws_anchor_removed is changed
+
+    - name: What to open
+      ansible.builtin.debug:
+        msg: >-
+          {{ hostvars[mgmt].ws_names | map('regex_replace', '^', 'https://') | join('  ') }}
+          {{- '  (restart the browser once, for the new root)' if ws_anchor_added is changed else '' }}
+      when: state == 'present'

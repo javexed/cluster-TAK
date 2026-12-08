@@ -74,6 +74,23 @@ ansible-playbook site.yml --ask-vault-pass
 ansible-playbook verify.yml --ask-vault-pass
 ```
 
+### Your own computer, for a cluster on private names
+
+With `web_cert_mode` `internal` (the management console's own CA) or `custom` on names only
+your network knows, `workstation.yml` sets up the computer you run Ansible from and browse
+on. It puts the console's names in `/etc/hosts`: each page goes to the management VM, and the
+cluster's name to the load balancers. With `internal` it also adds the console's root CA to the
+system trust store, so browsers trust the pages.
+
+```bash
+ansible-playbook workstation.yml --ask-vault-pass -K                              # add
+ansible-playbook workstation.yml --ask-vault-pass -K -e workstation_state=absent  # take out
+```
+
+It needs sudo on that computer (`-K`) and covers Linux only: Arch, Debian/Ubuntu and
+Fedora/RHEL trust stores, found by what is installed. Phones and other computers need the
+names in your network's DNS, and the root installed from the console's Caddy page.
+
 ## How the unattended install works, and why it is built this way
 
 `start.sh` is interactive in exactly one place — it prompts for the console admin
