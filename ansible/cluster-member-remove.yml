@@ -1,0 +1,178 @@
+---
+# Take one member out of a running TAK cluster, while the others keep serving.
+#
+#   ansible-playbook site.yml ...                                   (adding one: see site.yml)
+#   ansible-playbook cluster-member-remove.yml -e member=<inventory name>
+#
+# 1. refused: the primary, the last secondary, or any other member not healthy
+# 2. the load balancers drop its backends: no new client goes to it
+# 3. the member drains (Guard Dog's stop: its clients reconnect to the others through the
+#    cluster address), its Ignite server stops (the grid carries on with the others), and its
+#    NATS server, Ignite server and member start are disabled: a reboot does not bring it back
+# 4. the other members stop counting it: overlay peers, NATS routes (reloaded), cluster.json,
+#    firewall rules
+# 5. if it ran the second config service, the next secondary takes that over (restarted alone)
+# 6. every remaining member's Guard Dog sees the smaller cluster, healthy
+#
+# Then remove its VM (tofu: its address from tak_secondary_ips), regenerate the inventory
+# (inventory-from-outputs.sh) and run site.yml: the database's access list, Nuthatch, the
+# collectors and the runner's inventory follow the inventory.
+- name: Can this member leave
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: A secondary, and at least one other stays
+      ansible.builtin.assert:
+        that:
+          - member is defined
+          - member in groups['tak_secondary']
+          - groups['tak_secondary'] | length >= 2
+        fail_msg: >-
+          -e member=<name> names a secondary (tak_secondary), and the cluster keeps at least one
+          other. The primary is not removed with this.
+        quiet: true
+
+- name: The other members are healthy
+  hosts: tak_hosts:!{{ member }}
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Guard Dog says so
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+      changed_when: false
+
+# First, so no new client is sent to it; HAProxy's reload keeps its open sessions until the
+# member stops, and those clients reconnect through the cluster address to the others.
+- name: The load balancers drop it
+  hosts: tak_lb
+  gather_facts: true
+  become: true
+  vars:
+    tak_cluster_leaving: ["{{ member }}"]
+  roles:
+    - role: tak_lb
+      when: cluster_mode | bool
+
+- name: The member drains and stops
+  hosts: "{{ member }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Its part (cluster.json)
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: Stop its TAK (Guard Dog's stop; the load balancers move its clients)
+      ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+    - name: Its member start, Ignite server and NATS server do not come back
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: stopped
+        enabled: false
+      loop:
+        - tak-cluster-start.service
+        - "{{ cluster_member.ignite_unit }}.service"
+        - takclusterguard.timer
+
+    - name: Its NATS server goes
+      ansible.builtin.command: docker rm -f {{ tak_nats_name | default('tak-nats') }}
+      changed_when: true
+      failed_when: false
+
+- name: The others stop counting it
+  hosts: tak_hosts:!{{ member }}
+  gather_facts: true
+  become: true
+  vars:
+    tak_cluster_leaving: ["{{ member }}"]
+  tasks:
+    - name: Members, peers
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: facts
+
+    - name: Overlay peers
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: overlay
+
+    - name: NATS routes
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: nats
+
+    - name: cluster.json
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: guarddog
+
+    - name: Firewall
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: firewall
+
+    # The rules roles/tak_cluster made from it (overlay.yml), as they were made.
+    - name: Firewall - nothing more from the member
+      community.general.ufw:
+        rule: allow
+        proto: "{{ item.proto }}"
+        port: "{{ item.port }}"
+        from_ip: "{{ hostvars[member].ansible_host }}"
+        comment: "tak-cluster (Ansible): {{ item.why }}"
+        delete: true
+      loop:
+        - {proto: udp, port: '4789', why: 'VXLAN overlay from a member'}
+        - {proto: tcp, port: '47100:47199', why: 'Ignite communication from a member'}
+        - {proto: tcp, port: '47500:47599', why: 'Ignite discovery from a member'}
+      loop_control:
+        label: "{{ item.why }}"
+
+# The second config service runs on the first secondary (tak_second_config). If that was the
+# member, the next one is now first: its cluster.json says config, and it starts it when it
+# restarts - now, alone, while the others serve.
+- name: The second config service moves with it
+  hosts: "{{ (groups['tak_secondary'] | reject('equalto', member) | list)[0] }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: This member's part now
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: Restarted alone, to run config
+      when:
+        - tak_second_config | default(true) | bool
+        - member == groups['tak_secondary'][0]
+      block:
+        - name: Stop
+          ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+        - name: Start
+          ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: The smaller cluster is healthy
+  hosts: tak_hosts:!{{ member }}
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Guard Dog counts the members left, and calls them healthy
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/cluster
+        return_content: true
+      register: cluster_view
+      until:
+        - cluster_view.json.members | default(0) == groups['tak_hosts'] | length - 1
+        - cluster_view.json.reachable | default(0) == groups['tak_hosts'] | length - 1
+        - cluster_view.json.grid_ok | default(false)
+        - cluster_view.json.nats_link_ok | default(false)
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Next
+      ansible.builtin.debug:
+        msg: >-
+          {{ member }} is out of the cluster. Remove its VM (tofu: its address from
+          tak_secondary_ips), run inventory-from-outputs.sh, then site.yml.
+      run_once: true

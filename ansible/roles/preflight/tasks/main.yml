@@ -1,83 +1,13 @@
 ---
-# Verify what Bicep left behind.
-#
-# The overlay checks run only when cluster_mode is true. In the basic single-box build
-# there is no overlay to be wrong - but the data disk, the install order and egress all
-# still are, so those checks are unconditional.
+# Verify what Bicep or tofu left behind: the data disk, the install order and egress.
+# A cluster's VXLAN overlay is roles/tak_cluster's (stage 6), which builds it and proves it:
+# every peer answers across it, full-size and unfragmented.
 
 - name: Wait for cloud-init before checking what it built
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/wait_cloud_init.yml"
 
 - name: Keep cloud-init's instance across snippet changes
   ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cloud_init_keep_instance.yml"
-
-- name: Collect overlay state
-  when: cluster_mode | bool
-  block:
-    - name: Read the VXLAN forwarding database
-      ansible.builtin.command: bridge fdb show dev vxlan-tak
-      register: fdb
-      changed_when: false
-
-    - name: Read bridge multicast snooping
-      ansible.builtin.slurp:
-        src: /sys/class/net/br-tak/bridge/multicast_snooping
-      register: snooping
-
-    - name: Read interface MTUs
-      ansible.builtin.command: "cat /sys/class/net/{{ item }}/mtu"
-      register: mtus
-      changed_when: false
-      loop: [ vxlan-tak, br-tak ]
-  rescue:
-    - name: Overlay is not present
-      ansible.builtin.fail:
-        msg: >-
-          The VXLAN overlay is missing on {{ inventory_hostname }}. cloud-init should
-          have created it. Check `systemctl status tak-overlay` and
-          `journalctl -u tak-overlay` before going any further.
-
-- name: Overlay service is running
-  ansible.builtin.systemd:
-    name: tak-overlay
-  register: overlay_svc
-  changed_when: false
-  when: cluster_mode | bool
-
-- name: Assert the overlay unit is active
-  ansible.builtin.assert:
-    that: overlay_svc.status.ActiveState == 'active'
-    fail_msg: "tak-overlay is {{ overlay_svc.status.ActiveState }}, expected active."
-  when: cluster_mode | bool
-
-- name: Assert every peer has a head-end replication entry
-  ansible.builtin.assert:
-    that: fdb.stdout is search('00:00:00:00:00:00.*dst ' ~ (item | regex_escape))
-    fail_msg: >-
-      No FDB entry for peer {{ item }}. Multicast will not reach it, so Ignite
-      discovery cannot form a grid. Check PEER_IPS in /etc/tak-overlay.env.
-  loop: "{{ overlay_peers }}"
-  when: cluster_mode | bool
-
-- name: Assert multicast snooping is off
-  ansible.builtin.assert:
-    that: (snooping.content | b64decode | trim) == '0'
-    fail_msg: >-
-      br-tak has multicast snooping enabled and there is no IGMP querier on this
-      segment, so multicast will be dropped rather than flooded.
-  when: cluster_mode | bool
-
-- name: Assert the overlay MTU
-  ansible.builtin.assert:
-    that: item.stdout | int == overlay_mtu
-    fail_msg: >-
-      MTU on {{ item.item }} is {{ item.stdout }}, expected {{ overlay_mtu }}. An MTU
-      mismatch shows up as large messages failing while small ones work - do not
-      continue with this unresolved.
-  loop: "{{ mtus.results }}"
-  loop_control:
-    label: "{{ item.item }}"
-  when: cluster_mode | bool
 
 # By what the disk IS, not what the kernel called it. Azure does not keep SCSI names stable
 # across boots: the data disk is formatted whole and can enumerate as /dev/sda, while the OS

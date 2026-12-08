@@ -1,10 +1,11 @@
 ---
 # Stages 1 to 5 of the post-Bicep runbook.
 #
-# With cluster_mode false (the current direction) this is the whole build bar the
-# console certificate and the hardening stages, which are console work. With
-# cluster_mode true it stops short of the cluster conversion, which is Phase 1
-# engineering and deliberately not automated here - see README.md.
+# With cluster_mode false this is the whole build bar the console certificate and the
+# hardening stages, which are console work. With cluster_mode true it also makes the members
+# one cluster (stage 6, roles/tak_cluster and roles/tak_lb), and it is how a member is added:
+# put its VM in the inventory and run it again. Members already in the cluster are not
+# reinstalled; a new one joins without stopping the others.
 #
 #   ../provision.sh                                 # does all of this, one stage at a time
 #   ./inventory-from-outputs.sh                     # hosts.yml + 91-infra.yml from the deployment
@@ -122,12 +123,48 @@
     - role: postgres
       when: local_database | bool
 
+# cluster_mode: which members already run as cluster members (Guard Dog's member start is
+# enabled and cluster.json written). The console steps below (infra-TAK, TAK, Guard Dog) run
+# only on the others; a member in the cluster is changed by cluster operations.
+- name: Members already in the cluster
+  hosts: tak_hosts
+  tags: [always]
+  gather_facts: false
+  tasks:
+    - name: Guard Dog's member start enabled, and cluster.json written
+      ansible.builtin.shell: systemctl is-enabled --quiet tak-cluster-start && test -f /etc/takguard/cluster.json
+      register: cluster_member_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: cluster_mode | bool
+
+    - name: Joined, or joining
+      ansible.builtin.set_fact:
+        tak_cluster_joined: "{{ cluster_mode | bool and cluster_member_state.rc | default(1) == 0 }}"
+
+    - name: Grouped for the join (stage 6)
+      ansible.builtin.group_by:
+        key: "{{ 'tak_joining' if cluster_mode | bool and not tak_cluster_joined else 'tak_joined' }}"
+      changed_when: false
+
+# Load balancers on VMs (Proxmox), before any TAK install: with the database behind them
+# (pg_host their address), a new member must be let through before infra-TAK deploys TAK on
+# it. Its client-port backends stay down until it joins the cluster.
+- name: Load balancers
+  hosts: tak_lb
+  tags: [cluster]
+  roles:
+    - role: tak_lb
+      when: cluster_mode | bool
+
 - name: Install infra-TAK
   hosts: tak_hosts
   tags: [infratak]
   serial: 1                      # staggered: start.sh is heavy on CPU and apt
   roles:
-    - infratak
+    - role: infratak
+      when: not tak_cluster_joined | bool
 
 - name: Deploy TAK Server on the cert primary
   hosts: tak_primary
@@ -136,13 +173,16 @@
     takserver_provision_db: true
     certstore_mode: seed
   roles:
-    - takserver
+    - role: takserver
+      when: not tak_cluster_joined | bool
     # The shared certificate store is where future hosts 2 and 3 would read host 1's
     # CA from. It still runs in the basic build on Azure: seeding the share costs
     # nothing and it is one of the things that keeps the HA door open. On Proxmox
     # there is no Azure Files share, and with one host the cert store is local disk.
     - role: certstore
-      when: platform == 'azure'
+      when:
+        - platform == 'azure'
+        - not tak_cluster_joined | bool
 
 - name: Deploy TAK Server on the secondaries
   hosts: tak_secondary
@@ -155,11 +195,25 @@
     certstore_mode: join
   roles:
     - role: takserver
-      when: cluster_mode | bool
+      when:
+        - cluster_mode | bool
+        - not tak_cluster_joined | bool
     - role: certstore
       when:
         - cluster_mode | bool
         - platform == 'azure'
+        - not tak_cluster_joined | bool
+
+# Stage 6, cluster_mode: the members become one cluster (roles/tak_cluster): the overlay, one
+# CA, NATS, the Ignite servers, TAK's cluster settings and Guard Dog's cluster.json. On a
+# running cluster it changes nothing a member is using: a new member's peers join the overlay
+# and NATS in place, and a running Ignite server is never restarted.
+- name: The TAK cluster
+  hosts: tak_hosts
+  tags: [cluster]
+  roles:
+    - role: tak_cluster
+      when: cluster_mode | bool
 
 - name: Application Insights
   hosts: tak_hosts
@@ -170,11 +224,61 @@
     - role: appinsights
       when: enable_appinsights | default(false) | bool
 
+# On a new cluster member this also writes Guard Dog's cluster units (its member start).
 - name: Deploy Guard Dog
   hosts: tak_hosts
   tags: [guarddog]
   roles:
-    - guarddog
+    - role: guarddog
+      when: not tak_cluster_joined | bool
+
+# The members not yet in the cluster start as members. A first build: all of them, in TAK's
+# order (the primary's config first). A running cluster: only new secondaries, while the
+# others keep serving; a new primary on a running cluster is refused.
+- name: New members join the cluster
+  hosts: tak_joining
+  tags: [cluster]
+  gather_facts: false
+  tasks:
+    - name: A running cluster takes new secondaries only
+      ansible.builtin.assert:
+        that: groups['tak_joined'] | default([]) | length == 0 or groups['tak_primary'][0] not in groups['tak_joining']
+        fail_msg: The primary is not a cluster member, but other members are. Not joining it to a running cluster.
+        quiet: true
+      run_once: true
+
+    - name: The running members are healthy (Guard Dog)
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_joined'] | default([]) | intersect(groups['tak_hosts']) }}"
+      run_once: true
+
+    - name: The new member's standalone TAK stops
+      ansible.builtin.include_tasks: tasks/stop_tak_member.yml
+
+    - name: It is a member Guard Dog recognises
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: It starts as one (a first build - every member, in order)
+      ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: The load balancers take the new members
+  hosts: tak_lb
+  tags: [cluster]
+  vars:
+    tak_lb_held: []
+  roles:
+    - role: tak_lb
+      when:
+        - cluster_mode | bool
+        - groups['tak_joining'] | default([]) | length > 0
+
+# The cluster-operation runner and the console on the management VM: its inventory follows
+# this one, so a member added or removed is one the operations reach.
+- name: Cluster operations
+  ansible.builtin.import_playbook: cluster-ops.yml
+  tags: [cluster]
 
 - name: What is left to do by hand
   hosts: tak_primary
@@ -199,12 +303,7 @@
     - name: Remaining work (cluster build)
       ansible.builtin.debug:
         msg:
-          - "Three single-node TAK Servers are now installed against one database."
-          - "ONLY the primary should be running until the cluster conversion is done."
-          - "Next: docker network create {{ docker_network_name }} bound to br-tak,"
-          - "      with a DISTINCT --gateway per host as well as a distinct --ip-range:"
-          - "      both bridges share one L2 segment, so the gateway address collides."
-          - "      Then the config/messaging/api/plugins split, NATS, Ignite TLS,"
-          - "      HAProxy and tak-coherence. That is Phase 1."
-          - "Also by hand: console TLS to ssl_mode custom with the enterprise PKI certificate."
+          - "The members run as one cluster; cluster operations are on the management VM."
+          - "By hand: console TLS to ssl_mode custom with the enterprise PKI certificate."
+          - "Not yet automated: NATS and Ignite TLS (the overlay is not encrypted either)."
       when: cluster_mode | bool

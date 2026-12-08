@@ -1,0 +1,190 @@
+---
+# One Apache Ignite server per member: the grid TAK's cluster mode expects (TAK's own chart
+# runs stock Ignite as a separate StatefulSet; this is the same off Kubernetes, built the way
+# TAK's Dockerfile.takserver-ignite builds it), on the JDK TAK itself uses.
+# A running server is never restarted here: restarting one alone hands it the others' rows,
+# and restarting them all is a cluster restart. A changed configuration takes effect at the
+# next restart with the Ignite servers (cluster-restart.yml -e restart_ignite=true).
+- name: TAK's Ignite jars
+  ansible.builtin.find:
+    paths: /opt/tak/extract/WEB-INF/lib
+    patterns: ['ignite-core-*.jar', 'ignite-calcite-*.jar', 'takserver-common-*.jar']
+  register: tak_jars
+
+- name: TAK's ignite-extensions jar (5.8; 5.9 has none)
+  ansible.builtin.find:
+    paths: /opt/tak
+    patterns: 'ignite-extensions-*.jar'
+  register: ext_jar
+
+- name: The JDK TAK depends on (5.8 - 17, 5.9 - 25)
+  ansible.builtin.shell: |
+    set -o pipefail
+    v=$(dpkg-query -W -f='${Depends}' takserver takserver-core 2>/dev/null | grep -oE 'openjdk-[0-9]+' | head -1 | cut -d- -f2)
+    d=/usr/lib/jvm/java-${v:-17}-openjdk-amd64; test -x $d/bin/java && echo $d
+  args:
+    executable: /bin/bash
+  register: tak_jdk
+  changed_when: false
+  check_mode: false
+
+- name: The Ignite release TAK ships
+  ansible.builtin.set_fact:
+    tak_ignite_version: "{{ tak_jars.files | map(attribute='path') | map('basename') | select('match', 'ignite-core-') | first | regex_replace('^ignite-core-(.*)\\.jar$', '\\1') }}"
+    tak_ignite_calcite: "{{ tak_jars.files | map(attribute='path') | map('basename') | select('match', 'ignite-calcite-') | list | length > 0 }}"
+    tak_common_jar: "{{ tak_jars.files | map(attribute='path') | select('search', 'takserver-common-') | first }}"
+
+- name: Its checksum is pinned
+  ansible.builtin.assert:
+    that: tak_ignite_version in tak_ignite_sha512s
+    fail_msg: "TAK ships Ignite {{ tak_ignite_version }}; add its sha512 to tak_ignite_sha512s."
+    quiet: true
+
+- name: Where it goes
+  ansible.builtin.set_fact:
+    tak_ignite_home: /opt/{{ tak_ignite_name }}/apache-ignite-{{ tak_ignite_version }}-bin
+
+- name: Its directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop: ["/etc/{{ tak_ignite_name }}", "/opt/{{ tak_ignite_name }}"]
+
+- name: Its configuration
+  ansible.builtin.template:
+    src: ignite-config.xml.j2
+    dest: /etc/{{ tak_ignite_name }}/ignite-config.xml
+    mode: '0644'
+  register: ignite_conf
+
+- name: Apache Ignite (checksum-verified)
+  ansible.builtin.get_url:
+    url: "https://archive.apache.org/dist/ignite/{{ tak_ignite_version }}/apache-ignite-{{ tak_ignite_version }}-bin.zip"
+    dest: /opt/{{ tak_ignite_name }}-{{ tak_ignite_version }}.zip
+    checksum: "sha512:{{ tak_ignite_sha512s[tak_ignite_version] }}"
+    mode: '0644'
+    timeout: 300
+
+# Python's zipfile, so the members need no unzip; it drops the mode bits.
+- name: Unpacked
+  ansible.builtin.shell: |
+    python3 -m zipfile -e /opt/{{ tak_ignite_name }}-{{ tak_ignite_version }}.zip /opt/{{ tak_ignite_name }}
+    chmod 0755 {{ tak_ignite_home }}/bin/*.sh
+  args:
+    creates: "{{ tak_ignite_home }}/bin/ignite.sh"
+
+# As TAK's Dockerfile does: optional modules go into libs/.
+- name: The Calcite module
+  ansible.builtin.shell: cp -n {{ tak_ignite_home }}/libs/optional/ignite-calcite/*.jar {{ tak_ignite_home }}/libs/
+  args:
+    creates: "{{ tak_ignite_home }}/libs/ignite-calcite-{{ tak_ignite_version }}.jar"
+  when: tak_ignite_calcite | bool
+
+# After a TAK upgrade the previous release's jars would still be in libs/: two versions of
+# the same classes on the classpath. Only the installed ones stay.
+- name: TAK jars from other releases
+  ansible.builtin.find:
+    paths: "{{ tak_ignite_home }}/libs"
+    patterns: ['ignite-extensions-*.jar', 'takserver-common-*.jar']
+    excludes: "{{ [tak_common_jar | basename] + (ext_jar.files | map(attribute='path') | map('basename') | list) }}"
+  register: stale_jars
+
+- name: Removed
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ stale_jars.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
+  register: stale_removed
+
+# TAK's caches carry node filters defined in takserver-common (and, before 5.9, SQL
+# functions in ignite-extensions); with peer class loading off, a server that joins after
+# TAK made the caches must have them on its classpath, or it halts (ClassNotFoundException).
+- name: TAK's classes on the server's classpath
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ tak_ignite_home }}/libs/"
+    remote_src: true
+    mode: '0644'
+  loop: "{{ [tak_common_jar] + (ext_jar.files | map(attribute='path') | list) }}"
+  register: tak_classes
+
+- name: Its unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/{{ tak_ignite_name }}.service
+    mode: '0644'
+    content: |
+      # Managed by infra-TAK-deploy (roles/tak_cluster).
+      [Unit]
+      Description=Ignite server for the TAK cluster
+      After=network-online.target tak-overlay.service
+      Wants=network-online.target
+      Requires=tak-overlay.service
+      # Before Guard Dog's member start: up before TAK at boot, and at shutdown stopped only
+      # after the member has drained (tak-cluster-start.sh stop).
+      Before=tak-cluster-start.service
+
+      [Service]
+      Environment=IGNITE_HOME={{ tak_ignite_home }}
+      Environment=JAVA_HOME={{ tak_jdk.stdout }}
+      Environment="JVM_OPTS=-Djava.net.preferIPv4Stack=true -Xms{{ tak_ignite_heap }} -Xmx{{ tak_ignite_heap }}"
+      Environment=IGNITE_QUIET=false
+      ExecStart={{ tak_ignite_home }}/bin/ignite.sh /etc/{{ tak_ignite_name }}/ignite-config.xml
+      # Ignite halts with exit code 0 on a critical failure, so on-failure would never fire.
+      Restart=always
+      RestartSec=10
+
+      [Install]
+      WantedBy=multi-user.target
+  register: ignite_unit
+
+# Ignite never merges grids, and servers starting together with no grid to join can form
+# several: at a cold boot a secondary's server waits (up to 3 minutes, then starts anyway)
+# for the primary's to listen, and joins its grid.
+- name: A secondary's waits for the primary's at boot
+  when: inventory_hostname not in groups['tak_primary']
+  block:
+    - name: Drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/{{ tak_ignite_name }}.service.d
+        state: directory
+        mode: '0755'
+
+    - name: The wait
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/{{ tak_ignite_name }}.service.d/wait-primary.conf
+        mode: '0644'
+        content: |
+          [Unit]
+          After=network-online.target
+
+          [Service]
+          TimeoutStartSec=300
+          ExecStartPre=/bin/bash -c 'for i in $(seq 1 36); do (exec 3<>/dev/tcp/{{ hostvars[groups['tak_primary'][0]].tak_overlay_ip }}/47500) 2>/dev/null && exit 0; sleep 5; done; exit 0'
+      register: ignite_wait
+
+- name: Is it running
+  ansible.builtin.command: systemctl is-active {{ tak_ignite_name }}
+  register: ignite_active
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Enabled, and started if it was not running
+  ansible.builtin.systemd_service:
+    name: "{{ tak_ignite_name }}"
+    daemon_reload: "{{ ignite_unit is changed or ignite_wait is changed }}"
+    enabled: true
+    state: started
+
+- name: A running server keeps its old configuration until the next ordered restart
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: the Ignite server's configuration or classpath changed while
+      it ran. It takes effect at the next restart with the Ignite servers
+      (cluster-restart.yml -e restart_ignite=true).
+  when:
+    - ignite_active.stdout == 'active'
+    - ignite_conf is changed or ignite_unit is changed or tak_classes is changed or stale_removed is changed

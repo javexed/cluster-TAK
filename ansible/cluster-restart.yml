@@ -3,6 +3,8 @@
 # Clients reconnect; with the lab's members that takes about three minutes.
 #
 #   ansible-playbook -i inventory/hosts.cluster.yml cluster-restart.yml
+#   ... -e restart_ignite=true   the members' Ignite servers too, together, while TAK is
+#                                stopped (a fresh grid; roles/tak_cluster says when it is due)
 #
 # Also run by infratak-cluster-op on the management VM (roles/cluster_ops).
 - name: Ordered restart of the TAK cluster
@@ -13,5 +15,12 @@
     - name: Check the members
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
 
-    - name: Restart in order
-      ansible.builtin.include_tasks: tasks/cluster_ordered_restart.yml
+    - name: Stop every member
+      ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+    - name: The Ignite servers, together
+      ansible.builtin.include_tasks: tasks/cluster_ignite_restart.yml
+      when: restart_ignite | default(false) | bool
+
+    - name: Start them in order
+      ansible.builtin.include_tasks: tasks/cluster_start.yml

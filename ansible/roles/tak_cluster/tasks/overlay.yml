@@ -1,0 +1,97 @@
+---
+# The members' VXLAN overlay. Never restarted once up: the Ignite unit requires it, so a
+# restart would stop every member's Ignite server at once (lab, adding a fourth member).
+# The script is run in place instead; it adds and removes peers without a gap.
+- name: Overlay settings
+  ansible.builtin.copy:
+    dest: /etc/tak-overlay.env
+    mode: '0644'
+    content: |
+      # Managed by infra-TAK-deploy (roles/tak_cluster).
+      VXLAN_ID={{ tak_overlay_vxlan_id }}
+      VXLAN_DEV=vxlan-tak
+      BRIDGE_DEV=br-tak
+      SELF_IP={{ ansible_host }}
+      PEER_IPS="{{ tak_cluster_peer_ips | join(' ') }}"
+      OVERLAY_MTU={{ tak_overlay_mtu }}
+      OVERLAY_IP={{ tak_overlay_ip }}/{{ tak_overlay_prefix }}
+  register: overlay_env
+
+- name: The overlay script
+  ansible.builtin.template:
+    src: tak-overlay-up.j2
+    dest: /usr/local/sbin/tak-overlay-up
+    mode: '0755'
+  register: overlay_script
+
+- name: Its unit
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/tak-overlay.service
+    mode: '0644'
+    content: |
+      # Managed by infra-TAK-deploy (roles/tak_cluster).
+      [Unit]
+      Description=TAK cluster VXLAN overlay
+      After=network-online.target
+      Wants=network-online.target
+      Before=docker.service
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/local/sbin/tak-overlay-up
+
+      [Install]
+      WantedBy=multi-user.target
+
+- name: Is the overlay up
+  ansible.builtin.command: systemctl is-active tak-overlay
+  register: overlay_active
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Up for the first time
+  ansible.builtin.systemd_service:
+    name: tak-overlay
+    daemon_reload: true
+    enabled: true
+    state: started
+  when: overlay_active.stdout != 'active'
+
+- name: Peers changed on a running overlay
+  ansible.builtin.command: /usr/local/sbin/tak-overlay-up
+  changed_when: true
+  when:
+    - overlay_active.stdout == 'active'
+    - overlay_env is changed or overlay_script is changed
+
+# Only between the members: VXLAN from each peer's own address, everything arriving on the
+# overlay bridge (NATS, Ignite), and Ignite's ports on the members' own addresses, which it
+# may also advertise.
+- name: Firewall - from each peer
+  community.general.ufw:
+    rule: allow
+    proto: "{{ item.1.proto }}"
+    port: "{{ item.1.port }}"
+    from_ip: "{{ item.0 }}"
+    comment: "tak-cluster (Ansible): {{ item.1.why }}"
+  loop: "{{ tak_cluster_peer_ips | product([
+             {'proto': 'udp', 'port': '4789', 'why': 'VXLAN overlay from a member'},
+             {'proto': 'tcp', 'port': '47100:47199', 'why': 'Ignite communication from a member'},
+             {'proto': 'tcp', 'port': '47500:47599', 'why': 'Ignite discovery from a member'}]) | list }}"
+  loop_control:
+    label: "{{ item.1.why }} {{ item.0 }}"
+
+- name: Firewall - the overlay bridge
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: br-tak
+    comment: "tak-cluster (Ansible): overlay bridge (NATS, Ignite)"
+
+- name: Every peer answers across the overlay, full-size and unfragmented
+  ansible.builtin.command: ping -c 3 -W 2 -M do -s {{ tak_overlay_mtu - 28 }} {{ hostvars[item].tak_overlay_ip }}
+  loop: "{{ tak_cluster_members | reject('equalto', inventory_hostname) | list }}"
+  changed_when: false
+  check_mode: false

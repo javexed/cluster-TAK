@@ -1,0 +1,26 @@
+---
+# The whole member, in order. site.yml runs it on every member (cluster_mode); adding a member
+# runs it again everywhere: on a running cluster it changes only what the new member needs.
+- name: The cluster's members
+  ansible.builtin.include_tasks: facts.yml
+
+- name: Overlay
+  ansible.builtin.include_tasks: overlay.yml
+
+- name: Certificates
+  ansible.builtin.include_tasks: certs.yml
+
+- name: NATS
+  ansible.builtin.include_tasks: nats.yml
+
+- name: Ignite
+  ansible.builtin.include_tasks: ignite.yml
+
+- name: TAK's cluster settings
+  ansible.builtin.include_tasks: convert.yml
+
+- name: Guard Dog's cluster.json
+  ansible.builtin.include_tasks: guarddog.yml
+
+- name: Firewall
+  ansible.builtin.include_tasks: firewall.yml

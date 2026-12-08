@@ -1,0 +1,37 @@
+---
+- name: The members it balances (tak_cluster_leaving is left out while a member leaves)
+  ansible.builtin.set_fact:
+    tak_lb_members: "{{ groups['tak_hosts'] | reject('in', tak_cluster_leaving | default([])) | list }}"
+    tak_lb_pg_backends: >-
+      {{ groups['tak_db'] | default([]) | map('extract', hostvars, 'ansible_host') | list
+         if pg_ha | default('none') == 'patroni' and groups['tak_db'] | default([]) | length > 1 else [] }}
+
+- name: HAProxy and keepalived
+  ansible.builtin.apt:
+    name: [haproxy, keepalived]
+    update_cache: true
+    cache_valid_time: 3600
+
+# HAProxy binds the client ports on every address, so it already listens when keepalived
+# moves the cluster's address here.
+- name: HAProxy's configuration
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    mode: '0644'
+    validate: haproxy -c -f %s
+  notify: Reload haproxy
+
+- name: keepalived's configuration
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    mode: '0644'
+  notify: Reload keepalived
+
+- name: Both run
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [haproxy, keepalived]
