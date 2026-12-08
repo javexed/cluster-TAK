@@ -78,24 +78,53 @@
       failed_when: room.rc != 0
       when: db_maintenance_mode == 'reindex'
 
+    # Compared with the same list after the work: only what this run left invalid fails it.
+    - name: Indexes already invalid
+      ansible.builtin.command: >-
+        psql -XAt -d {{ db }} -c "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1"
+      register: invalid_before
+      changed_when: false
+      when: db_maintenance_mode != 'report'
+
     - name: VACUUM (ANALYZE)
       ansible.builtin.command: psql -X -d {{ db }} -v ON_ERROR_STOP=1 -c 'VACUUM (ANALYZE)'
       register: work
       when: db_maintenance_mode == 'vacuum'
 
-    - name: REINDEX DATABASE CONCURRENTLY (the system catalogs are skipped)
-      ansible.builtin.command: psql -X -d {{ db }} -v ON_ERROR_STOP=1 -c 'REINDEX DATABASE CONCURRENTLY'
-      register: work
+    # A REINDEX CONCURRENTLY that fails part-way leaves an invalid copy behind (*_ccnew): the
+    # original index still serves, and the copy only takes space and slows writes.
+    - name: REINDEX
       when: db_maintenance_mode == 'reindex'
+      block:
+        - name: REINDEX DATABASE CONCURRENTLY (the system catalogs are skipped)
+          ansible.builtin.command: psql -X -d {{ db }} -v ON_ERROR_STOP=1 -c 'REINDEX DATABASE CONCURRENTLY'
+          register: work
+      rescue:
+        - name: What the failed REINDEX left invalid
+          ansible.builtin.command: >-
+            psql -XAt -d {{ db }} -c "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1"
+          register: invalid_after_failure
+          changed_when: false
 
-    # A REINDEX CONCURRENTLY that fails part-way leaves an invalid copy behind (*_ccnew).
-    - name: No index left invalid
+        - name: Stop the run
+          ansible.builtin.fail:
+            msg: >-
+              REINDEX stopped: {{ ansible_failed_result.stderr | default(ansible_failed_result.msg) | default('') | trim }}.
+              Left invalid by it: {{ invalid_after_failure.stdout_lines | difference(invalid_before.stdout_lines) | join(', ') or 'none' }}.
+              The original indexes still serve; drop each leftover with DROP INDEX CONCURRENTLY <name>, then run reindex again.
+
+    - name: No index left invalid by this run
       ansible.builtin.command: >-
-        psql -XAt -d {{ db }} -c "SELECT string_agg(indexrelid::regclass::text, ', ') FROM pg_index WHERE NOT indisvalid"
+        psql -XAt -d {{ db }} -c "SELECT indexrelid::regclass::text FROM pg_index WHERE NOT indisvalid ORDER BY 1"
       register: invalid
       changed_when: false
-      failed_when: invalid.stdout | trim != ''
+      failed_when: invalid.stdout_lines | difference(invalid_before.stdout_lines) | length > 0
       when: db_maintenance_mode != 'report'
+
+    - name: Invalid from before this run (not its doing)
+      ansible.builtin.debug:
+        msg: "Already invalid before this run: {{ invalid_before.stdout_lines | join(', ') }}"
+      when: db_maintenance_mode != 'report' and invalid_before.stdout_lines | length > 0
 
     - name: After
       ansible.builtin.command: psql -X -d {{ db }} -v ON_ERROR_STOP=1

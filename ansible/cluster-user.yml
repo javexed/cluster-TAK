@@ -23,6 +23,8 @@
 # password keeps the groups and role.
 - name: TAK users and groups on every cluster member
   hosts: tak_hosts
+  # One member failing a check stops the whole run: a member left out would miss the change.
+  any_errors_fatal: true
   gather_facts: false
   become: true
   vars:
