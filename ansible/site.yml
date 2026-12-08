@@ -304,7 +304,7 @@
       ansible.builtin.debug:
         msg:
           - "The members run as one cluster; cluster operations are on the management VM."
-          - "Web certificate: on the management console's Caddy page (Let's Encrypt or"
-          - "  upload), then the Web certificate (8446) cluster operation for the members."
+          - "Web certificate: {{ web_cert_mode }} (web_cert_mode; configure.sh asks). Change it"
+          - "  on the management console's Caddy page, or in 90-site.yml and run cluster-ops.yml."
           - "Not yet automated: NATS and Ignite TLS (the overlay is not encrypted either)."
       when: cluster_mode | bool

@@ -24,6 +24,15 @@ platform: azure
 # means re-issuing enrolment packages fleet-wide.
 tak_service_fqdn: "tak-dev.example.com"
 
+# --- web certificate (clusters; configure.sh asks) -----------------------------
+# What browsers and enrolling phones (8446) are shown. self-signed, internal (the
+# management console's own CA), custom (your files) or fqdn (Let's Encrypt). See
+# 10-defaults.yml.
+# web_cert_mode: internal
+# web_domain: "tak.example.com"
+# web_cert_file: ""
+# web_key_file: ""
+
 # --- certificate subject ----------------------------------------------------
 # The TAK CA infra-TAK generates for client certificates (8089 mTLS), not the
 # enterprise certificate for 8446.

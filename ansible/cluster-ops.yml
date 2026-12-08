@@ -31,6 +31,18 @@
         name: infratak
       when: cluster_ops_console | default(true) | bool
 
+    - name: Install the runner
+      ansible.builtin.include_role:
+        name: cluster_ops
+      vars:
+        cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
+
+    # web_cert_mode: the console's Caddy, then the members' 8446 (operation 13). Before the
+    # console's rules below: infra-TAK's Caddy deploy opens the console's port to every address.
+    - name: The web certificate
+      ansible.builtin.include_tasks: tasks/web_cert_console.yml
+      when: cluster_ops_console | default(true) | bool
+
     # infra-TAK's start.sh opens the console's port to every address. configure.sh asks who
     # may reach it on a management VM: cluster_ops_console_allow_from, a list of CIDRs; empty
     # keeps start.sh's rule.
@@ -72,12 +84,6 @@
         proto: tcp
         delete: "{{ cluster_ops_console_allow_from | default([]) | length > 0 }}"
       when: cluster_ops_console | default(true) | bool
-
-    - name: Install the runner
-      ansible.builtin.include_role:
-        name: cluster_ops
-      vars:
-        cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
 
     # The rules for the console (above), checkd and Nuthatch (roles/monitoring) are written:
     # until now nothing on this VM turned ufw on, so they filtered nothing.

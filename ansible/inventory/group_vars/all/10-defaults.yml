@@ -164,6 +164,19 @@ ssl_mode: self-signed
 # certificate is converted to certs/files/takserver-le.jks for 8446.
 custom_cert_path: "{{ infratak_install_dir }}/.config/ssl/custom-fullchain.pem"
 
+# A cluster's web certificate (configure.sh asks). cluster-ops.yml sets it on the management VM's
+# infra-TAK console (its Caddy: the console's pages under web_domain, and the cluster's name), and
+# the web-cert operation (13) puts Let's Encrypt or your own on every member's 8446.
+#   self-signed  infra-TAK's default: nothing is set up.
+#   internal     the console's own CA (a lab, a closed network); 8446 keeps TAK's own certificate.
+#   custom       web_cert_file and web_key_file, PEM files on the machine running Ansible.
+#   fqdn         Let's Encrypt: infratak.<web_domain> resolves publicly to the management VM, the
+#                cluster's name to the load balancers, which pass 80 and 443 on to it.
+web_cert_mode: self-signed
+web_domain: ""
+web_cert_file: ""
+web_key_file: ""
+
 # Fail the drift check this far ahead of expiry. Set it to whatever your certificate
 # issuing process actually needs, not to a number that feels tidy.
 cert_expiry_warn_days: 45
