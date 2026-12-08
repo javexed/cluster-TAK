@@ -1,0 +1,21 @@
+# Managed by infra-TAK-deploy (roles/observability).
+[Unit]
+Description={{ item.description }}
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User={{ item.name }}
+Group={{ item.name }}
+ExecStart={{ item.exec }}
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/{{ item.name }}
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+# Managed by infra-TAK-deploy (roles/observability).
+apiVersion: 1
+providers:
+  - name: TAK cluster
+    folder: TAK cluster
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

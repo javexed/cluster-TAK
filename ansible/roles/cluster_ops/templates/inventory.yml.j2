@@ -1,6 +1,6 @@
 # Managed by infra-TAK-deploy (roles/cluster_ops): the cluster's VMs, from the build's
 # inventory. The TAK members; for OS patches also the database VMs, the witness, the load
-# balancers (tak_lb, with the address they share as tak_lb_vip), the SigNoz VM and the
+# balancers (tak_lb, with the address they share as tak_lb_vip), the observability VM and the
 # management VM (this one), when the build has them.
 {% macro host(h, indent) %}
 {{ ' ' * indent }}{{ h }}:
@@ -24,7 +24,7 @@ all:
         # The CA operations (roles/tak_cluster's certs step).
         platform: {{ platform }}
         tak_cluster_name: {{ hostvars[groups['tak_primary'][0]].tak_cluster_name }}
-{% for group in ['tak_db', 'pg_witness', 'tak_lb', 'signoz', 'management'] if groups[group] | default([]) | length > 0 %}
+{% for group in ['tak_db', 'pg_witness', 'tak_lb', 'observability', 'management'] if groups[group] | default([]) | length > 0 %}
     {{ group }}:
       hosts:
 {% for h in groups[group] %}{{ host(h, 8) }}{% endfor %}

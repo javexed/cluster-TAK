@@ -53,8 +53,8 @@ ansible/
     cluster_ops/              cluster only: runner unit + operations list, management VM
     monitoring/               cluster only, the management VM: checkd and nuthatch, the agents' listener
     monitoring_agent/         cluster only, every other VM: checkd-agent, its plugins (updates, reboot waiting)
-    signoz/                   cluster only, the SigNoz VM: SigNoz (Foundry, Docker Compose), its firewall
-    otel_agent/               cluster only, every VM: the OpenTelemetry Collector, sending to SigNoz
+    observability/            cluster only, the observability VM: Grafana, VictoriaMetrics, VictoriaLogs, Tempo, the OTLP gateway
+    otel_agent/               cluster only, every VM: the OpenTelemetry Collector, sending to the observability VM
   files/                      staged binaries - see files/README.md
 ```
 

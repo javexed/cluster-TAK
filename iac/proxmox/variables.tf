@@ -434,41 +434,40 @@ variable "mgmt_os_disk_gb" {
   default = 32
 }
 
-variable "signoz_ip" {
+variable "observability_ip" {
   description = <<-EOT
-    Static address for the SigNoz VM (<prefix>-signoz): application monitoring for a cluster
-    (metrics, logs and traces through OpenTelemetry, kept in ClickHouse). Empty - the default -
-    builds none. configure.sh asks on cluster builds.
+    Static address for the observability VM (<prefix>-observability): Grafana, with
+    VictoriaMetrics, VictoriaLogs and Tempo keeping the cluster's metrics, logs and traces
+    (OpenTelemetry). Empty - the default - builds none. configure.sh asks on cluster builds.
   EOT
   type        = string
   default     = ""
 }
 
-variable "signoz_vm_id" {
-  description = "Proxmox VM ID for the SigNoz VM, or null to let the provider pick."
+variable "observability_vm_id" {
+  description = "Proxmox VM ID for the observability VM, or null to let the provider pick."
   type        = number
   default     = null
 }
 
-variable "signoz_node" {
-  description = "Proxmox node for the SigNoz VM. Empty puts it on pve_node."
+variable "observability_node" {
+  description = "Proxmox node for the observability VM. Empty puts it on pve_node."
   type        = string
   default     = ""
 }
 
-# SigNoz's own minimum for ClickHouse and its collector.
-variable "signoz_cores" {
+variable "observability_cores" {
   type    = number
-  default = 4
+  default = 2
 }
 
-variable "signoz_memory_mb" {
+variable "observability_memory_mb" {
   type    = number
-  default = 8192
+  default = 4096
 }
 
-# What SigNoz keeps (ClickHouse) lives on this disk.
-variable "signoz_os_disk_gb" {
+# What VictoriaMetrics, VictoriaLogs and Tempo keep lives on this disk.
+variable "observability_os_disk_gb" {
   type    = number
-  default = 100
+  default = 60
 }

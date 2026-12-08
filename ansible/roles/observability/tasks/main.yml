@@ -1,0 +1,326 @@
+---
+# The observability VM: VictoriaMetrics, VictoriaLogs and Tempo on 127.0.0.1, the gateway
+# collector in front of them, Grafana with its data sources and dashboards, and the firewall.
+- name: A cluster build, not on Azure
+  ansible.builtin.assert:
+    that: observability_enabled | bool
+    fail_msg: The observability VM is for cluster_mode builds on Proxmox (Azure has Application Insights).
+    quiet: true
+
+- name: A Grafana admin password in the vault
+  ansible.builtin.assert:
+    that: grafana_admin_password | default('') | length >= 12 and grafana_admin_password != 'change-me'
+    fail_msg: Set grafana_admin_password in group_vars/all/99-vault.yml (12 characters or more).
+    quiet: true
+  no_log: true
+
+- name: unzip, for Grafana's plugin
+  ansible.builtin.apt:
+    name: unzip
+    update_cache: true
+    cache_valid_time: 3600
+
+# --- the stores ----------------------------------------------------------------------------
+- name: The stores' users
+  ansible.builtin.user:
+    name: "{{ item }}"
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/{{ item }}
+    create_home: false
+  loop: [victoriametrics, victorialogs, tempo]
+
+- name: Their data directories
+  ansible.builtin.file:
+    path: /var/lib/{{ item }}
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: '0750'
+  loop: [victoriametrics, victorialogs, tempo]
+
+- name: The releases
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: /var/cache/{{ item.url | basename }}
+    checksum: "sha256:{{ item.sha256 }}"
+    mode: '0644'
+  loop:
+    - {url: "{{ victoriametrics_url }}", sha256: "{{ victoriametrics_sha256 }}"}
+    - {url: "{{ victorialogs_url }}", sha256: "{{ victorialogs_sha256 }}"}
+    - {url: "{{ tempo_url }}", sha256: "{{ tempo_sha256 }}"}
+  loop_control:
+    label: "{{ item.url | basename }}"
+
+- name: A directory per release
+  ansible.builtin.file:
+    path: /opt/{{ item }}
+    state: directory
+    mode: '0755'
+  loop:
+    - victoriametrics-{{ victoriametrics_version }}
+    - victorialogs-{{ victorialogs_version }}
+    - tempo-{{ tempo_version }}
+
+- name: Unpacked
+  ansible.builtin.unarchive:
+    src: /var/cache/{{ item.url | basename }}
+    dest: /opt/{{ item.dir }}
+    remote_src: true
+    creates: /opt/{{ item.dir }}/{{ item.bin }}
+  loop:
+    - {url: "{{ victoriametrics_url }}", dir: "victoriametrics-{{ victoriametrics_version }}", bin: victoria-metrics-prod}
+    - {url: "{{ victorialogs_url }}", dir: "victorialogs-{{ victorialogs_version }}", bin: victoria-logs-prod}
+    - {url: "{{ tempo_url }}", dir: "tempo-{{ tempo_version }}", bin: tempo}
+  loop_control:
+    label: "{{ item.dir }}"
+
+# The units name the release's binary: a new version is a new path, and a restart.
+- name: Tempo's configuration
+  ansible.builtin.template:
+    src: tempo.yaml.j2
+    dest: /etc/tempo.yaml
+    mode: '0644'
+  notify: Restart tempo
+
+- name: The stores' units
+  ansible.builtin.template:
+    src: store.service.j2
+    dest: /etc/systemd/system/{{ item.name }}.service
+    mode: '0644'
+  loop:
+    - name: victoriametrics
+      description: "VictoriaMetrics: the cluster's metrics"
+      exec: >-
+        /opt/victoriametrics-{{ victoriametrics_version }}/victoria-metrics-prod
+        -storageDataPath=/var/lib/victoriametrics -retentionPeriod={{ observability_retention_days }}d
+        -httpListenAddr=127.0.0.1:{{ victoriametrics_port }} -opentelemetry.usePrometheusNaming
+    - name: victorialogs
+      description: "VictoriaLogs: the cluster's logs"
+      exec: >-
+        /opt/victorialogs-{{ victorialogs_version }}/victoria-logs-prod
+        -storageDataPath=/var/lib/victorialogs -retentionPeriod={{ observability_retention_days }}d
+        -httpListenAddr=127.0.0.1:{{ victorialogs_port }}
+    - name: tempo
+      description: "Tempo: the cluster's traces"
+      exec: /opt/tempo-{{ tempo_version }}/tempo -config.file=/etc/tempo.yaml
+  loop_control:
+    label: "{{ item.name }}"
+  notify: "Restart {{ item.name }}"
+
+- name: The stores run
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+    daemon_reload: true
+  loop: [victoriametrics, victorialogs, tempo]
+
+# --- the gateway ---------------------------------------------------------------------------
+- name: The collector's package (the gateway runs it too)
+  ansible.builtin.include_role:
+    name: otel_agent
+    tasks_from: package
+
+# The package starts this VM's own collector with its example configuration, which listens
+# on 4317 as the gateway does. It waits, stopped, for its own (roles/otel_agent, next play).
+- name: This VM's collector out of the gateway's way until it is configured
+  ansible.builtin.shell: |
+    grep -q 'Managed by infra-TAK-deploy' /etc/otelcol-contrib/config.yaml || { systemctl stop otelcol-contrib; echo stopped; }
+  register: agent_example
+  changed_when: agent_example.stdout == 'stopped'
+
+- name: The gateway's directory
+  ansible.builtin.file:
+    path: /etc/otelcol-gateway
+    state: directory
+    mode: '0755'
+
+- name: The gateway's configuration
+  ansible.builtin.template:
+    src: otelcol-gateway.yaml.j2
+    dest: /etc/otelcol-gateway/config.yaml
+    mode: '0644'
+    validate: /usr/bin/otelcol-contrib validate --config=%s
+  notify: Restart the gateway
+
+- name: Its unit
+  ansible.builtin.template:
+    src: otelcol-gateway.service.j2
+    dest: /etc/systemd/system/otelcol-gateway.service
+    mode: '0644'
+  notify: Restart the gateway
+
+- name: The gateway runs
+  ansible.builtin.systemd_service:
+    name: otelcol-gateway
+    enabled: true
+    state: started
+    daemon_reload: true
+
+# --- Grafana -------------------------------------------------------------------------------
+- name: Grafana's package
+  ansible.builtin.get_url:
+    url: "{{ grafana_url }}"
+    dest: /var/cache/{{ grafana_url | basename }}
+    checksum: "sha256:{{ grafana_sha256 }}"
+    mode: '0644'
+
+- name: Installed
+  ansible.builtin.apt:
+    deb: /var/cache/{{ grafana_url | basename }}
+  notify: Restart grafana
+
+# Holds the admin's first password: Grafana's group alone may read it.
+- name: Its configuration
+  ansible.builtin.template:
+    src: grafana.ini.j2
+    dest: /etc/grafana/grafana.ini
+    owner: root
+    group: grafana
+    mode: '0640'
+  no_log: true
+  notify: Restart grafana
+
+- name: The VictoriaLogs data source plugin
+  ansible.builtin.get_url:
+    url: "{{ victorialogs_datasource_url }}"
+    dest: /var/cache/{{ victorialogs_datasource_url | basename }}
+    checksum: "sha256:{{ victorialogs_datasource_sha256 }}"
+    mode: '0644'
+
+# One version in the plugin directory: a new one replaces the old.
+- name: The plugin's version installed
+  ansible.builtin.slurp:
+    src: /var/lib/grafana/plugins/victoriametrics-logs-datasource/plugin.json
+  register: vl_plugin_json
+  failed_when: false
+
+- name: Replaced by the pinned version
+  when: >-
+    vl_plugin_json.content is not defined
+    or (vl_plugin_json.content | b64decode | from_json).info.version != victorialogs_datasource_version
+  block:
+    - name: The old one removed
+      ansible.builtin.file:
+        path: /var/lib/grafana/plugins/victoriametrics-logs-datasource
+        state: absent
+
+    # Grafana makes it when it first starts; the plugin goes in before.
+    - name: Grafana's plugin directory
+      ansible.builtin.file:
+        path: /var/lib/grafana/plugins
+        state: directory
+        owner: grafana
+        group: grafana
+        mode: '0755'
+
+    - name: The pinned one unpacked
+      ansible.builtin.unarchive:
+        src: /var/cache/{{ victorialogs_datasource_url | basename }}
+        dest: /var/lib/grafana/plugins
+        remote_src: true
+        owner: grafana
+        group: grafana
+      notify: Restart grafana
+
+- name: The data sources and the dashboards' provider
+  ansible.builtin.template:
+    src: "{{ item }}.yaml.j2"
+    dest: /etc/grafana/provisioning/{{ item }}/tak-cluster.yaml
+    owner: root
+    group: grafana
+    mode: '0640'
+  loop: [datasources, dashboards]
+  notify: Restart grafana
+
+- name: The dashboards' directory
+  ansible.builtin.file:
+    path: /var/lib/grafana/dashboards
+    state: directory
+    owner: root
+    group: grafana
+    mode: '0750'
+
+# Grafana reads the directory again every few seconds: no restart.
+- name: The dashboards
+  ansible.builtin.copy:
+    src: dashboards/
+    dest: /var/lib/grafana/dashboards/
+    owner: root
+    group: grafana
+    mode: '0640'
+
+- name: Grafana runs
+  ansible.builtin.systemd_service:
+    name: grafana-server
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Restarted now if anything changed
+  ansible.builtin.meta: flush_handlers
+
+# --- the firewall --------------------------------------------------------------------------
+- name: Firewall - Grafana
+  community.general.ufw:
+    rule: allow
+    port: "{{ grafana_port | string }}"
+    proto: tcp
+    src: "{{ item }}"
+    comment: "observability (Ansible): Grafana"
+  loop: "{{ observability_allowed_from if observability_allowed_from else ['any'] }}"
+
+- name: Firewall - telemetry from the cluster's VMs
+  community.general.ufw:
+    rule: allow
+    port: "{{ item[1] }}"
+    proto: tcp
+    src: "{{ item[0] }}"
+    comment: "observability (Ansible): OpenTelemetry"
+  loop: "{{ observability_ingest_from | product(['4317', '4318']) | list }}"
+
+- name: The firewall
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/firewall_on.yml"
+
+# --- all answering -------------------------------------------------------------------------
+- name: The stores and Grafana answer
+  ansible.builtin.uri:
+    url: "{{ item }}"
+  loop:
+    - http://127.0.0.1:{{ victoriametrics_port }}/health
+    - http://127.0.0.1:{{ victorialogs_port }}/health
+    - http://127.0.0.1:{{ tempo_port }}/ready
+    - http://{{ ansible_host }}:{{ grafana_port }}/api/health
+  register: observability_health
+  until: observability_health.status == 200
+  retries: 30
+  delay: 5
+
+- name: The gateway runs
+  ansible.builtin.command: systemctl is-active otelcol-gateway
+  changed_when: false
+
+# The password Grafana took at its first start stays in its database: a password changed in
+# the vault since is set here.
+- name: The vault's admin password works
+  ansible.builtin.uri:
+    url: http://{{ ansible_host }}:{{ grafana_port }}/api/user
+    user: "{{ grafana_admin_user }}"
+    password: "{{ grafana_admin_password }}"
+    force_basic_auth: true
+    status_code: [200, 401]
+  register: grafana_login
+  no_log: true
+
+- name: Set to the vault's
+  ansible.builtin.command:
+    argv: [grafana, cli, --homepath, /usr/share/grafana, --config, /etc/grafana/grafana.ini, admin, reset-admin-password, "{{ grafana_admin_password }}"]
+  become_user: grafana
+  when: grafana_login.status == 401
+  no_log: true
+  changed_when: true
+
+- name: Grafana
+  ansible.builtin.debug:
+    msg: "Grafana: http://{{ ansible_host }}:{{ grafana_port }}/ (user {{ grafana_admin_user }}, grafana_admin_password in the vault)"

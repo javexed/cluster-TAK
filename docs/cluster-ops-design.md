@@ -403,7 +403,7 @@ One VM at a time, in this order. Each VM's step ends only when that VM serves ag
 | 3 | backup load balancer | as 1 | nothing |
 | 4 | active load balancer | as 1; HAProxy, keepalived or the VM restarted only when needed | when restarted, the address moves (lab: about 4 s, a few CoT messages); clients reconnect |
 | 5 | TAK members, the primary last | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
-| 6 | witness, SigNoz VM | as 1 (the witness: etcd healthy again) | nothing |
+| 6 | witness, observability VM | as 1 (the witness: etcd healthy again) | nothing |
 | 7 | management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
 
 **Two config services.** TAK's config service is the one component the other members cannot
@@ -484,15 +484,15 @@ asked, and get none of this):
 |---|---|---|
 | management (`<prefix>-mgmt`, group `management`) | the infra-TAK console with its Cluster operations page, the runner, Nuthatch and checkd (with the agents' listener) | 2 vCPU, 4 GB, 32 GB |
 | witness (`<prefix>-witness`, `pg_witness`), only with two database VMs | etcd, nothing else | 2 vCPU, 2 GB |
-| SigNoz (`<prefix>-signoz`, `signoz`), when `configure.sh`'s "Application monitoring (SigNoz) on its own VM?" says yes | SigNoz (ClickHouse, its collector) | 4 vCPU, 8 GB, 100 GB |
+| observability (`<prefix>-observability`, `observability`), when `configure.sh`'s "Observability (Grafana) on its own VM?" says yes | Grafana, VictoriaMetrics, VictoriaLogs, Tempo, an OTLP gateway | 2 vCPU, 4 GB, 60 GB |
 
-- **Proxmox:** `mgmt_ip` and `signoz_ip` in tofu; `configure.sh` asks for both when
+- **Proxmox:** `mgmt_ip` and `observability_ip` in tofu; `configure.sh` asks for both when
   `cluster_mode` is on. **Azure:** the coordinator VM from the Bicep (`enableCoordinator`,
   always on for a cluster; see `iac/azure/README.md`): no TAK, the only cluster SSH key (from
-  Key Vault). Its NSG admits the console, Nuthatch and the agents; no SigNoz VM on Azure.
-- **Application monitoring by platform** (`signoz_enabled`): SigNoz and the collectors on a
-  Proxmox cluster with a SigNoz VM; on Azure, Application Insights (backlog) instead, so never
-  SigNoz. Nuthatch is on both.
+  Key Vault). Its NSG admits the console, Nuthatch and the agents; no observability VM on Azure.
+- **Application monitoring by platform** (`observability_enabled`): Grafana and the collectors
+  on a Proxmox cluster with an observability VM; on Azure, Application Insights (backlog)
+  instead, so never Grafana. Nuthatch is on both.
 - Ansible refuses `cluster_mode` without exactly one VM in the `management` group.
 - **Why not the witness** (the lab's first home for all this): the witness is a quorum voter, and
   whatever runs there shares its fate; a three-database cluster has no witness at all. Moved in
@@ -510,14 +510,14 @@ asked, and get none of this):
 - **The members know where it is:** `cluster-ops.yml` writes `management_url` into each member's
   `/etc/takguard/cluster.json`, which Guard Dog names in what a member refuses.
 
-### Monitoring: Nuthatch and SigNoz, each a menu entry
+### Monitoring: Nuthatch and Grafana, each a menu entry
 
-| | Nuthatch | SigNoz |
+| | Nuthatch | Grafana |
 |---|---|---|
-| Answers | is every VM and service up, now | what happened, over weeks: metrics and logs |
-| Where | the management VM, `https://<mgmt>:7780/` | its own VM, `http://<signoz>:8080/` |
+| Answers | is every VM and service up, now | what happened, over weeks: metrics, logs and traces |
+| Where | the management VM, `https://<mgmt>:7780/` | its own VM, `http://<observability>:3000/` |
 | Fed by | checkd: its own checks, and checkd-agent on every other cluster VM | an OpenTelemetry Collector on every cluster VM (`roles/otel_agent`) |
-| Role | `monitoring`, `monitoring_agent` | `signoz`, `otel_agent` |
+| Role | `monitoring`, `monitoring_agent` | `observability`, `otel_agent` |
 
 - **The collectors** send each VM's metrics (CPU, memory, disk, filesystems, network, load), its
   journal from warning up, and everything its own services log (TAK's components and Guard
@@ -525,15 +525,20 @@ asked, and get none of this):
   (a stack trace kept with its line); on a database VM PostgreSQL's statistics, through a login
   that may only read them (`pg_monitor`, password `otel_postgres_password`). Pinned
   (otelcol-contrib 0.166.0), and a configuration is checked before it replaces the running one.
-- **SigNoz** is installed with SigNoz's Foundry (Docker Compose), its images pinned (a manifest
-  that still names `:latest` is refused). Docker publishes its ports past ufw, so they are
-  filtered in `DOCKER-USER`: the web interface from the console's networks and the management VM,
-  OpenTelemetry (4317, 4318) from the cluster's VMs only. The role makes the admin account
-  (`signoz_admin_password`), so nobody can claim it by opening the page first.
+- **The observability VM** runs no Docker: each piece is a pinned release, checked against its
+  sha256, under systemd. An OpenTelemetry Collector gateway takes OTLP on 4317 and 4318 (ufw:
+  the cluster's VMs only) and writes metrics to VictoriaMetrics, logs to VictoriaLogs and traces
+  to Tempo, all three listening on loopback only. Tempo turns traces into request, error and
+  latency metrics and a service graph, written to VictoriaMetrics. Grafana (port 3000, from the
+  console's networks and the management VM) has the three as provisioned datasources and four
+  provisioned dashboards in a "TAK cluster" folder: Cluster overview, Logs, PostgreSQL and
+  Services. The admin password is `grafana_admin_password`, set by the role, so nobody can claim
+  the account by opening the page first; sign-up is off.
 - **In the console:** `cluster-ops.yml` lists both in `/etc/infratak/cluster-ops.json`
   (`monitoring`), and infra-TAK shows a menu entry for each under Cluster operations. The page
-  shows the tool's state (Nuthatch: hosts and services by state, from checkd's metrics; SigNoz:
-  its version and whether its admin account exists) and opens the tool, which has its own login.
+  shows the tool's state (Nuthatch: hosts and services by state, from checkd's metrics; Grafana:
+  its version and whether its database answers, from `/api/health`) and opens the tool, which
+  has its own login.
 
 ## Security notes
 
@@ -555,7 +560,7 @@ asked, and get none of this):
    runs on the management VM and watches the TAK hosts' ports, Patroni, etcd,
    disk, memory and units. It gains checks for each TAK Server host's Guard Dog `/health` (200)
    and `/cluster` (quorum, grid, NATS link), plus the Ignite servers, NATS and the load
-   balancers. infra-TAK shows it as a menu entry (with SigNoz, 2026-12-07) instead of drawing
+   balancers. infra-TAK shows it as a menu entry (with Grafana, 2026-12-08) instead of drawing
    its own status.
    Monitoring in Nuthatch, actions in infra-TAK, cluster logic in Ansible.
 3. **Users (decided, 2026-12-06):** where the cluster uses a directory (LDAP / Authentik), user and

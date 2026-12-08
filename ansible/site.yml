@@ -76,23 +76,23 @@
         - cluster_mode | bool
         - cluster_monitoring | default(true) | bool
 
-# A cluster's application monitoring (signoz_enabled: Proxmox, with a SigNoz VM).
-- name: SigNoz
-  hosts: signoz
+# A cluster's observability (observability_enabled: Proxmox, with an observability VM).
+- name: Observability
+  hosts: observability
   tags: [monitoring]
   gather_facts: true
   roles:
-    - role: signoz
-      when: signoz_enabled | bool
+    - role: observability
+      when: observability_enabled | bool
 
-# Every cluster VM's telemetry to SigNoz.
+# Every cluster VM's telemetry to the observability VM.
 - name: OpenTelemetry collectors
   hosts: all
   tags: [monitoring]
   gather_facts: true
   roles:
     - role: otel_agent
-      when: signoz_enabled | bool
+      when: observability_enabled | bool
 
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts

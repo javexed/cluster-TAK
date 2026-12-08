@@ -1,6 +1,0 @@
----
-- name: Apply the SigNoz firewall
-  ansible.builtin.systemd_service:
-    name: signoz-firewall
-    state: restarted
-    daemon_reload: true

@@ -1,0 +1,47 @@
+---
+# The cluster's observability VM (group observability): Grafana over VictoriaMetrics (metrics),
+# VictoriaLogs (logs) and Tempo (traces). An OpenTelemetry Collector, the gateway, takes in
+# what every cluster VM's collector sends (otel_agent) and passes each signal to its store.
+# The stores listen on 127.0.0.1 only: the gateway and Grafana are the way in. cluster_mode
+# only; grafana_port is in group_vars (shared with the monitoring role's check and the console).
+
+# How long the stores keep what they are sent.
+observability_retention_days: 30
+observability_trace_retention_hours: 168
+
+# Releases, pinned with their sha256 (the release's checksums file, or GitHub's digest).
+victoriametrics_version: 1.157.0
+victoriametrics_sha256: 7b31192da6cf805b8b9244a904b022948e8022a067a822c30cb9f94600d0c387
+victoriametrics_url: "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v{{ victoriametrics_version }}/victoria-metrics-linux-amd64-v{{ victoriametrics_version }}.tar.gz"
+victorialogs_version: 1.55.0
+victorialogs_sha256: de97e0adeca3514fb6f71e8cbdd60a81736a2352734d237c7393e160eda68111
+victorialogs_url: "https://github.com/VictoriaMetrics/VictoriaLogs/releases/download/v{{ victorialogs_version }}/victoria-logs-linux-amd64-v{{ victorialogs_version }}.tar.gz"
+tempo_version: 3.1.1
+tempo_sha256: cc7efc370d2e5cfdf93792060da4ea9d6c2a3aae348ccc95cbaaaf3393e1d339
+tempo_url: "https://github.com/grafana/tempo/releases/download/v{{ tempo_version }}/tempo_{{ tempo_version }}_linux_amd64.tar.gz"
+grafana_version: 13.3.2
+grafana_build: '44555861735'
+grafana_sha256: ab62d8122404cc7510778d4f1c8cd7e8414b95f781a7a3d13f89f07ebb9382a6
+grafana_url: "https://github.com/grafana/grafana/releases/download/v{{ grafana_version }}/grafana_{{ grafana_version }}_{{ grafana_build }}_linux_amd64.deb"
+# Grafana's data source for VictoriaLogs (signed by VictoriaMetrics).
+victorialogs_datasource_version: 0.35.0
+victorialogs_datasource_sha256: feac5315721788cb7985018c84e2d5ce777d354eac8697cbc76431e467760688
+victorialogs_datasource_url: "https://github.com/VictoriaMetrics/victorialogs-datasource/releases/download/v{{ victorialogs_datasource_version }}/victoriametrics-logs-datasource-v{{ victorialogs_datasource_version }}.zip"
+
+# The stores' ports, on 127.0.0.1.
+victoriametrics_port: 8428
+victorialogs_port: 9428
+tempo_port: 3200
+tempo_otlp_port: 14317
+
+# Grafana's admin; its password is grafana_admin_password in the vault.
+grafana_admin_user: admin
+
+# Who may open Grafana: the console's networks (configure.sh asks), else anyone; and always
+# the management VM, whose console shows Grafana's state.
+observability_allowed_from: >-
+  {{ (cluster_ops_console_allow_from | default([]))
+     + ((groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list)
+        if cluster_ops_console_allow_from | default([]) else []) }}
+# Who may send telemetry to the gateway (4317 gRPC, 4318 HTTP): every other VM of the cluster.
+observability_ingest_from: "{{ groups['all'] | reject('in', groups['observability']) | map('extract', hostvars, 'ansible_host') | list }}"

@@ -1,0 +1,14 @@
+---
+# otelcol-contrib's package: this VM's collector, and on the observability VM its gateway too
+# (roles/observability).
+- name: The collector's package
+  ansible.builtin.get_url:
+    url: "{{ otelcol_url }}"
+    dest: /var/cache/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb
+    checksum: "sha256:{{ otelcol_sha256 }}"
+    mode: '0644'
+
+- name: Installed
+  ansible.builtin.apt:
+    deb: /var/cache/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb
+  notify: Restart the collector

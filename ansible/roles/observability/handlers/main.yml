@@ -1,0 +1,15 @@
+---
+- name: Restart victoriametrics
+  ansible.builtin.systemd_service: {name: victoriametrics, state: restarted, daemon_reload: true}
+
+- name: Restart victorialogs
+  ansible.builtin.systemd_service: {name: victorialogs, state: restarted, daemon_reload: true}
+
+- name: Restart tempo
+  ansible.builtin.systemd_service: {name: tempo, state: restarted, daemon_reload: true}
+
+- name: Restart the gateway
+  ansible.builtin.systemd_service: {name: otelcol-gateway, state: restarted, daemon_reload: true}
+
+- name: Restart grafana
+  ansible.builtin.systemd_service: {name: grafana-server, state: restarted, daemon_reload: true}
