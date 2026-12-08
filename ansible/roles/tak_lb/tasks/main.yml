@@ -35,3 +35,51 @@
     enabled: true
     state: started
   loop: [haproxy, keepalived]
+
+# TAK's client ports from anywhere; PostgreSQL only from the TAK members; HAProxy's stats from
+# the console's networks and the management VM (anyone when no network is given); VRRP from
+# the other load balancer.
+- name: Firewall - TAK's client ports
+  community.general.ufw:
+    rule: allow
+    port: "{{ item.port | string }}"
+    proto: tcp
+    comment: "tak-lb (Ansible): {{ item.name }}"
+  loop: "{{ tak_lb_ports }}"
+  loop_control:
+    label: "{{ item.port }}"
+
+- name: Firewall - PostgreSQL from the TAK members
+  community.general.ufw:
+    rule: allow
+    port: "{{ item[1] }}"
+    proto: tcp
+    src: "{{ hostvars[item[0]].ansible_host }}"
+    comment: "tak-lb (Ansible): PostgreSQL from a member"
+  loop: "{{ groups['tak_hosts'] | product(['5432', '5433']) | list }}"
+  when: tak_lb_pg_backends | length > 0
+
+- name: Firewall - HAProxy's stats
+  community.general.ufw:
+    rule: allow
+    port: '8404'
+    proto: tcp
+    src: "{{ item }}"
+    comment: "tak-lb (Ansible): HAProxy stats"
+  loop: >-
+    {{ ((cluster_ops_console_allow_from | default([]))
+        + (groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list))
+       if cluster_ops_console_allow_from | default([]) else ['any'] }}
+  when: tak_lb_stats | bool
+
+- name: Firewall - VRRP from the other load balancer
+  community.general.ufw:
+    rule: allow
+    proto: vrrp
+    src: "{{ hostvars[item].ansible_host }}"
+    comment: "tak-lb (Ansible): keepalived"
+  loop: "{{ groups['tak_lb'] | reject('equalto', inventory_hostname) | list }}"
+
+- name: The firewall
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/firewall_on.yml"
+
