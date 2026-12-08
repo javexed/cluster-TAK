@@ -205,9 +205,68 @@ set_site_var() {
   [[ -f "$f" || ! -f "$f.example" ]] || cp -- "$f.example" "$f"
   [[ -f "$f" ]] || { warn "No 90-site.yml to write $k to."; return 0; }
   if grep -qE "^#? ?$k:" "$f"; then
-    sed -i -E "0,/^#? ?$k:.*/s//$k: $v/" "$f"
+    # The value goes into a sed replacement: escape what sed reads there (a CIDR has a '/').
+    local ve; ve="$(printf '%s' "$v" | sed 's/[\\/&]/\\&/g')"
+    sed -i -E "0,/^#? ?$k:.*/s//$k: $ve/" "$f"
   else
     printf '\n%s: %s\n' "$k" "$v" >> "$f"
   fi
   good "ansible/inventory/group_vars/all/90-site.yml: $k: $v"
+}
+
+# site_var KEY - the value of a top-level key in 90-site.yml, or nothing.
+site_var() {
+  local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  sed -nE "s/^$1:[[:space:]]*//p" "$root/ansible/inventory/group_vars/all/90-site.yml" 2>/dev/null | head -1
+}
+
+# network_of ADDRESS BITS - the network an address is in, as a CIDR.
+network_of() {
+  local bits="$2" mask
+  mask=$(( bits == 0 ? 0 : ((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF) ))
+  printf '%s/%s\n' "$(int2ip "$(( $(ip2int "$1") & mask ))")" "$bits"
+}
+
+# ask_console_access DEFAULT_CIDR
+#
+# A cluster's management VM runs the infra-TAK console with its Cluster operations page
+# (ansible/cluster-ops.yml). infra-TAK's start.sh opens the console's port to everyone; this
+# asks who may reach it. Sets CONSOLE_ALLOW (comma-separated CIDRs, or "any") for the
+# caller's saved answers, and CONSOLE_ALLOW_YAML for the caller to write with
+#   set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"   ([] = start.sh's rule)
+console_access_help() {
+  note "management network - port 5001 only from the networks you give (comma-separated"
+  note "                     CIDRs): where the people who run cluster operations sit, or"
+  note "                     their jump host. The page can patch, restart and change the"
+  note "                     whole cluster, behind the console's admin password."
+  note "anywhere           - infra-TAK's own rule: 5001 open to every address that can"
+  note "                     reach the VM. Fine when the VM's network is itself closed."
+}
+ask_console_access() {
+  local def="$1" choice cidrs c ok list
+  local ca_mgmt="management network - only from the networks you give"
+  local ca_any="anywhere - infra-TAK's default"
+  [[ "${CONSOLE_ALLOW:-}" == any ]] && choice="$ca_any" || choice="$ca_mgmt"
+  ask_explained choice "Who may reach the management VM's infra-TAK console (port 5001)?" \
+    console_access_help "$ca_mgmt" "$ca_any"
+  if [[ "$choice" == "$ca_any" ]]; then
+    CONSOLE_ALLOW=any
+    CONSOLE_ALLOW_YAML="[]"
+    return
+  fi
+  [[ "${CONSOLE_ALLOW:-any}" == any ]] && CONSOLE_ALLOW="$def"
+  while true; do
+    ask CONSOLE_ALLOW "Management network(s), comma-separated CIDRs" "$CONSOLE_ALLOW"
+    CONSOLE_ALLOW="${CONSOLE_ALLOW// /}"
+    ok=yes; cidrs=""
+    IFS=, read -r -a list <<<"$CONSOLE_ALLOW"
+    for c in "${list[@]}"; do
+      valid_cidr "$c" || { note "Not a CIDR: $c"; ok=no; }
+      cidrs+="${cidrs:+, }'$c'"
+    done
+    [[ "$ok" == yes && -n "$cidrs" ]] && break
+    CONSOLE_ALLOW="$def"
+  done
+  # shellcheck disable=SC2034  # the caller's to read
+  CONSOLE_ALLOW_YAML="[$cidrs]"
 }

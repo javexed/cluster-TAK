@@ -3,9 +3,10 @@
 
 cluster_ops_user: takops
 cluster_ops_home: /var/lib/takops
-# Who may write requests and read results: the infra-TAK console's user, once the console is
-# on this VM. Until then only root and takops.
+# Who may write requests and read results: members of this group (and root). The infra-TAK
+# console's user joins it when the console runs on this VM (cluster-ops.yml).
 cluster_ops_requester_group: "{{ cluster_ops_user }}"
+cluster_ops_requesters: []
 # Where this repo's playbooks are copied to on the management VM.
 cluster_ops_dir: /opt/tak-deploy/ansible
 cluster_ops_cluster_name: "{{ cluster_name | default('tak') }}"

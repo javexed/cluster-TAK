@@ -22,7 +22,8 @@ ansible/
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
   cluster-os-patch.yml        cluster operation: OS patches, plan or apply, one VM at a time
-  cluster-ops.yml             installs the cluster-operation runner on the management VM
+  cluster-ops.yml             installs the cluster-operation runner, and the infra-TAK console with its
+                              Cluster operations page, on the management VM
                               (docs/cluster-ops-design.md)
   ansible.cfg
   requirements.yml
