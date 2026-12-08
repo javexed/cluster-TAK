@@ -771,6 +771,10 @@ if [[ "$CLUSTER_MODE" == true ]]; then
   note "console for them run there, with Nuthatch watching the hosts. Application monitoring"
   note "on Azure is Application Insights, not SigNoz, so there is no SigNoz VM to ask about."
   ask_console_access "10.0.0.0/8"
+  note ""
+  ask_server_cert_signer
+else
+  SERVER_CERT_SIGNER=""
 fi
 
 say "7. Host"
@@ -959,6 +963,7 @@ DOCKER_POOL='$DOCKER_POOL'
 EGRESS_CHOICE='${EGRESS_CHOICE:-}'
 ONPREM_NEXTHOP='${ONPREM_NEXTHOP:-}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
+SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -1086,6 +1091,7 @@ chmod 600 "$STATE"
 
 say "Wrote $OUT"
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
+[[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
 # Whatever preflight found: a standalone binary, or az's own managed copy.
 read -r -a BICEP_CMD <<<"$(bicep_cmd)" || true
 if (( ${#BICEP_CMD[@]} )); then

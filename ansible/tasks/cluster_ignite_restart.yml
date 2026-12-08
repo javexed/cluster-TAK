@@ -2,8 +2,9 @@
 # Restart every member's standalone Ignite server together (cluster.json "ignite_unit"), with
 # TAK stopped. Every server is stopped before any starts: in a rolling restart each server that
 # rejoins gets the cached rows back from the others (lab), and a fresh grid is the point. Then
-# wait until every server's latest "Topology snapshot" counts them all. Members whose Ignite runs
-# inside TAK's own JVMs (no ignite_unit) skip this: stopping TAK already cleared it.
+# wait until every server's newest "Topology snapshot" (the highest ver: Ignite can print them
+# out of order) counts them all. Members whose Ignite runs inside TAK's own JVMs (no
+# ignite_unit) skip this: stopping TAK already cleared it.
 # Included by a play on tak_hosts after tasks/cluster_member_check.yml and tasks/cluster_stop.yml.
 - name: Stop every Ignite server
   ansible.builtin.systemd_service:
@@ -31,7 +32,8 @@
   ansible.builtin.shell: |
     set -o pipefail
     journalctl -u {{ cluster_member.ignite_unit }} --since '{{ ignite_since.stdout }}' -o cat \
-      | grep -oE 'Topology snapshot \[[^]]*servers=[0-9]+' | grep -oE '[0-9]+$' | tail -1
+      | grep -oE 'Topology snapshot \[ver=[0-9]+[^]]*servers=[0-9]+' \
+      | sed -E 's/.*ver=([0-9]+).*servers=([0-9]+)/\1 \2/' | sort -n | tail -1 | cut -d' ' -f2
   args:
     executable: /bin/bash
   register: ignite_servers

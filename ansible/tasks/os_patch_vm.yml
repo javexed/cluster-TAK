@@ -14,7 +14,7 @@
 #        never restarted.
 # Included only when the VM has something to install or a reboot pending (os_patch_needed).
 - name: Hold Guard Dog's alerts
-  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 40 OS patches
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 50 OS patches
   changed_when: true
   when: os_patch_kind == 'tak'
 
@@ -39,56 +39,80 @@
   changed_when: true
   when: os_patch_kind == 'tak'
 
-- name: Install the updates
-  ansible.builtin.apt:
-    upgrade: dist
-    update_cache: true
-    cache_valid_time: 3600
-    dpkg_options: force-confdef,force-confold
-  environment:
-    DEBIAN_FRONTEND: noninteractive
-    NEEDRESTART_MODE: l
+# A failure from here on leaves a TAK member drained and stopped: the rescue starts it again
+# (and releases the alerts) before the run stops.
+- name: Install, then reboot or restart
+  block:
+    - name: Install the updates
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+        cache_valid_time: 3600
+        dpkg_options: force-confdef,force-confold
+      environment:
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: l
 
-- name: What needs a restart now
-  ansible.builtin.command: needrestart -b -r l
-  register: os_patch_nr
-  changed_when: false
-  failed_when: false
+    - name: What needs a restart now
+      ansible.builtin.command: needrestart -b -r l
+      register: os_patch_nr
+      changed_when: false
+      failed_when: false
 
-- name: Is a reboot waiting
-  ansible.builtin.stat:
-    path: /run/reboot-required
-  register: os_patch_reboot_file
+    - name: Is a reboot waiting
+      ansible.builtin.stat:
+        path: /run/reboot-required
+      register: os_patch_reboot_file
 
-# needrestart -b: "NEEDRESTART-KSTA: 2|3" = a newer kernel is installed than the one running;
-# "NEEDRESTART-SVC: <unit>" = a service running old code.
-- name: Reboot or restart
-  ansible.builtin.set_fact:
-    os_patch_services: "{{ os_patch_nr.stdout_lines | default([]) | select('match', '^NEEDRESTART-SVC: ') | map('regex_replace', '^NEEDRESTART-SVC: ', '') | reject('match', os_patch_skip_services) | list }}"
-    os_patch_reboot: >-
-      {{ os_patch_reboot_file.stat.exists
-         or (os_patch_nr.stdout | default('') | regex_search('NEEDRESTART-KSTA: [23]') is not none)
-         or (os_patch_nr.stdout_lines | default([]) | select('match', '^NEEDRESTART-SVC: ') | map('regex_replace', '^NEEDRESTART-SVC: ', '') | select('match', os_patch_reboot_services) | list | length > 0) }}
+    # needrestart -b: "NEEDRESTART-KSTA: 2|3" = a newer kernel is installed than the one running;
+    # "NEEDRESTART-SVC: <unit>" = a service running old code.
+    - name: Reboot or restart
+      ansible.builtin.set_fact:
+        os_patch_services: "{{ os_patch_nr.stdout_lines | default([]) | select('match', '^NEEDRESTART-SVC: ') | map('regex_replace', '^NEEDRESTART-SVC: ', '') | reject('match', os_patch_skip_services) | list }}"
+        os_patch_reboot: >-
+          {{ os_patch_reboot_file.stat.exists
+             or (os_patch_nr.stdout | default('') | regex_search('NEEDRESTART-KSTA: [23]') is not none)
+             or (os_patch_nr.stdout_lines | default([]) | select('match', '^NEEDRESTART-SVC: ') | map('regex_replace', '^NEEDRESTART-SVC: ', '') | select('match', os_patch_reboot_services) | list | length > 0) }}
 
-- name: "{{ inventory_hostname }}: reboot or restart"
-  ansible.builtin.debug:
-    msg: "{{ 'reboot' if os_patch_reboot else ('restart: ' ~ (os_patch_services | join(' ')) if os_patch_services else 'nothing to restart') }}"
+    - name: "{{ inventory_hostname }}: reboot or restart"
+      ansible.builtin.debug:
+        msg: "{{ 'reboot' if os_patch_reboot else ('restart: ' ~ (os_patch_services | join(' ')) if os_patch_services else 'nothing to restart') }}"
 
-# Done when the boot is: SSH answers before name resolution does, and sudo on a VM whose
-# hostname is not in /etc/hosts then fails (lab: a member read as unreachable 26 s after boot).
-- name: Reboot
-  ansible.builtin.reboot:
-    reboot_timeout: "{{ os_patch_reboot_timeout }}"
-    msg: infra-TAK OS patches
-    test_command: systemctl is-system-running --wait >/dev/null; systemctl is-active systemd-resolved || ! systemctl is-enabled systemd-resolved
-  when: os_patch_reboot and os_patch_kind != 'management'
+    # Done when the boot is: SSH answers before name resolution does, and sudo on a VM whose
+    # hostname is not in /etc/hosts then fails (lab: a member read as unreachable 26 s after boot).
+    - name: Reboot
+      ansible.builtin.reboot:
+        reboot_timeout: "{{ os_patch_reboot_timeout }}"
+        msg: infra-TAK OS patches
+        test_command: systemctl is-system-running --wait >/dev/null; systemctl is-active systemd-resolved || ! systemctl is-enabled systemd-resolved
+      when: os_patch_reboot and os_patch_kind != 'management'
 
-- name: Restart what runs old code
-  ansible.builtin.systemd_service:
-    name: "{{ item }}"
-    state: restarted
-  loop: "{{ os_patch_services }}"
-  when: not os_patch_reboot
+    - name: Restart what runs old code
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+      loop: "{{ os_patch_services }}"
+      when: not os_patch_reboot
+
+  rescue:
+    - name: Start this member's TAK again after the failure
+      ansible.builtin.systemd_service:
+        name: tak-cluster-start.service
+        state: started
+        no_block: true
+      when: os_patch_kind == 'tak'
+
+    - name: Release Guard Dog's alerts after the failure
+      ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
+      changed_when: true
+      when: os_patch_kind == 'tak'
+
+    - name: Stop the run
+      ansible.builtin.fail:
+        msg: >-
+          Patching {{ inventory_hostname }} failed ({{ ansible_failed_task.name | default('') }}:
+          {{ ansible_failed_result.msg | default('') }}).{{ ' Its TAK was started again.' if os_patch_kind == 'tak' else '' }}
+          The VMs not yet patched are left as they are.
 
 - name: Start this member's TAK again (takes it out of the drain)
   ansible.builtin.systemd_service:

@@ -271,6 +271,11 @@ certstore_mount:   "/mnt/takcerts"
 # once DNS resolves the names, re-run without --pin and preflight removes the block.
 private_endpoint_hosts: {}
 
+# --- cluster ----------------------------------------------------------------
+# The name clients use for a cluster (roles/tak_cluster puts it on every member's server
+# certificate, beside the load balancers' address): the site's TAK name.
+tak_cluster_name: "{{ tak_service_fqdn | default('tak.local') }}"
+
 # --- overlay (cluster_mode only; must match the Bicep parameters) -----------
 overlay_peers: "{{ groups['tak_hosts'] | map('extract', hostvars, 'overlay_self_ip') | reject('equalto', overlay_self_ip) | list }}"
 overlay_mtu: 1450

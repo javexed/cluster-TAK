@@ -1,0 +1,55 @@
+---
+# Restart this one TAK member while the others serve (as tasks/os_patch_vm.yml takes a member
+# out for its patches): Guard Dog's alerts held, the member drained (/health 503, the load
+# balancers move its clients), its components stopped, started again with tak-cluster-start,
+# done when Guard Dog calls it healthy (back in the grid). Needs cluster_member
+# (tasks/cluster_member_check.yml); included from a play with serial: 1.
+- name: Hold Guard Dog's alerts
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 20 {{ cluster_restart_reason | default('member restart') }}
+  changed_when: true
+
+- name: Drain this member (/health 503; the load balancers take it out)
+  ansible.builtin.command: /opt/tak-guarddog/tak-cluster-start.sh drain
+  changed_when: true
+
+# Stopping tak-cluster-start.service also lets the start below run again, which ends the drain.
+- name: Stop this member's TAK components
+  ansible.builtin.shell: |
+    source /opt/tak-guarddog/_gd-tak-lib.sh || exit 1
+    systemctl stop tak-cluster-start.service
+    gd_cluster_stop {{ cluster_member.components | join(' ') }}
+    for c in {{ cluster_member.components | join(' ') }}; do
+      p=$(gd_tak_component_pattern "$c")
+      if [ -n "$p" ] && pgrep -u tak -f "$p" >/dev/null; then echo "still running: $c"; exit 1; fi
+    done
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Start it again (takes it out of the drain)
+  ansible.builtin.systemd_service:
+    name: tak-cluster-start.service
+    state: started
+    no_block: true
+
+- name: Wait until Guard Dog reports it healthy
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+  register: member_back
+  until: member_back.status == 200
+  retries: 90
+  delay: 10
+
+- name: Release Guard Dog's alerts
+  ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
+  changed_when: true
+
+- name: Every member serves before the next one goes
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['tak_hosts'] }}"
+  register: members_health
+  until: members_health.status == 200
+  retries: 30
+  delay: 10

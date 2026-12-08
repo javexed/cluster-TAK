@@ -66,6 +66,48 @@ cluster_ops_operations:
       configuration, user file and certificates go back to the backup given (its run id, from
       Recent runs); anything since is lost. The database before it is kept beside it.
 
+# The CA and server certificate (operation 12): infra-TAK's own rotation, on every member. Each
+# takes a backup first.
+  - id: ca-signer
+    label: Server certificate signer
+    playbook: cluster-ca-signer.yml
+    vars:
+      signer: {type: enum, values: [root, intermediate]}
+    confirm: >-
+      Every member's server certificate is issued again by the CA chosen, then each member
+      restarts on its own while the others serve (clients move to another member once). root: devices stay
+      connected when the intermediate CA is rotated later. intermediate: they are refused
+      until they re-enrol after a rotation.
+  - id: ca-rotate
+    label: Rotate the intermediate CA
+    playbook: cluster-ca-rotate.yml
+    vars:
+      new_ca_name: &ca_name {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$', max_length: 64}
+    confirm: >-
+      A new intermediate CA on every member; every client certificate in the folder is issued
+      again from it; then the whole cluster restarts with its Ignite servers (clients reconnect
+      once, about 3 minutes). With a root-signed server certificate, devices stay
+      connected and have 30 days to re-enrol, then Revoke the old CA. With an
+      intermediate-signed one, every device is refused until it re-enrols.
+  - id: ca-revoke-old
+    label: Revoke the old CA
+    playbook: cluster-ca-revoke-old.yml
+    vars:
+      old_ca: *ca_name
+    confirm: >-
+      The old CA leaves every member's truststore; the members restart one at a time. Devices still
+      holding a certificate from it are refused from then on.
+  - id: ca-rotate-root
+    label: Rotate the root CA (every device re-enrols)
+    playbook: cluster-ca-rotate-root.yml
+    vars:
+      new_root_name: *ca_name
+      new_ca_name: *ca_name
+    confirm: >-
+      A NEW ROOT and intermediate CA; the old ones are gone. Only the admin and user client
+      certificates are made again (the run lists the others). The whole cluster restarts with
+      its Ignite servers, and from then on every device is refused until it re-enrols: plan it as an outage for users.
+
 # Users and groups: only where the members' user files hold them (cluster_user_store: file).
 # A password is never asked for: add and password make one, and the run offers it as a file.
 cluster_ops_user_operations:
@@ -120,6 +162,7 @@ cluster_ops_files:
   - tasks/cluster_stop.yml
   - tasks/cluster_start.yml
   - tasks/cluster_ignite_restart.yml
+  - tasks/cluster_member_restart.yml
   - cluster-backup.yml
   - cluster-restore.yml
   - cluster-user.yml
@@ -127,6 +170,14 @@ cluster_ops_files:
   - cluster-user-groups.yml
   - cluster-user-password.yml
   - cluster-user-delete.yml
+  - cluster-ca-apply.yml
+  - cluster-ca-signer.yml
+  - cluster-ca-rotate.yml
+  - cluster-ca-revoke-old.yml
+  - cluster-ca-rotate-root.yml
+# The roles those playbooks include.
+cluster_ops_roles:
+  - tak_cluster
 
 # The cluster's monitoring tools, each a menu entry in the console: Nuthatch on this VM (the
 # monitoring role, cluster_monitoring), SigNoz on the SigNoz VM. The console reads each one's

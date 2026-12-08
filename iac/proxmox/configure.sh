@@ -216,6 +216,8 @@ if [[ "$(site_var cluster_mode)" == true ]]; then
   ask_vm MGMT "the management VM"
   ask_console_access "$(network_of "$GATEWAY" "$NETMASK")"
   note ""
+  ask_server_cert_signer
+  note ""
   note "SigNoz is application monitoring: every cluster VM's metrics and logs, and TAK's and"
   note "PostgreSQL's, in one place, kept for weeks. It needs a VM of its own: 4 vCPU, 8 GB"
   note "of memory and a 100 GB disk."
@@ -227,6 +229,7 @@ if [[ "$(site_var cluster_mode)" == true ]]; then
   fi
 else
   MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; SIGNOZ=no; SIGNOZ_IP=""; SIGNOZ_VMID=""; SIGNOZ_NODE=""
+  SERVER_CERT_SIGNER=""
 fi
 
 say "3. Access"
@@ -306,6 +309,7 @@ WITNESS_NODE='$WITNESS_NODE'
 PG_VIP='$PG_VIP'
 PG_FAILSAFE='${PG_FAILSAFE:-true}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
+SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
 MGMT_IP='$MGMT_IP'
 MGMT_VMID='$MGMT_VMID'
 MGMT_NODE='$MGMT_NODE'
@@ -424,6 +428,7 @@ else
 fi
 set_site_var tak_db_mode "$DB_MODE"
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
+[[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then
   set_site_var patroni_vip_manager true

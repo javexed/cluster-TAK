@@ -1,0 +1,135 @@
+---
+# Cluster operation 12c: the old CA out of the truststore (infra-TAK's Revoke Old CA, on the
+# whole cluster), when the devices have re-enrolled.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-ca-revoke-old.yml -e old_ca=TAK-INT-CA-01
+#
+# Refused for the current CA, for a root, and while the root signed a client certificate
+# directly (infra-TAK's guards). A backup first. Then on the primary: an intermediate-signed
+# server certificate is issued again by the current CA (a root-signed or custom one is left
+# alone), the old CA leaves the live truststore (and any root with it), and the clients'
+# .p12 truststore is rebuilt from it. infra-TAK's window in the primary's console closes. Every
+# member follows (cluster-ca-apply.yml), restarted one at a time. From then on, a device still
+# holding a certificate from the old CA is refused. There is no CRL: as in infra-TAK, revoking
+# a CA is taking it out of the truststore.
+- name: A backup first
+  ansible.builtin.import_playbook: cluster-backup.yml
+
+- name: The old CA out of the primary's truststore
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  vars:
+    files: /opt/tak/certs/files
+    console_config_dir: /opt/infratak/.config
+  tasks:
+    - name: A CA name
+      ansible.builtin.assert:
+        that: old_ca | default('') is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+        fail_msg: "Give -e old_ca=<the old CA's name>."
+        quiet: true
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool
+
+    - name: The live truststore, its entries, the current CA, the signer, the 8089 keystore
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          ts=/opt/tak/$(tak-ca-tool names /opt/tak/CoreConfig.xml | head -1)
+          echo "$ts"
+          tak-ca-tool mode
+          grep -oP '<tls\b[^>]*\bkeystoreFile="\K[^"]+' /opt/tak/CoreConfig.xml | head -1
+          sed -n '/BEGIN CERTIFICATE/,/END CERTIFICATE/p' {{ files }}/ca.pem | grep -v -- ----- | tr -d '\n' | cut -c1-64
+          # the old CA's entry, by alias or CN: "<root|ca> <first 64 characters of its body> <alias>"
+          tak-ca-tool aliases "$ts" | awk -F'\t' -v n='{{ old_ca }}' 'tolower($1) == tolower(n) || $2 == n {print $3, $4, $1; exit}'
+        executable: /bin/bash
+      register: live
+      changed_when: false
+
+    - name: Its entry
+      ansible.builtin.set_fact:
+        live_truststore: "{{ live.stdout_lines[0] }}"
+        signer: "{{ live.stdout_lines[1] if live.stdout_lines[2] is search('(^|/)takserver\\.jks$') else 'custom' }}"
+        old_entry: "{{ [live.stdout_lines[4].split(' ')] if live.stdout_lines | length > 4 else [] }}"
+
+    - name: Anything the root signed directly
+      ansible.builtin.command: tak-ca-tool root-dependents
+      register: root_signed
+      changed_when: false
+
+    - name: Refused before anything changes
+      ansible.builtin.assert:
+        that:
+          - old_entry | length > 0
+          - old_entry[0][0] != 'root'
+          - old_entry[0][1] != live.stdout_lines[3]
+          - root_signed.stdout | length == 0
+        fail_msg: >-
+          {{ (old_ca ~ ' is not in ' ~ live_truststore ~ '.') if old_entry | length == 0
+             else (old_ca ~ ' is a root CA.') if old_entry[0][0] == 'root'
+             else (old_ca ~ ' is the current CA.') if old_entry[0][1] == live.stdout_lines[3]
+             else ('The root signed ' ~ (root_signed.stdout_lines | join(', ')) ~ ' directly; re-issue those first.') }}
+        quiet: true
+
+    - name: Who still holds a certificate from it (the folder's; devices enrolled elsewhere are not listed)
+      ansible.builtin.shell: |
+        cd {{ files }}
+        for f in *.pem; do
+          n=${f%.pem}
+          [ -e "$n.p12" ] || continue
+          if openssl x509 -in "$f" -noout -issuer -nameopt RFC2253 2>/dev/null | grep -q "CN={{ old_ca }}\(,\|$\)"; then
+            echo "$n"
+          fi
+        done
+      register: still_old
+      changed_when: false
+
+    - name: An intermediate-signed server certificate, by the current CA
+      ansible.builtin.command: tak-ca-tool issue-server intermediate
+      when: signer in ['intermediate', 'unknown']
+      changed_when: true
+
+    - name: The old CA out of the truststore
+      ansible.builtin.command: tak-ca-tool remove {{ live_truststore }} {{ old_entry[0][2] }}
+      changed_when: true
+
+    - name: Any root with it
+      ansible.builtin.command: tak-ca-tool drop-roots {{ live_truststore }}
+      changed_when: true
+      failed_when: false
+
+    - name: The clients' .p12 truststore, from it
+      ansible.builtin.command: tak-ca-tool rebuild-p12 {{ live_truststore }}
+      changed_when: true
+
+    - name: infra-TAK's window
+      ansible.builtin.slurp:
+        src: "{{ console_config_dir }}/ca_rotation_state.json"
+      register: window
+      failed_when: false
+
+    - name: Closed, if it was this CA's
+      ansible.builtin.file:
+        path: "{{ console_config_dir }}/ca_rotation_state.json"
+        state: absent
+      when:
+        - window.content is defined
+        - (window.content | b64decode | from_json).old_ca_cn | default('') | lower == old_ca | lower
+
+    - name: Revoked
+      ansible.builtin.debug:
+        msg:
+          - "{{ old_ca }} is out of the truststore once the members have restarted."
+          - "{{ ('Certificates in the folder still from it: ' ~ (still_old.stdout_lines | join(', ')))
+                if still_old.stdout | length else 'No certificate in the folder is from it.' }}"
+
+- name: Every member takes it, restarted one at a time
+  ansible.builtin.import_playbook: cluster-ca-apply.yml
+  vars:
+    ca_apply_restart: rolling

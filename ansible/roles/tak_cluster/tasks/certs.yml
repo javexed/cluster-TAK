@@ -2,33 +2,42 @@
 # One CA on every member, and every server certificate also naming the cluster (the name and
 # address clients use), so a client enrolled through one member is accepted by any other.
 # infra-TAK installs each member on its own, and each mints its own CA with the same names
-# but different keys: a secondary whose CA is not the primary's gets the primary's set.
-# On Azure the members already share one certificate directory (roles/certstore).
+# but different keys: a member whose certificate set is not the primary's gets the primary's
+# (the CA, its keys, the truststores, the client certificates; never the member's own server
+# certificate). The CA operations (cluster-ca-*.yml) change the primary's set and CoreConfig,
+# then run this to bring the members along. On Azure the members already share one
+# certificate directory (roles/certstore).
 # Nothing here restarts TAK: a member picks up a new certificate when it next starts.
-- name: The primary's CA fingerprint
-  ansible.builtin.command: openssl x509 -in /opt/tak/certs/files/ca.pem -noout -fingerprint -sha256
-  register: primary_ca
+- name: The CA tool
+  ansible.builtin.include_tasks: ca_tool.yml
+
+- name: The primary's certificate set, signer and CoreConfig names
+  ansible.builtin.shell: |
+    tak-ca-tool digest
+    tak-ca-tool mode
+    tak-ca-tool names /opt/tak/CoreConfig.xml
+  register: primary_certs
   run_once: true
   delegate_to: "{{ groups['tak_primary'][0] }}"
   changed_when: false
   check_mode: false
 
-- name: This member's
-  ansible.builtin.command: openssl x509 -in /opt/tak/certs/files/ca.pem -noout -fingerprint -sha256
-  register: member_ca
+- name: This member's set
+  ansible.builtin.command: tak-ca-tool digest
+  register: member_certs
   changed_when: false
   check_mode: false
 
-- name: Take the primary's CA set
+- name: Take the primary's set
   when:
     - platform | default('proxmox') != 'azure'
-    - member_ca.stdout != primary_ca.stdout
+    - member_certs.stdout != primary_certs.stdout_lines[0]
   block:
     - name: The primary's set (not its own server certificate)
       ansible.builtin.shell: |
         set -o pipefail
         cd /opt/tak/certs/files
-        tar cz --exclude='takserver.*' --exclude='takserver-trusted.pem' --exclude='config-takserver.cfg' . | base64 -w0
+        tar cz --exclude='takserver.*' --exclude='takserver-trusted.pem' --exclude='config-takserver.cfg' --exclude='*.w1hold' --exclude='*.reissue' --exclude='*.ca-tool' --exclude='*.pre-rotate' . | base64 -w0
       args:
         executable: /bin/bash
       register: primary_set
@@ -41,10 +50,14 @@
       args:
         creates: /opt/tak/certs/files.pre-cluster
 
+    # Everything but its own server certificate goes: a CA, client or truststore the primary
+    # no longer has (a rotation, a revoke) must not stay behind on a member.
     - name: Replace them with the primary's
       ansible.builtin.shell: |
         set -o pipefail
-        find /opt/tak/certs/files -mindepth 1 -delete
+        find /opt/tak/certs/files -mindepth 1 -maxdepth 1 \
+          ! -name 'takserver.*' ! -name 'takserver-trusted.pem' ! -name 'config-takserver.cfg' \
+          -exec rm -rf {} +
         base64 -d | tar xz -C /opt/tak/certs/files
         chown -R tak:tak /opt/tak/certs/files
       args:
@@ -65,26 +78,36 @@
       IP.10 = {{ tak_cluster_address }}
       {% endif %}
 
-# Shared on Azure: the primary's certificate is everyone's.
-- name: This member's server certificate names the cluster, from the shared CA
+# Signed as the primary's is (root or intermediate): infra-TAK's reissues keep the box's
+# signer, and so does this. The deploy's tak_server_cert_signer chose it for the primary at
+# install; operation ca-signer changes it for the whole cluster.
+- name: This member's server certificate names the cluster, signed as the primary's
   when: platform | default('proxmox') != 'azure' or inventory_hostname in groups['tak_primary']
+  vars:
+    cluster_signer: "{{ 'root' if primary_certs.stdout_lines[1] == 'root' else 'intermediate' }}"
   block:
     - name: What it names, and who signed it
       ansible.builtin.shell: |
-        cd /opt/tak/certs/files
-        openssl x509 -in takserver.pem -noout -ext subjectAltName 2>/dev/null | tr -d ' \n'; echo
-        if openssl verify -partial_chain -CAfile ca.pem takserver.pem >/dev/null 2>&1; then echo signed; fi
+        openssl x509 -in /opt/tak/certs/files/takserver.pem -noout -ext subjectAltName 2>/dev/null | tr -d ' \n'; echo
+        tak-ca-tool mode
       register: server_cert
       changed_when: false
       check_mode: false
 
     - name: Issued again
-      ansible.builtin.shell: |
-        cd /opt/tak/certs/files && rm -f takserver.* takserver-trusted.pem config-takserver.cfg
-        cd /opt/tak/certs && sudo -u tak ./makeCert.sh server takserver
+      ansible.builtin.command: tak-ca-tool issue-server {{ cluster_signer }}
       when: >-
         ('DNS:' ~ tak_cluster_name) not in server_cert.stdout_lines[0] | default('')
         or (tak_cluster_address and ('IPAddress:' ~ tak_cluster_address) not in server_cert.stdout_lines[0] | default(''))
-        or 'signed' not in server_cert.stdout
+        or server_cert.stdout_lines[1] | default('') != cluster_signer
       changed_when: true
       register: tak_cluster_cert_issued
+
+# Every copy: TAK 5.8 runs from conf/CoreConfig.xml (convert.yml).
+- name: CoreConfig names the primary's truststore and signing keystore
+  ansible.builtin.command: >-
+    tak-ca-tool point {{ item }} {{ primary_certs.stdout_lines[2] }} {{ primary_certs.stdout_lines[3] }}
+  loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+  register: coreconfig_ca
+  changed_when: coreconfig_ca.stdout is search('^changed ', multiline=true)
+  failed_when: coreconfig_ca.rc != 0 and coreconfig_ca.stderr is not search('No such file')

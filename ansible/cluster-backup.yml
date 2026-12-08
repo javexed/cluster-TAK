@@ -123,6 +123,9 @@
 
 - name: Each member's configuration, users and certificates
   hosts: tak_hosts
+  # One member failing ends the run: an incomplete backup must not be made, nor replace a
+  # complete one among those kept.
+  any_errors_fatal: true
   gather_facts: false
   become: true
   vars:
@@ -141,9 +144,9 @@
 
     - name: Pack them, then fetch them to the management VM
       block:
+        # The tar holds private keys: never readable by others, not even while it is written.
         - name: Pack them
-          ansible.builtin.command:
-            argv: "{{ ['tar', '-C', '/opt/tak', '-cf', member_tar] + member_files }}"
+          ansible.builtin.shell: umask 077 && tar -C /opt/tak -cf {{ member_tar | quote }} {{ member_files | map('quote') | join(' ') }}
           changed_when: true
 
         - name: Readable by the SSH user alone
@@ -180,6 +183,13 @@
       {%- endfor -%}
       {{ m }}
   tasks:
+    - name: The dump and every member's files are here
+      ansible.builtin.stat:
+        path: "{{ staging }}/{{ item }}"
+      loop: "{{ ['cot.pgdump'] + groups['tak_hosts'] | map('regex_replace', '^', 'members/') | map('regex_replace', '$', '.tar') | list }}"
+      register: staged_parts
+      failed_when: not staged_parts.stat.exists or staged_parts.stat.size == 0
+
     - name: The staged files' sha256
       ansible.builtin.command: find . -type f -exec sha256sum {} +
       args:

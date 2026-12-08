@@ -9,7 +9,9 @@
 # this cluster as it is now: the same members, roles and components, and the same TAK version
 # on each (a database dump of one release is not restored under another).
 #
-#   1. TAK stops on every member (tasks/cluster_stop.yml).
+#   1. Every check first, the database leader's room and owner and every member's role,
+#      components and TAK version; any one refusing stops the run before anything stops. Then
+#      TAK stops on every member (tasks/cluster_stop.yml).
 #   2. The database is restored beside the running one, as <db>_restore, and swapped in: <db>
 #      becomes <db>_pre_restore (the previous one of that name is dropped), <db>_restore becomes
 #      <db>. A restore that fails before the swap leaves <db> as it was. Drop <db>_pre_restore
@@ -95,8 +97,45 @@
 - name: The database leader
   ansible.builtin.import_playbook: cluster-db-leader.yml
 
+# Every check that can refuse runs before TAK stops: after the stop, a refusal would leave
+# the cluster down with nothing restored.
+- name: The database leader can take the restore
+  hosts: db_leader
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars:
+    db: "{{ pg_db | default('cot') }}"
+    manifest: "{{ hostvars['localhost'].manifest }}"
+    psql: psql -XAt -v ON_ERROR_STOP=1 -d postgres
+  tasks:
+    - name: Not a standby
+      ansible.builtin.include_tasks: tasks/db_not_standby.yml
+      args:
+        apply: {become_user: postgres}
+
+    - name: Room for a second database (twice the backed-up size)
+      ansible.builtin.shell: |
+        set -o pipefail
+        dir=$(psql -XAt -d postgres -c 'SHOW data_directory')
+        [ "$(df -B1 --output=avail "$dir" | tail -1)" -gt {{ manifest.database.size | int * 2 }} ]
+      args:
+        executable: /bin/bash
+      become_user: postgres
+      changed_when: false
+
+    - name: The database's owner now (TAK's database user)
+      ansible.builtin.command: >-
+        {{ psql }} -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{{ db }}'"
+      become_user: postgres
+      register: db_owner
+      changed_when: false
+      failed_when: db_owner.stdout | trim == ''
+
 - name: Check every member, then stop TAK
   hosts: tak_hosts
+  # A member that fails a check stops the run on every member, before any of them stops.
+  any_errors_fatal: true
   gather_facts: false
   become: true
   vars:
@@ -141,24 +180,6 @@
       ansible.builtin.include_tasks: tasks/db_not_standby.yml
       args:
         apply: {become_user: postgres}
-
-    - name: Room for a second database (twice the backed-up size)
-      ansible.builtin.shell: |
-        set -o pipefail
-        dir=$(psql -XAt -d postgres -c 'SHOW data_directory')
-        [ "$(df -B1 --output=avail "$dir" | tail -1)" -gt {{ manifest.database.size | int * 2 }} ]
-      args:
-        executable: /bin/bash
-      become_user: postgres
-      changed_when: false
-
-    - name: The database's owner now (TAK's database user)
-      ansible.builtin.command: >-
-        {{ psql }} -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{{ db }}'"
-      become_user: postgres
-      register: db_owner
-      changed_when: false
-      failed_when: db_owner.stdout | trim == ''
 
     - name: Restore, then swap
       block:
@@ -221,10 +242,17 @@
             dest: "{{ member_tar }}"
             mode: '0600'
 
+        # Before the certificates are removed: a copy that failed part-way stops the run here.
         - name: Keep what is there now (/opt/tak/pre-restore.tar)
           ansible.builtin.shell: |
-            cd /opt/tak && ls -d {{ member_files | join(' ') }} 2>/dev/null | xargs -r tar -cf pre-restore.tar
-            chmod 600 pre-restore.tar
+            set -euo pipefail
+            umask 077
+            cd /opt/tak
+            rm -f pre-restore.tar
+            ls -d {{ member_files | join(' ') }} 2>/dev/null | xargs -r tar -cf pre-restore.tar
+            tar -tf pre-restore.tar > /dev/null
+          args:
+            executable: /bin/bash
           changed_when: true
 
         # Removed first, so a certificate made after the backup does not stay behind.

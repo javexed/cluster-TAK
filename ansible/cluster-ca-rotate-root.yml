@@ -1,0 +1,161 @@
+---
+# Cluster operation 12d: a new root CA and a new intermediate (infra-TAK's Rotate Root CA, on
+# the whole cluster). A hard cutover: every device re-enrols.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-ca-rotate-root.yml \
+#     -e new_root_name=TAK-ROOT-CA-02 -e new_ca_name=TAK-INT-CA-03
+#
+# A backup first (operation 9): it is the way back. Then on the primary, infra-TAK's steps:
+#   1. the certificate folder emptied (a Let's Encrypt certificate for 8446 kept)
+#   2. makeRootCa.sh: the new root
+#   3. makeCert.sh ca <new>: the new intermediate
+#   4. the server certificate, by the same signer as before
+#   5. the admin and user client certificates - infra-TAK's set: every other client
+#      certificate in the folder is gone, and the run lists them before it starts
+#   6. the root out of the new truststore
+#   7. CoreConfig at the new names
+# Every member follows (cluster-ca-apply.yml), then the whole cluster restarts with its Ignite servers. From then on only
+# certificates from the new CA connect, and devices trust the server again once they re-enrol.
+- name: A backup first
+  ansible.builtin.import_playbook: cluster-backup.yml
+
+- name: A new root and intermediate on the primary
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  vars:
+    files: /opt/tak/certs/files
+  tasks:
+    - name: CA names infra-TAK accepts, and two of them
+      ansible.builtin.assert:
+        that:
+          - new_root_name | default('') is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+          - new_ca_name | default('') is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+          - new_root_name != new_ca_name
+        fail_msg: "Give -e new_root_name=<name> -e new_ca_name=<name>: two names; letters, digits, dots, dashes."
+        quiet: true
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool
+
+    - name: The CAs now, the signer, and the client certificates that will not be made again
+      ansible.builtin.shell: |
+        set -o pipefail
+        cd {{ files }}
+        test -s root-ca.pem
+        openssl x509 -in root-ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+        openssl x509 -in ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+        tak-ca-tool mode
+        tak-ca-tool client-names --skip admin,user | paste -sd, -
+      args:
+        executable: /bin/bash
+      register: current
+      changed_when: false
+
+    - name: The names
+      ansible.builtin.set_fact:
+        old_root: "{{ current.stdout_lines[0] }}"
+        old_ca: "{{ current.stdout_lines[1] }}"
+        signer: "{{ 'root' if current.stdout_lines[2] == 'root' else 'intermediate' }}"
+        lost: "{{ current.stdout_lines[3] | default('') }}"
+
+    - name: New names
+      ansible.builtin.assert:
+        that:
+          - old_root is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+          - old_ca is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+          - new_root_name not in [old_root, old_ca]
+          - new_ca_name not in [old_root, old_ca]
+        fail_msg: >-
+          {{ ('The CAs now are ' ~ old_root ~ ' (root) and ' ~ old_ca ~ ': give new names.')
+             if old_root is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$') and old_ca is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+             else ('The CA names now, ' ~ old_root ~ ' and ' ~ old_ca ~ ', are not ones this operation can replace by name.') }}
+        quiet: true
+
+    - name: Lost with the old CA
+      ansible.builtin.debug:
+        msg: >-
+          {{ ('Not made again (infra-TAK makes admin and user only): ' ~ lost ~ '. Issue them again with
+          client-cert after the rotation.') if lost else 'No other client certificate in the folder.' }}
+
+    - name: 1. The folder emptied (a Let's Encrypt certificate kept)
+      ansible.builtin.shell: |
+        set -e
+        mkdir -p /opt/tak/certs/.le-keep
+        mv -f {{ files }}/takserver-le.* /opt/tak/certs/.le-keep/ 2>/dev/null || true
+        rm -rf {{ files }}
+        mkdir -p {{ files }}
+        mv -f /opt/tak/certs/.le-keep/* {{ files }}/ 2>/dev/null || true
+        rmdir /opt/tak/certs/.le-keep
+        chown -R -h tak:tak /opt/tak/certs
+      changed_when: true
+
+    - name: 2. makeRootCa.sh {{ new_root_name }}
+      ansible.builtin.shell: cd /opt/tak/certs && runuser -u tak -- ./makeRootCa.sh --ca-name {{ new_root_name }}
+      changed_when: true
+
+    - name: 3. makeCert.sh ca {{ new_ca_name }}
+      ansible.builtin.shell: cd /opt/tak/certs && echo y | runuser -u tak -- ./makeCert.sh ca {{ new_ca_name }}
+      changed_when: true
+
+    - name: The new root and intermediate
+      ansible.builtin.shell: |
+        cd {{ files }}
+        openssl x509 -in root-ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+        openssl x509 -in ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+      register: made
+      changed_when: false
+      failed_when: made.stdout_lines != [new_root_name, new_ca_name]
+
+    - name: The CA keys are TAK's alone
+      ansible.builtin.shell: |
+        cd {{ files }}
+        for f in *.key *-signing.jks *-signing.p12; do [ -e "$f" ] || continue; chown tak:tak "$f"; chmod 600 "$f"; done
+      changed_when: true
+
+    - name: 4. The server certificate, {{ signer }}-signed as before
+      ansible.builtin.command: tak-ca-tool issue-server {{ signer }}
+      changed_when: true
+
+    - name: 5. The admin and user client certificates
+      ansible.builtin.command: tak-ca-tool make-client {{ item }}
+      loop: [admin, user]
+      changed_when: true
+
+    - name: 6. The root out of the new truststore
+      ansible.builtin.command: tak-ca-tool drop-roots {{ files }}/truststore-{{ new_ca_name }}.jks
+      changed_when: true
+
+    - name: 7. CoreConfig at the new names (every copy)
+      ansible.builtin.command: >-
+        tak-ca-tool point {{ item }} certs/files/truststore-{{ new_ca_name }}.jks
+        certs/files/{{ new_ca_name }}-signing.jks --rename {{ old_ca }} {{ new_ca_name }}
+      loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+      register: pointed
+      changed_when: pointed.stdout is search('^changed ', multiline=true)
+      failed_when: pointed.rc != 0 and pointed.stderr is not search('No such file')
+
+    - name: The old root's name too, and the example CoreConfig
+      ansible.builtin.replace:
+        path: "{{ item.0 }}"
+        regexp: "{{ item.1.0 | regex_escape }}"
+        replace: "{{ item.1.1 }}"
+      loop: "{{ ['/opt/tak/CoreConfig.xml', '/opt/tak/conf/CoreConfig.xml', '/opt/tak/conf/CoreConfig.xml.backup', '/opt/tak/CoreConfig.example.xml']
+                | product([[old_root, new_root_name], [old_ca, new_ca_name]]) | list }}"
+      failed_when: false
+
+    - name: Rotated
+      ansible.builtin.debug:
+        msg:
+          - "{{ old_root }} / {{ old_ca }} -> {{ new_root_name }} / {{ new_ca_name }}; the server certificate is {{ signer }}-signed."
+          - Every device re-enrols. Certificates from the old CAs are refused once the members have restarted.
+
+- name: Every member takes it, then the whole cluster restarts
+  ansible.builtin.import_playbook: cluster-ca-apply.yml
+  vars:
+    ca_apply_restart: whole

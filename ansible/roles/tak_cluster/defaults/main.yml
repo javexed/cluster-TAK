@@ -25,8 +25,8 @@ tak_overlay_mtu: 1450
 
 # --- certificates -------------------------------------------------------------------------
 # The name and address clients use for the cluster (the load balancers' address), on every
-# member's server certificate beside its own address.
-tak_cluster_name: "{{ tak_domain | default('tak.local') }}"
+# member's server certificate beside its own address. The name, tak_cluster_name, is in the
+# inventory's defaults (10-defaults.yml), where the runner's inventory reads it too.
 tak_cluster_address: "{{ hostvars[groups['tak_lb'][0]].tak_lb_vip if groups['tak_lb'] | default([]) else '' }}"
 
 # --- NATS ---------------------------------------------------------------------------------

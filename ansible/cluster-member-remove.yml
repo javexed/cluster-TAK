@@ -130,8 +130,9 @@
         label: "{{ item.why }}"
 
 # The second config service runs on the first secondary (tak_second_config). If that was the
-# member, the next one is now first: its cluster.json says config, and it starts it when it
-# restarts - now, alone, while the others serve.
+# member, the next one is now first: its cluster.json said config from the play above (the
+# role leaves tak_cluster_leaving out), and it starts it when it restarts - now, alone, while
+# the others serve.
 - name: The second config service moves with it
   hosts: "{{ (groups['tak_secondary'] | reject('equalto', member) | list)[0] }}"
   gather_facts: false
@@ -145,6 +146,12 @@
         - tak_second_config | default(true) | bool
         - member == groups['tak_secondary'][0]
       block:
+        - name: Its cluster.json now runs config
+          ansible.builtin.assert:
+            that: "'config' in cluster_member.components"
+            fail_msg: "{{ inventory_hostname }}'s cluster.json does not list config: the second config service did not move"
+            quiet: true
+
         - name: Stop
           ansible.builtin.include_tasks: tasks/cluster_stop.yml
 

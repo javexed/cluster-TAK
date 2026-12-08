@@ -22,6 +22,10 @@ ansible/
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
   cluster-os-patch.yml        cluster operation: OS patches, plan or apply, one VM at a time
+  cluster-ca-signer.yml       cluster operation: server certificates signed by the root or the intermediate
+  cluster-ca-rotate.yml       cluster operation: a new intermediate CA, the old one trusted for 30 days
+  cluster-ca-revoke-old.yml   cluster operation: the old intermediate out of the truststore
+  cluster-ca-rotate-root.yml  cluster operation: a new root and intermediate; every device re-enrols
   cluster-ops.yml             installs the cluster-operation runner, and the infra-TAK console with its
                               Cluster operations page, on the management VM
                               (docs/cluster-ops-design.md)

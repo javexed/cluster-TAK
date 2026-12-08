@@ -1,0 +1,8 @@
+---
+# tak-ca-tool: infra-TAK's certificate steps (files/tak-ca-tool.py), for certs.yml and the CA
+# operations (cluster-ca-*.yml).
+- name: The CA tool
+  ansible.builtin.copy:
+    src: tak-ca-tool.py
+    dest: /usr/local/sbin/tak-ca-tool
+    mode: '0755'

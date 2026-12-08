@@ -88,8 +88,12 @@ With `cluster_mode` on, `./configure.sh` also asks for:
 - **a SigNoz VM** (`signoz_ip`, `<prefix>-signoz`), if "Application monitoring (SigNoz) on its
   own VM?" is answered yes - SigNoz, which every cluster VM's OpenTelemetry Collector sends its
   metrics and logs to. 4 vCPU, 8 GB and a 100 GB disk by default (`signoz_*`).
+- **which CA signs the TAK Server certificates** (`tak_server_cert_signer`): the intermediate,
+  infra-TAK's default, or the root. With the root, devices stay connected through an
+  intermediate CA rotation and have 30 days to re-enrol. A running cluster changes it with the
+  `ca-signer` cluster operation.
 
-Single and two server builds are not asked, and have neither. See
+Single and two server builds are not asked these, and have no management or SigNoz VM. See
 `docs/cluster-ops-design.md`, "The management VM".
 
 ## The TAK cluster, and adding or removing a member
