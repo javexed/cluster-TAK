@@ -119,7 +119,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 1 | Ordered restart | config on the primary first, then messaging/API per member | lab `restart.yml` |
 | 2 | Config push | heap and selected CoreConfig settings, identical on every member, then 1 | new |
 | 3 | Client certificate | one cert from the shared CA (on the primary), as a .p12 artifact | lab `certs.yml` |
-| 4 | Users and groups | add/disable users, change groups, identically on every member's user file | new |
+| 4 | Users and groups | add / delete users, groups, new passwords on every member's user file; see [below](#operation-4-users-and-groups) | new |
 | 5 | Plugins | install/remove a plugin on every member, then 1 | new |
 | 6 | TAK upgrade | stop all, upgrade packages on every member, start in order, verify | lab `run-cluster-upgrade*.sh` |
 | 7 | OS patches | every cluster VM, one at a time, in an order that keeps the cluster serving; see [below](#operation-7-os-patches) | new |
@@ -128,6 +128,35 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 10 | Add / remove a member | from lab `add-members.sh` | lab |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
 | 12 | CA / server cert rotation | new CA or certs once, distribute with truststores, ordered restart; needs a client re-enrolment plan | new, last |
+
+## Operation 4: users and groups
+
+Only with `cluster_user_store: file` (the members' `UserAuthenticationFile.xml`); with a
+directory the users are the directory's, and the four operations are not offered.
+
+| Operation | Values | What it does |
+|---|---|---|
+| `user-add` | username, groups (comma-separated), role user / admin | adds the user; its password is the run's file |
+| `user-groups` | username, groups | replaces the user's groups |
+| `user-password` | username | a new password, as the run's file |
+| `user-delete` | username | deletes the user |
+
+- **One change, carried by the cluster.** TAK's `UserManager.jar usermod` runs once, on the
+  primary. Measured in the lab: the running cluster writes the change to every member's file
+  within 5 seconds (add, groups, delete), and the member signs the user in at once; nothing
+  restarts. A partial `usermod` keeps what it is not given (a groups change keeps the password and
+  role, a new password the groups and role).
+- **Every member healthy first, every file equal after.** A member that is not running misses the
+  change. So every member's Guard Dog `/health` must be 200 before, and every member's file must
+  equal the primary's after (within a minute). Otherwise the run fails, and an Ordered restart
+  copies the primary's file to the others.
+- **Passwords are never typed in.** A request's values are stored and listed with the runs, so a
+  password must not be one. `user-add` and `user-password` make one (24 random letters and digits
+  plus the characters TAK's rule needs) and offer it as `<username>.txt`. Each member then signs
+  the user in with it (TAK's OAuth password grant on 8446), so a run that ends ok has a password
+  that works everywhere.
+- `admin` and `webadmin` are refused (`cluster_users_protected`): infra-TAK sets `webadmin`'s
+  password itself.
 
 ## Operation 7: OS patches
 

@@ -40,20 +40,25 @@ def write_conf(d, conf, mode=0o644):
     return path
 
 
+def load_owned_by(d, conf, mode=0o644, uid=0):
+    """The runner's load_config on conf written into d, as though uid owned the file."""
+    path = write_conf(d, conf, mode)
+    real = os.lstat
+
+    def lstat(p):
+        st = real(p)
+        return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid, st.st_gid,
+                               st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
+    with mock.patch.object(op.os, 'lstat', lstat):
+        return op.load_config(path)
+
+
 class Config(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
 
     def load(self, conf, mode=0o644, uid=0):
-        path = write_conf(self.d, conf, mode)
-        real = os.lstat
-
-        def lstat(p):
-            st = real(p)
-            return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, uid, st.st_gid,
-                                   st.st_size, st.st_atime, st.st_mtime, st.st_ctime))
-        with mock.patch.object(op.os, 'lstat', lstat):
-            return op.load_config(path)
+        return load_owned_by(self.d, conf, mode, uid)
 
     def test_loads_operations_by_id(self):
         self.assertEqual(set(self.load(CONF)['operations']), {'restart', 'heap', 'client-cert', 'mode'})
@@ -165,6 +170,51 @@ class Main(unittest.TestCase):
         os.symlink('/etc/hostname', os.path.join(d, 'requests', '0123456789abcdef.json'))
         with self.assertRaises(OSError):
             op.read_request('0123456789abcdef', state=d)
+
+
+ANSIBLE = os.path.join(os.path.dirname(__file__), '..', 'ansible')
+
+
+@unittest.skipUnless(importlib.util.find_spec('yaml'), 'PyYAML is not installed')
+class RoleDefaults(unittest.TestCase):
+    """The operations roles/cluster_ops offers, as the runner reads them."""
+
+    def setUp(self):
+        import yaml
+        with open(os.path.join(ANSIBLE, 'roles', 'cluster_ops', 'defaults', 'main.yml')) as f:
+            self.defaults = yaml.safe_load(f)
+        self.ops = self.defaults['cluster_ops_operations'] + self.defaults['cluster_ops_user_operations']
+        self.conf = dict(CONF, operations={o['id']: o for o in self.ops})
+
+    def test_every_playbook_is_copied_and_exists(self):
+        files = self.defaults['cluster_ops_files']
+        for o in self.ops:
+            with self.subTest(op=o['id']):
+                self.assertIn(o['playbook'], files)
+        for f in files:
+            with self.subTest(file=f):
+                self.assertTrue(os.path.isfile(os.path.join(ANSIBLE, f)))
+
+    def test_the_runner_takes_every_operation(self):
+        with tempfile.TemporaryDirectory() as d:
+            conf = load_owned_by(d, dict(CONF, operations=self.ops))
+        self.assertEqual(sorted(conf['operations']), sorted(o['id'] for o in self.ops))
+
+    def test_user_values(self):
+        ok = {'user-add': {'username': 'alice.b@unit-1', 'user_groups': 'ops,__ANON__', 'role': 'admin'},
+              'user-groups': {'username': 'alice', 'user_groups': 'blue'},
+              'user-password': {'username': 'alice'}, 'user-delete': {'username': 'alice'}}
+        for op_id, values in ok.items():
+            with self.subTest(op=op_id):
+                self.assertEqual(op.check_request(self.conf, {'op': op_id, 'vars': values})[1], values)
+        refused = [('user-delete', {'username': v}) for v in ('', '-x', 'a b', 'a/b', '{{x}}', 'x' * 65)]
+        refused += [('user-groups', {'username': 'alice', 'user_groups': v})
+                    for v in ('', 'ops,', ',ops', 'ops blue', 'ops;id', '{{x}}', ','.join(['g'] * 17))]
+        refused += [('user-add', {'username': 'alice', 'user_groups': 'ops', 'role': 'root'}),
+                    ('user-password', {'username': 'alice', 'password': 'x'})]
+        for op_id, values in refused:
+            with self.subTest(op=op_id, values=values), self.assertRaises(op.Refused):
+                op.check_request(self.conf, {'op': op_id, 'vars': values})
 
 
 if __name__ == '__main__':
