@@ -127,7 +127,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 9 | Cluster backup / restore | CA, CoreConfig, user files, database together; see [below](#operation-9-backup-and-restore) | new |
 | 10 | Add / remove a member | by hand, not from the console (a VM comes or goes); see [below](#operation-10-add-or-remove-a-member) | lab `add-members.sh`, now `roles/tak_cluster` |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
-| 12 | CA / server cert rotation | new CA or certs once, distribute with truststores, ordered restart; needs a client re-enrolment plan | new, last |
+| 12 | CA and server certificate | signer switch, intermediate rotation and revoke, root rotation; see [below](#operation-12-ca-and-server-certificate) | infra-TAK's own, made cluster-wide |
 
 ## Operation 4: users and groups
 
@@ -260,6 +260,77 @@ strict minority.
 cluster's address answering on every 2-second sample and no TAK, Ignite or NATS process on the
 four restarted; `site.yml` run again after each changes nothing on the members.
 `the lab tools/member-test.sh` repeats both.
+
+## Operation 12: CA and server certificate
+
+infra-TAK already rotates a TAK Server's CA: **Rotate Intermediate CA**, **Revoke Old CA**,
+**Rotate Root CA** and the **server certificate signer** switch, on the TAK Server page. On a
+cluster member its console refuses all four (the member guard, infra-TAK review PR 7): each acts
+on one host, and a cluster has one CA on every member. These operations do the same thing on the
+whole cluster, keeping infra-TAK's behaviour - the same files and names, the same steps, its
+30-day window (`CA_ROTATION_WINDOW_DAYS`) - so a cluster and a single server rotate alike.
+
+### Why the signer matters first
+
+ATAK checks port 8089 against its own truststore and ignores the chain the server sends
+(infra-TAK, `_tak_server_cert_issue`). A server certificate signed by the **intermediate** - the
+deploy's default, and infra-TAK's - drops every device the moment the intermediate rotates. One
+signed by the **root**, which every enrolled device trusts, does not: devices stay connected
+through the window and move to the new CA when they re-enrol.
+
+- **New clusters:** `configure.sh` asks which CA signs the server certificate on cluster
+  installs; the default stays upstream's intermediate. It sets `tak_server_cert_signer`, which
+  infra-TAK's deploy uses.
+- **Running clusters:** operation `ca-signer` (below) switches.
+- **`roles/tak_cluster` keeps the cluster's signer.** When it reissues a member's certificate (to
+  name the cluster) it signs with the CA that signed the primary's, as infra-TAK's reissues keep
+  the box's mode. It reissued with the working CA (the intermediate) before: on a root-signed
+  cluster that silently undid the root signature. `tak_server_cert_signer` only chooses for a new
+  build; after that, `ca-signer` is the one way to change it, so `site.yml` never undoes it.
+
+### One CA, made once
+
+Every certificate authority is made on the **primary** (makeCert.sh, makeRootCa.sh - the
+commands infra-TAK runs, in its order) and then copied to every other member: the whole
+`certs/files` set, CA keys and signing keystores included, since any member may sign an
+enrolment (8446 is behind the load balancers). Each member then reissues **its own** server
+certificate from that CA (it names the cluster's name and address, `roles/tak_cluster`). Every
+member's `CoreConfig.xml` gets the same edits infra-TAK makes. Then the ordered restart
+(operation 1), the one restart that brings a cluster back as one.
+
+Every one of these first runs operation 9's backup (the CA and its keys with the rest), and
+stops if it fails: the way back from a bad rotation is a restore.
+
+### The operations
+
+| id | Vars | What, on the cluster | Clients |
+|---|---|---|---|
+| `ca-signer` | `signer`: root / intermediate | each member's server certificate reissued by that CA, then the ordered restart; the old one is kept beside it and put back if the new one is not what TAK serves | connected; clients reconnect once |
+| `ca-rotate` | `new_ca_name`, `validity_days` (730, capped at the root's) | infra-TAK's Rotate Intermediate CA, steps 1-6: the new intermediate on the primary, server certificates (same signer), every client certificate in the folder reissued, the new truststore carrying every CA the live one trusts (roots dropped), CoreConfig pointed at the new CA; copied, restarted in order | **root-signed:** stay connected, 30 days to re-enrol. **intermediate-signed:** dropped until they re-enrol - the confirmation says so |
+| `ca-revoke-old` | `old_ca`: the CA's name | infra-TAK's Revoke Old CA: refused for the current CA, a root, or while anything is signed by the root directly; the old CA leaves the truststore (and its `.p12`, rebuilt); an intermediate-signed server certificate is reissued; restarted in order | those still on the old CA are refused from now |
+| `ca-rotate-root` | `new_root_name`, `new_ca_name` | infra-TAK's Rotate Root CA: a new root and intermediate, server certificates, `admin` and `user` client certificates (infra-TAK's set: every other client certificate in the folder is lost, and the run lists them first), CoreConfig; restarted in order | **every** device re-enrols: a planned outage for users |
+
+The window: `ca-rotate` writes infra-TAK's own `ca_rotation_state.json` (old CA, new CA,
+rotated and cutoff dates, signer) in the **primary's** console, which shows it on its TAK Server
+page with the migration view (accounts by the CA their certificates come from; read-only, so
+the member guard allows it). `ca-revoke-old` clears it. The run's log names the accounts still on
+the old CA before it revokes, as infra-TAK's does. The Day-0 and reminder e-mails are infra-TAK's
+Email Relay's; the operations do not send mail.
+
+Not carried over: TAK Portal, CloudTAK, Node-RED and ATLAS refreshes (local containers on a
+single server; none runs on a cluster member). Noted for the upstream issue: infra-TAK's
+intermediate rotation does not rebuild `truststore-<new>.p12` (only Revoke does), and its root
+rotation keeps only `admin` and `user`; the operations do as infra-TAK does.
+
+### Lab test
+
+1. `ca-signer root` on the lab (intermediate-signed today), CoT clients connected throughout.
+2. `ca-rotate`: clients stay connected; a certificate from the new CA connects; one from the old
+   CA still does.
+3. `ca-revoke-old`: the old CA's certificate is refused, the new one connects.
+4. `ca-rotate-root`: every member serves the new chain; certificates from the new CA connect,
+   the old ones are refused.
+5. After each, `site.yml --tags cluster` changes nothing (the role keeps the signer and the CA).
 
 ## Operation 7: OS patches
 
