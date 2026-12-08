@@ -769,7 +769,7 @@ if [[ "$CLUSTER_MODE" == true ]]; then
   say "6c. Cluster operations"
   note "The coordinator is the cluster's management VM: cluster operations and infra-TAK's"
   note "console for them run there, with Nuthatch watching the hosts. Application monitoring"
-  note "on Azure is Application Insights, not SigNoz, so there is no SigNoz VM to ask about."
+  note "on Azure is Application Insights, not Grafana, so there is no observability VM to ask about."
   ask_console_access "10.0.0.0/8"
   note ""
   ask_server_cert_signer

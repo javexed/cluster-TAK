@@ -36,8 +36,8 @@ pg_rewind_password: "change-me"
 patroni_restapi_password: "change-me"
 # nuthatch on the management VM (cluster_monitoring): the web interface's admin login.
 nuthatch_admin_password: "change-me"
-# SigNoz (a SigNoz VM, group signoz): its admin account's password: 12 characters or more,
-# with an upper and a lower case letter, a digit and a symbol.
-signoz_admin_password: "change-me"
+# Grafana on the observability VM (group observability): its admin's password, 12 characters
+# or more.
+grafana_admin_password: "change-me"
 # The collectors on the database VMs (roles/otel_agent): PostgreSQL's monitoring login.
 otel_postgres_password: "change-me"

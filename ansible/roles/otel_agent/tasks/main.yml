@@ -1,5 +1,5 @@
 ---
-# The OpenTelemetry Collector (contrib) on this VM, sending to SigNoz.
+# The OpenTelemetry Collector (contrib) on this VM, sending to the observability VM's gateway.
 - name: A database password in the vault
   ansible.builtin.assert:
     that: otel_postgres_password | default('') not in ['', 'change-me']
@@ -9,16 +9,7 @@
   when: otel_role == 'database'
 
 - name: The collector's package
-  ansible.builtin.get_url:
-    url: "{{ otelcol_url }}"
-    dest: /var/cache/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb
-    checksum: "sha256:{{ otelcol_sha256 }}"
-    mode: '0644'
-
-- name: Installed
-  ansible.builtin.apt:
-    deb: /var/cache/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb
-  notify: Restart the collector
+  ansible.builtin.include_tasks: package.yml
 
 # The journal is read with journalctl, as the collector's own user.
 - name: It may read the journal

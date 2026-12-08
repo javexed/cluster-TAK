@@ -236,14 +236,15 @@ pg_ha: none
 # menu. Its admin password is nuthatch_admin_password in the vault. Single and two server
 # builds have no management VM, and no Nuthatch.
 cluster_monitoring: true
-# Application monitoring, cluster_mode only. Proxmox: SigNoz on a VM of its own (group
-# signoz; configure.sh asks) and an OpenTelemetry Collector on every cluster VM. Azure: never
-# SigNoz - Application Insights is Azure's (backlog) - so neither is installed there.
-signoz_enabled: >-
+# Observability, cluster_mode only. Proxmox: Grafana over VictoriaMetrics, VictoriaLogs and
+# Tempo on a VM of its own (group observability; configure.sh asks), and an OpenTelemetry
+# Collector on every cluster VM. Azure: Application Insights is Azure's (backlog), so neither
+# is installed there.
+observability_enabled: >-
   {{ cluster_mode | bool and platform | default('proxmox') != 'azure'
-     and groups['signoz'] | default([]) | length > 0 }}
-# Its web interface's port; OpenTelemetry comes in on 4317 (gRPC) and 4318 (HTTP).
-signoz_port: 8080
+     and groups['observability'] | default([]) | length > 0 }}
+# Grafana's port; OpenTelemetry comes in on 4317 (gRPC) and 4318 (HTTP).
+grafana_port: 3000
 # Every other cluster VM runs checkd-agent (monitoring_agent role), which connects out to
 # checkd on the management VM over TLS and runs that VM's own checks: disk, memory, load,
 # security updates and reboots waiting, and on a TAK host Guard Dog's /health.

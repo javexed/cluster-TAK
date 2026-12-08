@@ -207,7 +207,7 @@ else
 fi
 
 # A cluster (cluster_mode in 90-site.yml) has a management VM of its own, and may have a
-# SigNoz VM. Single and two server builds have neither, and are not asked.
+# observability VM. Single and two server builds have neither, and are not asked.
 CONSOLE_ALLOW_YAML=""
 if [[ "$(site_var cluster_mode)" == true ]]; then
   say "2b. Cluster management and monitoring"
@@ -218,17 +218,17 @@ if [[ "$(site_var cluster_mode)" == true ]]; then
   note ""
   ask_server_cert_signer
   note ""
-  note "SigNoz is application monitoring: every cluster VM's metrics and logs, and TAK's and"
-  note "PostgreSQL's, in one place, kept for weeks. It needs a VM of its own: 4 vCPU, 8 GB"
-  note "of memory and a 100 GB disk."
-  ask_yn SIGNOZ "Application monitoring (SigNoz) on its own VM?" "${SIGNOZ:-yes}"
-  if [[ "$SIGNOZ" == yes ]]; then
-    ask_vm SIGNOZ "the SigNoz VM"
+  note "Observability is Grafana over every cluster VM's metrics and logs, and TAK's and"
+  note "PostgreSQL's, in one place, kept for weeks (VictoriaMetrics, VictoriaLogs, Tempo). It"
+  note "needs a VM of its own: 2 vCPU, 4 GB of memory and a 60 GB disk."
+  ask_yn OBSERVABILITY "Observability (Grafana) on its own VM?" "${OBSERVABILITY:-yes}"
+  if [[ "$OBSERVABILITY" == yes ]]; then
+    ask_vm OBSERVABILITY "the observability VM"
   else
-    SIGNOZ_IP=""; SIGNOZ_VMID=""; SIGNOZ_NODE=""
+    OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
   fi
 else
-  MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; SIGNOZ=no; SIGNOZ_IP=""; SIGNOZ_VMID=""; SIGNOZ_NODE=""
+  MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
   SERVER_CERT_SIGNER=""
 fi
 
@@ -313,10 +313,10 @@ SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
 MGMT_IP='$MGMT_IP'
 MGMT_VMID='$MGMT_VMID'
 MGMT_NODE='$MGMT_NODE'
-SIGNOZ='$SIGNOZ'
-SIGNOZ_IP='$SIGNOZ_IP'
-SIGNOZ_VMID='$SIGNOZ_VMID'
-SIGNOZ_NODE='$SIGNOZ_NODE'
+OBSERVABILITY='$OBSERVABILITY'
+OBSERVABILITY_IP='$OBSERVABILITY_IP'
+OBSERVABILITY_VMID='$OBSERVABILITY_VMID'
+OBSERVABILITY_NODE='$OBSERVABILITY_NODE'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -348,7 +348,7 @@ if [[ "$PG_HA" == patroni ]]; then
   fi
 fi
 
-# A cluster's management VM and SigNoz VM.
+# A cluster's management VM and observability VM.
 support_block=""
 if [[ -n "$MGMT_IP" ]]; then
   support_block=$'\n# The cluster\'s management VM: infra-TAK console, cluster operations runner, Nuthatch.\n'
@@ -356,11 +356,11 @@ if [[ -n "$MGMT_IP" ]]; then
   support_block+="mgmt_node  = \"$MGMT_NODE\""$'\n'
   support_block+="mgmt_vm_id = ${MGMT_VMID:-null}"$'\n'
 fi
-if [[ -n "$SIGNOZ_IP" ]]; then
-  support_block+=$'\n# SigNoz: application monitoring for the cluster.\n'
-  support_block+="signoz_ip    = \"$SIGNOZ_IP\""$'\n'
-  support_block+="signoz_node  = \"$SIGNOZ_NODE\""$'\n'
-  support_block+="signoz_vm_id = ${SIGNOZ_VMID:-null}"$'\n'
+if [[ -n "$OBSERVABILITY_IP" ]]; then
+  support_block+=$'\n# Observability: Grafana over the cluster\'s metrics, logs and traces.\n'
+  support_block+="observability_ip    = \"$OBSERVABILITY_IP\""$'\n'
+  support_block+="observability_node  = \"$OBSERVABILITY_NODE\""$'\n'
+  support_block+="observability_vm_id = ${OBSERVABILITY_VMID:-null}"$'\n'
 fi
 
 # "Edit freely" means a rerun must not silently throw those edits away.

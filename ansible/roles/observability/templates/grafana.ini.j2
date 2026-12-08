@@ -1,0 +1,33 @@
+; Managed by infra-TAK-deploy (roles/observability). Everything else is Grafana's default.
+[server]
+http_addr = {{ ansible_host }}
+http_port = {{ grafana_port }}
+root_url = http://{{ ansible_host }}:{{ grafana_port }}/
+
+[security]
+admin_user = {{ grafana_admin_user }}
+; Used when Grafana first starts; the role resets it if the vault's changes.
+admin_password = {{ grafana_admin_password }}
+disable_gravatar = true
+
+[users]
+allow_sign_up = false
+
+[auth.anonymous]
+enabled = false
+
+; Nothing asks the internet: the cluster may have none.
+[analytics]
+reporting_enabled = false
+check_for_updates = false
+check_for_plugin_updates = false
+feedback_links_enabled = false
+
+[news]
+news_feed_enabled = false
+
+[plugins]
+plugin_admin_enabled = false
+
+[dashboards]
+default_home_dashboard_path = /var/lib/grafana/dashboards/cluster-overview.json

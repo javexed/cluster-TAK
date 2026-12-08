@@ -10,14 +10,14 @@
 # apply: only when the cluster is whole, then one VM at a time, each back in service before
 #       the next: database standbys, the database leader after a switchover, the backup then
 #       the active load balancer (tak_lb, if the inventory has one), the TAK members drained
-#       one by one with the primary last, the witness and the SigNoz VM, and the management VM,
+#       one by one with the primary last, the witness and the observability VM, and the management VM,
 #       whose reboot (when needed) is the run's last act. The cluster is checked again after every VM, and the first failure
 #       stops the run with the VMs not yet patched left alone. TAK Server's own packages are
 #       never touched (operation 6 does those).
 #
 # Also run by infratak-cluster-op on the management VM (roles/cluster_ops).
 - name: OS patches - what is waiting
-  hosts: tak_hosts:tak_db:pg_witness:tak_lb:signoz:management
+  hosts: tak_hosts:tak_db:pg_witness:tak_lb:observability:management
   gather_facts: false
   become: true
   vars_files: [tasks/os_patch_vars.yml]

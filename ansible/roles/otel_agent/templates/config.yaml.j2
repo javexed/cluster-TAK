@@ -1,4 +1,4 @@
-# Managed by infra-TAK-deploy (roles/otel_agent). This VM's telemetry to SigNoz.
+# Managed by infra-TAK-deploy (roles/otel_agent). This VM's telemetry to the observability VM.
 {% set units = otel_units[otel_role] | default([]) %}
 {% set metrics_in = ['host_metrics'] + (['postgresql'] if otel_role == 'database' else []) %}
 {% set logs_in = ['journald/problems'] + (['journald/services'] if units else []) + (['filelog/tak'] if otel_role == 'tak' else []) %}
@@ -82,7 +82,8 @@ processors:
   batch: {}
 
 exporters:
-  # Plain gRPC on the cluster's network; SigNoz's firewall takes it from the cluster's VMs only.
+  # Plain gRPC on the cluster's network; the observability VM's firewall takes it from the
+  # cluster's VMs only.
   otlp_grpc:
     endpoint: {{ otel_endpoint }}
     tls:

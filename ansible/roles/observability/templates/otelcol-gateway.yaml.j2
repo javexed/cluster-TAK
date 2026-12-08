@@ -1,0 +1,52 @@
+# Managed by infra-TAK-deploy (roles/observability). The gateway: what every cluster VM's
+# collector sends, passed on by signal - metrics to VictoriaMetrics, logs to VictoriaLogs,
+# traces to Tempo. The stores listen on 127.0.0.1; this is the way in from the cluster.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 512
+  batch: {}
+
+exporters:
+  otlp_http/metrics:
+    metrics_endpoint: http://127.0.0.1:{{ victoriametrics_port }}/opentelemetry/v1/metrics
+  otlp_http/logs:
+    logs_endpoint: http://127.0.0.1:{{ victorialogs_port }}/insert/opentelemetry/v1/logs
+  otlp_grpc/traces:
+    endpoint: 127.0.0.1:{{ tempo_otlp_port }}
+    tls:
+      insecure: true
+
+service:
+  telemetry:
+    logs:
+      level: warn
+    # Its own metrics on 8889: this VM's collector has 8888.
+    metrics:
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8889
+  pipelines:
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/metrics]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/logs]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_grpc/traces]

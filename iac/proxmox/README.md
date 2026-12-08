@@ -71,7 +71,7 @@ ansible-playbook site.yml --ask-vault-pass
 | Database TLS | Microsoft's certificate, `verify-full` possible | Self-signed snakeoil, so `sslmode=require` |
 | Certificate store | Azure Files over SMB | Local disk — one host, nothing to share |
 | Secrets | Key Vault | `ansible-vault` |
-| Monitoring | App Insights available | A cluster: Nuthatch on the management VM, SigNoz on its own VM |
+| Monitoring | App Insights available | A cluster: Nuthatch on the management VM, Grafana on its own VM |
 | Service DNS | Private DNS zone or central | Whatever your resolvers already do |
 
 The database TLS difference is the one with teeth: the traffic is encrypted but the
@@ -79,21 +79,22 @@ server is not authenticated, so a man in the middle on that segment is not detec
 It is fine for a lab. If this ever carries live traffic, put an enterprise PKI certificate on
 the database VM and move the client to `verify-full`.
 
-## A cluster's management VM and SigNoz VM
+## A cluster's management VM and observability VM
 
 With `cluster_mode` on, `./configure.sh` also asks for:
 
 - **the management VM** (`mgmt_ip`, `<prefix>-mgmt`; always) - the infra-TAK console with its
   Cluster operations page, the runner that carries the operations out, and Nuthatch;
-- **a SigNoz VM** (`signoz_ip`, `<prefix>-signoz`), if "Application monitoring (SigNoz) on its
-  own VM?" is answered yes - SigNoz, which every cluster VM's OpenTelemetry Collector sends its
-  metrics and logs to. 4 vCPU, 8 GB and a 100 GB disk by default (`signoz_*`).
+- **an observability VM** (`observability_ip`, `<prefix>-observability`), if "Observability
+  (Grafana) on its own VM?" is answered yes - Grafana with VictoriaMetrics, VictoriaLogs and
+  Tempo, which every cluster VM's OpenTelemetry Collector sends its metrics, logs and traces to.
+  2 vCPU, 4 GB and a 60 GB disk by default (`observability_*`).
 - **which CA signs the TAK Server certificates** (`tak_server_cert_signer`): the intermediate,
   infra-TAK's default, or the root. With the root, devices stay connected through an
   intermediate CA rotation and have 30 days to re-enrol. A running cluster changes it with the
   `ca-signer` cluster operation.
 
-Single and two server builds are not asked these, and have no management or SigNoz VM. See
+Single and two server builds are not asked these, and have no management or observability VM. See
 `docs/cluster-ops-design.md`, "The management VM".
 
 ## The TAK cluster, and adding or removing a member

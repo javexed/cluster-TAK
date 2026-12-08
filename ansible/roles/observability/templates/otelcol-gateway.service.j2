@@ -1,0 +1,19 @@
+# Managed by infra-TAK-deploy (roles/observability). A second collector beside this VM's own
+# (otelcol-contrib, roles/otel_agent), from the same package, with a configuration of its own.
+[Unit]
+Description=OpenTelemetry gateway: the cluster's telemetry to VictoriaMetrics, VictoriaLogs and Tempo
+After=network-online.target victoriametrics.service victorialogs.service tempo.service
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+ExecStart=/usr/bin/otelcol-contrib --config=/etc/otelcol-gateway/config.yaml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

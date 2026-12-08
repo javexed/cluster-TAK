@@ -432,8 +432,8 @@ pool, no TAK (infra-TAK's installer adds Docker; nothing runs in it). `Standard_
 operations page and the operations runner on it, and `site.yml` (the monitoring role) Nuthatch,
 which checks the hosts from here (ping and 8089/8443/8446, host NSG rules
 `allow-coordinator-checks` and `allow-coordinator-ping`) and takes the rest from checkd-agent
-on each host. Application monitoring on Azure is Application Insights, not SigNoz: there is
-no SigNoz VM and no OpenTelemetry Collector on Azure builds (`signoz_enabled`). See
+on each host. Application monitoring on Azure is Application Insights, not Grafana: there is
+no observability VM and no OpenTelemetry Collector on Azure builds (`observability_enabled`). See
 `docs/cluster-ops-design.md`, "The management VM".
 
 **What it holds.** A system-assigned identity with **Key Vault Secrets User** on the vault,

@@ -7,7 +7,7 @@
 #        tasks/cluster_member_check.yml); started again with tak-cluster-start, done when
 #        its /health is 200 (back in the grid).
 #   db:  a standby by now (the leader was switched over); done when Patroni says streaming.
-#   other: the witness and the SigNoz VM: done when the boot is (the witness's etcd is in the
+#   other: the witness and the observability VM: done when the boot is (the witness's etcd is in the
 #        cluster check that follows each VM).
 #   management: the management VM, where this runs: never rebooted here (the play's last task
 #        schedules it, and nothing is restarted before it) and the operation's own unit is

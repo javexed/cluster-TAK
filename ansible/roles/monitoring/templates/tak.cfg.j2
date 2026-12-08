@@ -291,13 +291,21 @@ define service {
     check_command        tcp!2379
 }
 {% endif %}
-{% if h in groups['signoz'] | default([]) %}
+{% if h in groups['observability'] | default([]) %}
 define service {
     use                  check
     host_name            {{ h }}
-    service_description  SigNoz
-    check_command        http_code!{{ signoz_port }}!/api/v1/health!200
+    service_description  Grafana
+    check_command        http_code!{{ grafana_port }}!/api/health!200
 }
+{% for u in ['victoriametrics', 'victorialogs', 'tempo', 'otelcol-gateway'] %}
+define service {
+    use                  on-host
+    host_name            {{ h }}
+    service_description  {{ u }}
+    check_command        unit!{{ u }}
+}
+{% endfor %}
 define service {
     use                  check
     host_name            {{ h }}

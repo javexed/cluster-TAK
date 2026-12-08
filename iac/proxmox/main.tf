@@ -18,8 +18,8 @@ locals {
 
   # Cluster support VMs, each only when its address is given.
   support_vms = { for k, v in {
-    mgmt   = { ip = var.mgmt_ip, vm_id = var.mgmt_vm_id, node = var.mgmt_node, cores = var.mgmt_cores, memory_mb = var.mgmt_memory_mb, disk_gb = var.mgmt_os_disk_gb }
-    signoz = { ip = var.signoz_ip, vm_id = var.signoz_vm_id, node = var.signoz_node, cores = var.signoz_cores, memory_mb = var.signoz_memory_mb, disk_gb = var.signoz_os_disk_gb }
+    mgmt          = { ip = var.mgmt_ip, vm_id = var.mgmt_vm_id, node = var.mgmt_node, cores = var.mgmt_cores, memory_mb = var.mgmt_memory_mb, disk_gb = var.mgmt_os_disk_gb }
+    observability = { ip = var.observability_ip, vm_id = var.observability_vm_id, node = var.observability_node, cores = var.observability_cores, memory_mb = var.observability_memory_mb, disk_gb = var.observability_os_disk_gb }
     } : k => merge(v, { name = "${var.name_prefix}-${k}", node = v.node != "" ? v.node : var.pve_node }) if v.ip != ""
   }
 
@@ -632,7 +632,7 @@ resource "proxmox_virtual_environment_vm" "witness" {
   }
 }
 
-# --- cluster support VMs: the management VM and the SigNoz VM -----------------------
+# --- cluster support VMs: the management VM and the observability VM ----------------
 
 resource "proxmox_virtual_environment_file" "support_user_data" {
   for_each = local.support_vms

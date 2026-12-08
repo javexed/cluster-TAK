@@ -49,7 +49,7 @@
           - "database leader, after a switchover: {{ os_patch_db_leader | join(', ') or '-' }}"
           - "load balancers: {{ (groups['tak_lb'] | default([]) | reject('in', os_patch_lb_active) | list + os_patch_lb_active) | join(', then ') or '-' }}"
           - "TAK members: {{ (groups['tak_secondary'] | default([]) + groups['tak_primary']) | join(', then ') }}"
-          - "then: {{ (groups['pg_witness'] | default([]) + groups['signoz'] | default([])) | join(', then ') or '-' }}"
+          - "then: {{ (groups['pg_witness'] | default([]) + groups['observability'] | default([])) | join(', then ') or '-' }}"
           - "last, the management VM (this run's own): {{ groups['management'] | default([]) | join(', ') or '-' }}"
 
     - name: The cluster is whole
@@ -224,9 +224,9 @@
     - name: The cluster is whole again
       ansible.builtin.include_tasks: os_patch_cluster_whole.yml
 
-# The witness and the SigNoz VM: nothing serves TAK from them.
-- name: OS patches - the witness and the SigNoz VM
-  hosts: pg_witness:signoz
+# The witness and the observability VM: nothing serves TAK from them.
+- name: OS patches - the witness and the observability VM
+  hosts: pg_witness:observability
   serial: 1
   any_errors_fatal: true
   gather_facts: false
