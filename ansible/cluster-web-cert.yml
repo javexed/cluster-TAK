@@ -295,3 +295,32 @@
       retries: 30
       delay: 10
       changed_when: false
+
+# The infra-TAK console reads this (cluster-ops.json "web_cert"): it sends a renewed or uploaded
+# certificate to the members by itself only once they serve one.
+- name: What the members serve, for the management console
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The certificate's SHA-256
+      ansible.builtin.shell: |
+        set -o pipefail
+        openssl x509 -outform DER | sha256sum | cut -d' ' -f1
+      args:
+        executable: /bin/bash
+        stdin: "{{ web_cert_pem.content | b64decode }}"
+      register: web_cert_sha
+      changed_when: false
+      when: web_cert_action == 'install'
+
+    - name: The record
+      ansible.builtin.copy:
+        content: >-
+          {{ {'action': web_cert_action,
+              'sha256': web_cert_sha.stdout | default('') if web_cert_action == 'install' else '',
+              'at': now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ')} | to_json }}
+        dest: /var/lib/infratak-ops/web-cert.json
+        owner: root
+        group: root
+        mode: '0644'

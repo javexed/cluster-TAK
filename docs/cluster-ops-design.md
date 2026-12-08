@@ -369,7 +369,21 @@ VM's console holds it, on its Caddy page, and `web-cert` copies it to every memb
   not answer on 8446 counts as a connector change, so a run that stopped half way is finished
   by running it again.
 - **`revert`** puts 8446 back on TAK Server's own certificate (a whole restart).
-- Every member must then serve the certificate on 8446.
+- Every member must then serve the certificate on 8446. The run records what the members serve
+  in `/var/lib/infratak-ops/web-cert.json` (root's): `install` with the certificate's SHA-256,
+  or `revert`.
+
+The console's side (infra-TAK, cluster-ops.json `web_cert`: the name, the load balancers' 8446,
+the operation):
+
+- Its Caddy serves a site for the cluster's name, proxied to the load balancers' 8446, so Caddy
+  obtains and renews that name's certificate on the management VM. The load balancers send the
+  name's ports 80 and 443 to it (`tak_lb_web_backend`): Let's Encrypt validates there, and
+  WebTAK is at `https://<name>/`, as on one server.
+- When the record says `install` and the console then holds another certificate for the name
+  (Caddy renewed it, or one was uploaded), the console starts `web-cert install` itself, hourly
+  and after an upload: a rolling restart. Never the first install, which restarts the whole
+  cluster: the build or the operator starts that one.
 
 ### Lab test (4 members, test CA)
 
@@ -381,6 +395,12 @@ VM's console holds it, on its Caddy page, and `web-cert` copies it to every memb
 3. `install` again: nothing restarts.
 4. `revert`: a whole restart; every member back on `CN=takserver` from the TAK CA.
 5. With the console on its own CA, `install` is refused before any member is touched.
+6. With the console's side (infra-TAK #14): `https://tak.lab` through the VIP's 443 reaches the
+   management VM's Caddy and the members' WebTAK login; port 80 redirects. An upload before the
+   first install only says how to install it. The first install from the console's Cluster
+   operations page writes the record (its SHA-256 is the certificate's); uploading a second
+   certificate started the operation from the console by itself, rolling, and every member
+   serves it; `revert` records `revert`.
 
 The first run found a fault in `tasks/cluster_ignite_restart.yml`, which the CA operations
 share: it read the grid's size from the journal `--since` the start, in whole seconds, and the

@@ -44,6 +44,19 @@ backend tak_{{ p.name }}
 {% endfor %}
 
 {% endfor %}
+{% if tak_lb_web_backend %}
+# The cluster's name on 80 and 443: the management VM's Caddy, which holds its certificate
+# (Let's Encrypt over HTTP-01 or TLS-ALPN) and serves WebTAK through the members' 8446.
+{% for p in tak_lb_web_ports %}
+frontend web_{{ p }}
+    bind :{{ p }}
+    default_backend web_{{ p }}
+
+backend web_{{ p }}
+    server management {{ tak_lb_web_backend }}:{{ p }} check inter 5s
+
+{% endfor %}
+{% endif %}
 {% if tak_lb_pg_backends %}
 # PostgreSQL under Patroni: 5432 to the leader only, 5433 to the standbys. Patroni's REST
 # API answers 200 on /primary only on the leader (/replica only on a running standby);
