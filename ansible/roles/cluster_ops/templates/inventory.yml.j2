@@ -21,6 +21,9 @@ all:
         ansible_become: true
         ansible_ssh_private_key_file: {{ cluster_ops_home }}/.ssh/id_ed25519
         cluster_user_store: {{ cluster_user_store | default('file') }}
+        # The CA operations (roles/tak_cluster's certs step).
+        platform: {{ platform }}
+        tak_cluster_name: {{ hostvars[groups['tak_primary'][0]].tak_cluster_name }}
 {% for group in ['tak_db', 'pg_witness', 'tak_lb', 'signoz', 'management'] if groups[group] | default([]) | length > 0 %}
     {{ group }}:
       hosts:

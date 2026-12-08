@@ -90,6 +90,15 @@
     mode: '0644'
   loop: "{{ cluster_ops_files }}"
 
+- name: The roles they include
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/roles/{{ item }}"
+    dest: "{{ cluster_ops_dir }}/roles/"
+    owner: root
+    group: root
+    mode: u=rwX,go=rX
+  loop: "{{ cluster_ops_roles }}"
+
 - name: Inventory of the members and the runner's ansible.cfg
   ansible.builtin.template:
     src: "{{ item }}.j2"

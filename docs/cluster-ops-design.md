@@ -295,8 +295,21 @@ commands infra-TAK runs, in its order) and then copied to every other member: th
 `certs/files` set, CA keys and signing keystores included, since any member may sign an
 enrolment (8446 is behind the load balancers). Each member then reissues **its own** server
 certificate from that CA (it names the cluster's name and address, `roles/tak_cluster`). Every
-member's `CoreConfig.xml` gets the same edits infra-TAK makes. Then the ordered restart
-(operation 1), the one restart that brings a cluster back as one.
+member's `CoreConfig.xml` gets the same edits infra-TAK makes. How the members restart depends on what changed:
+
+- **Files only** (`ca-signer`: the server certificate; `ca-revoke-old`: the truststore's
+  contents): each member restarts on its own while the others serve, secondaries first and the
+  primary last, as operation 7 takes members out. Clients move to another member once. Members
+  differ for a few minutes, which is harmless while every member trusts the CAs in use (lab:
+  ordered restart, 4 CoT clients lost 90 s of traffic; one at a time, 22 messages and at most 1 s late).
+- **CoreConfig** (`ca-rotate`, `ca-rotate-root`: another truststore and signing keystore): every
+  member stopped, the Ignite servers restarted together (operation 1 with `restart_ignite`),
+  then started in order. The cluster keeps its configuration in Ignite's caches: a member that
+  starts while any TAK process or Ignite server still runs takes the old configuration from it
+  and writes it back over its own `CoreConfig.xml`. On the lab this happened both through a
+  one-at-a-time restart and through an ordered restart of TAK alone. Every member kept serving
+  INT-01's truststore, and devices enrolled on the new CA were refused. This holds for any
+  CoreConfig change on a cluster, not only these.
 
 Every one of these first runs operation 9's backup (the CA and its keys with the rest), and
 stops if it fails: the way back from a bad rotation is a restore.
@@ -305,10 +318,10 @@ stops if it fails: the way back from a bad rotation is a restore.
 
 | id | Vars | What, on the cluster | Clients |
 |---|---|---|---|
-| `ca-signer` | `signer`: root / intermediate | each member's server certificate reissued by that CA, then the ordered restart; the old one is kept beside it and put back if the new one is not what TAK serves | connected; clients reconnect once |
-| `ca-rotate` | `new_ca_name`, `validity_days` (730, capped at the root's) | infra-TAK's Rotate Intermediate CA, steps 1-6: the new intermediate on the primary, server certificates (same signer), every client certificate in the folder reissued, the new truststore carrying every CA the live one trusts (roots dropped), CoreConfig pointed at the new CA; copied, restarted in order | **root-signed:** stay connected, 30 days to re-enrol. **intermediate-signed:** dropped until they re-enrol - the confirmation says so |
-| `ca-revoke-old` | `old_ca`: the CA's name | infra-TAK's Revoke Old CA: refused for the current CA, a root, or while anything is signed by the root directly; the old CA leaves the truststore (and its `.p12`, rebuilt); an intermediate-signed server certificate is reissued; restarted in order | those still on the old CA are refused from now |
-| `ca-rotate-root` | `new_root_name`, `new_ca_name` | infra-TAK's Rotate Root CA: a new root and intermediate, server certificates, `admin` and `user` client certificates (infra-TAK's set: every other client certificate in the folder is lost, and the run lists them first), CoreConfig; restarted in order | **every** device re-enrols: a planned outage for users |
+| `ca-signer` | `signer`: root / intermediate | each member's server certificate reissued by that CA (the primary's previous one kept beside it), then the members restart one at a time and must serve the new one | connected; each client moves to another member once |
+| `ca-rotate` | `new_ca_name` | infra-TAK's Rotate Intermediate CA, steps 1-6: the new intermediate on the primary, server certificates (same signer), every client certificate in the folder reissued, the new truststore carrying every CA the live one trusts (roots dropped), CoreConfig pointed at the new CA; copied, the whole cluster restarted with its Ignite servers | **root-signed:** stay connected, 30 days to re-enrol. **intermediate-signed:** dropped until they re-enrol - the confirmation says so |
+| `ca-revoke-old` | `old_ca`: the CA's name | infra-TAK's Revoke Old CA: refused for the current CA, a root, or while anything is signed by the root directly; the old CA leaves the truststore (and its `.p12`, rebuilt); an intermediate-signed server certificate is reissued; the members restarted one at a time | those still on the old CA are refused from now |
+| `ca-rotate-root` | `new_root_name`, `new_ca_name` | infra-TAK's Rotate Root CA: a new root and intermediate, server certificates, `admin` and `user` client certificates (infra-TAK's set: every other client certificate in the folder is lost, and the run lists them first), CoreConfig; the whole cluster restarted with its Ignite servers | **every** device re-enrols: a planned outage for users |
 
 The window: `ca-rotate` writes infra-TAK's own `ca_rotation_state.json` (old CA, new CA,
 rotated and cutoff dates, signer) in the **primary's** console, which shows it on its TAK Server

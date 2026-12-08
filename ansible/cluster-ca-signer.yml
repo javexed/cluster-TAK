@@ -1,0 +1,87 @@
+---
+# Cluster operation 12a: which CA signs the members' server certificates (infra-TAK's
+# server-certificate signer switch, on the whole cluster).
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-ca-signer.yml -e signer=root
+#
+# root: devices keep connecting when the intermediate rotates (ATAK checks 8089 against its own
+# truststore only, and every enrolled device trusts the root). intermediate: the deploy's
+# default, and infra-TAK's. A backup first (operation 9); the primary's certificate is
+# reissued by that CA (the old one kept beside it, takserver.*.<time>), every member's after
+# it (cluster-ca-apply.yml), restarted one at a time: each client moves to another member once.
+- name: A backup first
+  ansible.builtin.import_playbook: cluster-backup.yml
+
+- name: The primary's server certificate, signed by the CA asked for
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  tasks:
+    - name: root or intermediate
+      ansible.builtin.assert:
+        that: signer | default('') in ['root', 'intermediate']
+        fail_msg: Give -e signer=root or -e signer=intermediate.
+        quiet: true
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool
+
+    - name: Who signs it now, the root's key, and the 8089 keystore
+      ansible.builtin.shell: |
+        tak-ca-tool mode
+        test -s /opt/tak/certs/files/root-ca-do-not-share.key && echo root-key || echo no-root-key
+        grep -oP '<tls\b[^>]*\bkeystoreFile="\K[^"]+' /opt/tak/CoreConfig.xml | head -1
+      register: signer_now
+      changed_when: false
+
+    # infra-TAK's blockers (_tak_server_cert_signer_info).
+    - name: Something to change, and TAK's own certificate to change
+      ansible.builtin.assert:
+        that:
+          - signer_now.stdout_lines[0] != signer
+          - signer != 'root' or signer_now.stdout_lines[1] == 'root-key'
+          - signer_now.stdout_lines[2] is search('(^|/)takserver\.jks$')
+        fail_msg: >-
+          The server certificate is {{ signer_now.stdout_lines[0] }}-signed; asked for {{ signer }}.
+          {{ 'The root CA key is not on the primary. ' if signer_now.stdout_lines[1] != 'root-key' else '' }}
+          {{ '8089 does not use takserver.jks (' ~ signer_now.stdout_lines[2] ~ '): a custom certificate is not reissued.'
+             if signer_now.stdout_lines[2] is not search('(^|/)takserver\.jks$') else '' }}
+        quiet: true
+
+    - name: The certificate now, kept beside it
+      ansible.builtin.shell: |
+        cd /opt/tak/certs/files
+        stamp=$(date -u +%Y%m%d-%H%M%S)
+        for f in takserver.pem takserver.key takserver.p12 takserver.jks takserver.csr; do
+          [ -e "$f" ] || continue
+          cp -p "$f" "$f.$stamp"
+        done
+        echo "$stamp"
+      register: kept
+      changed_when: true
+
+    - name: Issued again, by the {{ signer }} CA
+      ansible.builtin.command: tak-ca-tool issue-server {{ signer }}
+      changed_when: true
+
+    - name: Signed as asked
+      ansible.builtin.command: tak-ca-tool mode
+      register: signer_after
+      changed_when: false
+      failed_when: signer_after.stdout != signer
+
+    - name: Next
+      ansible.builtin.debug:
+        msg: >-
+          The primary's server certificate is {{ signer }}-signed (the previous one is
+          takserver.*.{{ kept.stdout }}). Every member follows, restarted one at a time.
+
+- name: Every member takes it, restarted one at a time
+  ansible.builtin.import_playbook: cluster-ca-apply.yml
+  vars:
+    ca_apply_restart: rolling

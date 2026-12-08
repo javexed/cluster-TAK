@@ -1,0 +1,103 @@
+---
+# The end of every CA operation (cluster-ca-*.yml), after it has changed the primary's
+# certificates and CoreConfig: every member takes them (roles/tak_cluster's certs step: the
+# primary's set, its own server certificate reissued as the primary's is signed, the same
+# truststore and signing keystore in every CoreConfig copy), then restarts. Last, every member
+# must serve the certificate it now holds.
+#
+# ca_apply_restart, set by the operation:
+#   rolling  files only (a server certificate, a truststore's contents): each member restarts
+#            on its own while the others serve, the secondaries first and the primary last, as
+#            OS patches take them out. Clients move to another member once.
+#   whole    CoreConfig changed (another truststore or signing keystore): every member stopped,
+#            the Ignite servers restarted together, then started in order. The cluster keeps
+#            its configuration in Ignite's caches: a member that starts while any TAK or Ignite
+#            server still runs takes the old one from it and writes it back over its
+#            CoreConfig (lab: through a one-at-a-time restart, and through an ordered restart
+#            of TAK alone). Clients reconnect once (about 3 minutes on the lab).
+- name: Every member takes the primary's certificates
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The operation says how the members restart
+      ansible.builtin.assert:
+        that: ca_apply_restart | default('') in ['rolling', 'whole']
+        fail_msg: "ca_apply_restart must be rolling or whole"
+        quiet: true
+      run_once: true
+
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The primary's certificates, CoreConfig names and signer
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: certs
+
+- name: Rolling - the secondaries restart, one at a time
+  hosts: tak_secondary
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  tasks: &rolling
+    - name: One member at a time
+      when: ca_apply_restart == 'rolling'
+      block:
+        - name: Check the member
+          ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+        - name: Restart it while the others serve
+          ansible.builtin.include_tasks: tasks/cluster_member_restart.yml
+          vars:
+            cluster_restart_reason: certificates
+
+- name: Rolling - then the primary
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  tasks: *rolling
+
+- name: Whole - every member and Ignite server stopped, then started in order
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The whole cluster
+      when: ca_apply_restart == 'whole'
+      block:
+        - name: Check the members
+          ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+        - name: Stop every member
+          ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+        - name: The Ignite servers, together
+          ansible.builtin.include_tasks: tasks/cluster_ignite_restart.yml
+
+        - name: Start them in order
+          ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: Every member serves the certificate it holds
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The certificate it holds
+      ansible.builtin.command: openssl x509 -in /opt/tak/certs/files/takserver.pem -noout -fingerprint -sha256
+      register: held_cert
+      changed_when: false
+
+    # 8089 hands out its certificate before it asks for the client's.
+    - name: Is the one it serves
+      ansible.builtin.shell: |
+        set -o pipefail
+        openssl s_client -connect 127.0.0.1:8089 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+      args:
+        executable: /bin/bash
+      register: served_cert
+      until: served_cert.stdout == held_cert.stdout
+      retries: 30
+      delay: 10
+      changed_when: false

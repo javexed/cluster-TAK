@@ -1,0 +1,186 @@
+---
+# Cluster operation 12b: a new intermediate CA (infra-TAK's Rotate Intermediate CA, on the
+# whole cluster).
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-ca-rotate.yml -e new_ca_name=TAK-INT-CA-02
+#
+# A backup first (operation 9). Then on the primary, infra-TAK's steps in its order:
+#   1. the root in the working slot (makeCert.sh signs with ca.pem)
+#   2. makeCert.sh ca <new>: the new intermediate, its signing keystore and truststore
+#   3. the server certificate again, by the same signer as before
+#   4. every client certificate in the folder again, from the new CA
+#   5. the new truststore keeps every CA the live one trusts (roots dropped), the old one at least
+#   6. CoreConfig at the new truststore and signing keystore
+# and infra-TAK's window: ca_rotation_state.json in the primary's console (old and new CA, a
+# cutoff 30 days on), which its TAK Server page shows. Every member follows
+# (cluster-ca-apply.yml), then the whole cluster restarts with its Ignite servers.
+# Root-signed server certificates: devices stay connected and have the 30 days to re-enrol.
+# Intermediate-signed: they are refused until they re-enrol (ca-signer root avoids that).
+- name: A backup first
+  ansible.builtin.import_playbook: cluster-backup.yml
+
+- name: A new intermediate CA on the primary
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  vars:
+    files: /opt/tak/certs/files
+    # infra-TAK's CA_ROTATION_WINDOW_DAYS: a fleet constant, no per-box setting.
+    window_days: 30
+    console_config_dir: /opt/infratak/.config
+  tasks:
+    - name: A CA name infra-TAK accepts
+      ansible.builtin.assert:
+        that: new_ca_name | default('') is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+        fail_msg: "Give -e new_ca_name=<letters, digits, dots, dashes; 1-64>."
+        quiet: true
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool
+
+    - name: The current intermediate, the signer, the live truststore
+      ansible.builtin.shell: |
+        set -o pipefail
+        cd {{ files }}
+        test -s root-ca.pem && test -s ca.pem
+        openssl x509 -in ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+        tak-ca-tool mode
+        tak-ca-tool names /opt/tak/CoreConfig.xml | head -1
+      args:
+        executable: /bin/bash
+      register: current
+      changed_when: false
+
+    - name: The names
+      ansible.builtin.set_fact:
+        old_ca: "{{ current.stdout_lines[0] }}"
+        signer: "{{ 'root' if current.stdout_lines[1] == 'root' else 'intermediate' }}"
+        live_truststore: "/opt/tak/{{ current.stdout_lines[2] }}"
+
+    - name: A new name, not in the certificate folder
+      ansible.builtin.command: tak-ca-tool check-name {{ new_ca_name }}
+      changed_when: false
+      failed_when: false
+      register: name_free
+
+    - name: Refused before anything changes
+      ansible.builtin.assert:
+        that:
+          - new_ca_name != old_ca
+          - name_free.rc == 0
+        fail_msg: "{{ ('The current CA is ' ~ old_ca ~ '.') if new_ca_name == old_ca else name_free.stderr }}"
+        quiet: true
+
+    - name: The old intermediate, by its name (the truststore and the window need it)
+      ansible.builtin.command: cp -p ca.pem {{ old_ca }}.pem
+      args:
+        chdir: "{{ files }}"
+        creates: "{{ files }}/{{ old_ca }}.pem"
+
+    - name: 1. The root in the working slot
+      ansible.builtin.shell: |
+        cd {{ files }}
+        cp -p root-ca.pem ca.pem
+        cp -p root-ca-do-not-share.key ca-do-not-share.key
+        cp -p root-ca-trusted.pem ca-trusted.pem
+      changed_when: true
+
+    - name: 2. makeCert.sh ca {{ new_ca_name }}
+      ansible.builtin.shell: cd /opt/tak/certs && echo y | runuser -u tak -- ./makeCert.sh ca {{ new_ca_name }}
+      changed_when: true
+
+    - name: The working CA is the new one
+      ansible.builtin.shell: openssl x509 -in {{ files }}/ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+      register: working
+      changed_when: false
+      failed_when: working.stdout != new_ca_name
+
+    # _tak_ca_private_lockdown
+    - name: The CA keys are TAK's alone
+      ansible.builtin.shell: |
+        cd {{ files }}
+        for f in *.key *-signing.jks *-signing.p12; do [ -e "$f" ] || continue; chown tak:tak "$f"; chmod 600 "$f"; done
+      changed_when: true
+
+    - name: 3. The server certificate, {{ signer }}-signed as before
+      ansible.builtin.command: tak-ca-tool issue-server {{ signer }}
+      changed_when: true
+
+    - name: 4. Every client certificate, from the new CA
+      ansible.builtin.command: tak-ca-tool reissue-clients --skip {{ old_ca }},{{ new_ca_name }}
+      register: clients
+      changed_when: true
+
+    - name: 5. The new truststore keeps what the live one trusts
+      ansible.builtin.command: >-
+        tak-ca-tool carry-forward {{ files }}/truststore-{{ new_ca_name }}.jks {{ live_truststore }} {{ old_ca }}
+      register: carried
+      changed_when: true
+
+    - name: Anything the root signed directly
+      ansible.builtin.command: tak-ca-tool root-dependents
+      register: root_signed
+      changed_when: false
+
+    - name: The root out of it (kept while the root signed a client directly)
+      ansible.builtin.command: tak-ca-tool drop-roots {{ files }}/truststore-{{ new_ca_name }}.jks
+      when: root_signed.stdout | length == 0
+      changed_when: true
+
+    - name: 6. CoreConfig at the new CA (every copy)
+      ansible.builtin.command: >-
+        tak-ca-tool point {{ item }} certs/files/truststore-{{ new_ca_name }}.jks
+        certs/files/{{ new_ca_name }}-signing.jks --rename {{ old_ca }} {{ new_ca_name }}
+      loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+      register: pointed
+      changed_when: pointed.stdout is search('^changed ', multiline=true)
+      failed_when: pointed.rc != 0 and pointed.stderr is not search('No such file')
+
+    - name: And the example CoreConfig
+      ansible.builtin.replace:
+        path: /opt/tak/CoreConfig.example.xml
+        regexp: "{{ old_ca | regex_escape }}"
+        replace: "{{ new_ca_name }}"
+      failed_when: false
+
+    - name: CoreConfig names nothing of the old CA
+      ansible.builtin.command: tak-ca-tool names /opt/tak/CoreConfig.xml
+      register: named
+      changed_when: false
+      failed_when: >-
+        named.stdout_lines != ['certs/files/truststore-' ~ new_ca_name ~ '.jks',
+                               'certs/files/' ~ new_ca_name ~ '-signing.jks']
+
+    # infra-TAK's own record of the window (_ca_rotation_state_save), in the primary's console.
+    - name: The window, in the primary's console
+      ansible.builtin.copy:
+        dest: "{{ console_config_dir }}/ca_rotation_state.json"
+        mode: '0600'
+        content: >-
+          {{ {'old_ca_cn': old_ca, 'old_ca_alias': old_ca | lower, 'new_ca_cn': new_ca_name,
+              'rotated_at': rotated_at | int, 'cutoff_at': rotated_at | int + window_days * 86400,
+              'server_signer': signer, 'notices_sent': ['day0'], 'user_email_opt_in': false}
+             | to_nice_json(indent=2) }}
+      vars:
+        rotated_at: "{{ lookup('ansible.builtin.pipe', 'date +%s') }}"
+
+    - name: Rotated
+      ansible.builtin.debug:
+        msg:
+          - "{{ old_ca }} -> {{ new_ca_name }}; the server certificate is {{ signer }}-signed."
+          - "{{ clients.stdout_lines | select('search', 'NOT reissued') | list | first | default('Every client certificate reissued.') }}"
+          - "{{ 'Devices stay connected: re-enrol them within ' ~ window_days ~ ' days, then ca-revoke-old ' ~ old_ca ~ '.'
+                if signer == 'root' else
+                'The server certificate is intermediate-signed: devices are refused until they re-enrol.' }}"
+          - "{{ 'The root stays in the truststore: it signed ' ~ (root_signed.stdout_lines | join(', ')) ~ ' directly.'
+                if root_signed.stdout | length else 'The root is not in the truststore.' }}"
+
+- name: Every member takes it, then the whole cluster restarts
+  ansible.builtin.import_playbook: cluster-ca-apply.yml
+  vars:
+    ca_apply_restart: whole
