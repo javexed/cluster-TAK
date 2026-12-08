@@ -227,6 +227,31 @@ network_of() {
   printf '%s/%s\n' "$(int2ip "$(( $(ip2int "$1") & mask ))")" "$bits"
 }
 
+# ask_server_cert_signer
+#
+# Which CA signs a cluster's server certificates (tak_server_cert_signer). The default is
+# infra-TAK's own, the intermediate. Sets SERVER_CERT_SIGNER (root or intermediate) for the
+# caller to save and to write with
+#   set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
+# A running cluster changes it with the ca-signer cluster operation, not here.
+server_cert_signer_help() {
+  note "ATAK checks TAK Server's certificate against its own truststore only. Every enrolled"
+  note "device trusts the root CA, and the intermediate CA it was enrolled under."
+  note ""
+  note "intermediate - infra-TAK's default. When the intermediate CA is rotated, every device"
+  note "               is refused until it re-enrols."
+  note "root         - devices stay connected through an intermediate rotation and have 30"
+  note "               days to re-enrol before the old CA is revoked."
+}
+ask_server_cert_signer() {
+  local choice cur="intermediate - infra-TAK's default"
+  [[ "${SERVER_CERT_SIGNER:-}" == root ]] && cur="root - devices stay connected through a CA rotation"
+  choice="$cur"
+  ask_explained choice "Which CA signs the TAK Server certificates?" server_cert_signer_help \
+    "intermediate - infra-TAK's default" "root - devices stay connected through a CA rotation"
+  SERVER_CERT_SIGNER="${choice%% *}"
+}
+
 # ask_console_access DEFAULT_CIDR
 #
 # A cluster's management VM runs the infra-TAK console with its Cluster operations page
