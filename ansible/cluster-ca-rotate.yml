@@ -51,6 +51,7 @@
         openssl x509 -in ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
         tak-ca-tool mode
         tak-ca-tool names /opt/tak/CoreConfig.xml | head -1
+        openssl x509 -in root-ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
       args:
         executable: /bin/bash
       register: current
@@ -71,9 +72,14 @@
     - name: Refused before anything changes
       ansible.builtin.assert:
         that:
+          - old_ca is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+          - old_ca != current.stdout_lines[3]
           - new_ca_name != old_ca
           - name_free.rc == 0
-        fail_msg: "{{ ('The current CA is ' ~ old_ca ~ '.') if new_ca_name == old_ca else name_free.stderr }}"
+        fail_msg: >-
+          {{ ('The working CA is ' ~ old_ca ~ ', not an intermediate this operation can rotate (a run that failed part-way? see the backup).')
+             if old_ca is not match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$') or old_ca == current.stdout_lines[3]
+             else ('The current CA is ' ~ old_ca ~ '.') if new_ca_name == old_ca else name_free.stderr }}
         quiet: true
 
     - name: The old intermediate, by its name (the truststore and the window need it)
@@ -82,23 +88,53 @@
         chdir: "{{ files }}"
         creates: "{{ files }}/{{ old_ca }}.pem"
 
-    - name: 1. The root in the working slot
+    # Steps 1 and 2 swap the root into the working slot and make the new CA there. If either
+    # fails, the slot gets the old intermediate back: left with the root, every certificate
+    # the console issued afterwards would be root-signed.
+    - name: The working slot as it is, kept aside
       ansible.builtin.shell: |
         cd {{ files }}
-        cp -p root-ca.pem ca.pem
-        cp -p root-ca-do-not-share.key ca-do-not-share.key
-        cp -p root-ca-trusted.pem ca-trusted.pem
+        for f in ca.pem ca-do-not-share.key ca-trusted.pem; do cp -p "$f" "$f.pre-rotate"; done
       changed_when: true
 
-    - name: 2. makeCert.sh ca {{ new_ca_name }}
-      ansible.builtin.shell: cd /opt/tak/certs && echo y | runuser -u tak -- ./makeCert.sh ca {{ new_ca_name }}
-      changed_when: true
+    - name: Make the new CA
+      block:
+        - name: 1. The root in the working slot
+          ansible.builtin.shell: |
+            cd {{ files }}
+            cp -p root-ca.pem ca.pem
+            cp -p root-ca-do-not-share.key ca-do-not-share.key
+            cp -p root-ca-trusted.pem ca-trusted.pem
+          changed_when: true
 
-    - name: The working CA is the new one
-      ansible.builtin.shell: openssl x509 -in {{ files }}/ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
-      register: working
-      changed_when: false
-      failed_when: working.stdout != new_ca_name
+        - name: 2. makeCert.sh ca {{ new_ca_name }}
+          ansible.builtin.shell: cd /opt/tak/certs && echo y | runuser -u tak -- ./makeCert.sh ca {{ new_ca_name }}
+          changed_when: true
+
+        - name: The working CA is the new one
+          ansible.builtin.shell: openssl x509 -in {{ files }}/ca.pem -noout -subject -nameopt RFC2253 | sed -E 's/.*CN=([^,]+).*/\1/'
+          register: working
+          changed_when: false
+          failed_when: working.stdout != new_ca_name
+      rescue:
+        - name: The old intermediate back in the working slot
+          ansible.builtin.shell: |
+            cd {{ files }}
+            for f in ca.pem ca-do-not-share.key ca-trusted.pem; do mv -f "$f.pre-rotate" "$f"; done
+          changed_when: true
+
+        - name: Stop the run
+          ansible.builtin.fail:
+            msg: >-
+              Making {{ new_ca_name }} failed ({{ ansible_failed_task.name | default('') }}:
+              {{ ansible_failed_result.stderr | default(ansible_failed_result.msg) | default('') | trim }}).
+              {{ old_ca }} is the working CA again, and nothing was copied to the members. Files
+              makeCert.sh made for {{ new_ca_name }} may be left in the folder: give another name,
+              or remove them first.
+
+    - name: The kept slot is not needed now
+      ansible.builtin.shell: rm -f {{ files }}/ca.pem.pre-rotate {{ files }}/ca-do-not-share.key.pre-rotate {{ files }}/ca-trusted.pem.pre-rotate
+      changed_when: true
 
     # _tak_ca_private_lockdown
     - name: The CA keys are TAK's alone

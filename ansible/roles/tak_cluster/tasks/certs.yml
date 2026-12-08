@@ -37,7 +37,7 @@
       ansible.builtin.shell: |
         set -o pipefail
         cd /opt/tak/certs/files
-        tar cz --exclude='takserver.*' --exclude='takserver-trusted.pem' --exclude='config-takserver.cfg' . | base64 -w0
+        tar cz --exclude='takserver.*' --exclude='takserver-trusted.pem' --exclude='config-takserver.cfg' --exclude='*.w1hold' --exclude='*.reissue' --exclude='*.ca-tool' --exclude='*.pre-rotate' . | base64 -w0
       args:
         executable: /bin/bash
       register: primary_set

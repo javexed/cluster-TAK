@@ -67,9 +67,14 @@
     - name: New names
       ansible.builtin.assert:
         that:
+          - old_root is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+          - old_ca is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
           - new_root_name not in [old_root, old_ca]
           - new_ca_name not in [old_root, old_ca]
-        fail_msg: "The CAs now are {{ old_root }} (root) and {{ old_ca }}: give new names."
+        fail_msg: >-
+          {{ ('The CAs now are ' ~ old_root ~ ' (root) and ' ~ old_ca ~ ': give new names.')
+             if old_root is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$') and old_ca is match('^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+             else ('The CA names now, ' ~ old_root ~ ' and ' ~ old_ca ~ ', are not ones this operation can replace by name.') }}
         quiet: true
 
     - name: Lost with the old CA

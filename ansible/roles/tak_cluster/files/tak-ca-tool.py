@@ -28,6 +28,10 @@ WORKING_CA = (('ca.pem', 'root-ca.pem'),
 # What is the member's own, never copied between members: its server certificate.
 OWN = re.compile(r'^(takserver(\.|-trusted\.pem$)|config-takserver\.cfg$)')
 CA_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9.-]{0,63}$')
+# A certificate name makeCert.sh may be given (the client-cert operation's own pattern).
+CERT_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+# This tool's own working files, left only if it was killed: never shared with the members.
+TRANSIENT = re.compile(r'\.(w1hold|reissue|ca-tool|pre-rotate)$')
 
 
 def now():
@@ -40,15 +44,15 @@ def die(msg):
     sys.exit(1)
 
 
-def run(argv, stdin=None, check=True):
-    r = subprocess.run(argv, input=stdin, capture_output=True, text=True)
+def run(argv, stdin=None, check=True, cwd=None):
+    r = subprocess.run(argv, input=stdin, capture_output=True, text=True, cwd=cwd)
     if check and r.returncode != 0:
         die(f"{' '.join(argv[:4])}: exit {r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
     return r
 
 
-def as_tak(argv, stdin=None, check=True):
-    return run(['runuser', '-u', 'tak', '--'] + argv, stdin=stdin, check=check)
+def as_tak(argv, stdin=None, check=True, cwd=None):
+    return run(['runuser', '-u', 'tak', '--'] + argv, stdin=stdin, check=check, cwd=cwd)
 
 
 def openssl_field(path, field):
@@ -68,8 +72,9 @@ def pem_body(text):
 
 def cert_password():
     """TAK's certificate password: PASS as makeCert.sh reads it (cert-metadata.sh, sourced)."""
-    r = run(['bash', '-c', 'cd "$1" && . ./cert-metadata.sh >/dev/null 2>&1; printf %s "$PASS"', '-', CERTS],
-            check=False)
+    # As tak: the file is tak's, and sourced as root it would run whatever tak put in it as root.
+    r = as_tak(['bash', '-c', 'cd "$1" && . ./cert-metadata.sh >/dev/null 2>&1; printf %s "$PASS"', '-', CERTS],
+               check=False)
     return r.stdout or 'atakatak'
 
 
@@ -86,8 +91,13 @@ def mode():
 
 def copy_keep_owner(src, dst):
     """cp -p: contents, mode and owner. shutil.copy2 run as root leaves a new file root's, and
-    makeCert.sh runs as tak: a CA key it cannot read signs nothing."""
-    shutil.copy2(src, dst)
+    makeCert.sh runs as tak: a CA key it cannot read signs nothing. Created unreadable to others
+    (the copies are CA keys) until copy2 gives it the source's mode."""
+    old = os.umask(0o077)
+    try:
+        shutil.copy2(src, dst)
+    finally:
+        os.umask(old)
     st = os.stat(src)
     os.chown(dst, st.st_uid, st.st_gid)
 
@@ -104,7 +114,9 @@ def make_cert(kind, name):
         if os.path.exists(p):
             os.replace(p, p + '.reissue')
             aside.append(p)
-    r = as_tak(['bash', '-c', f'cd {CERTS} && echo y | ./makeCert.sh {kind} {name}'], check=False)
+    if not CERT_NAME.fullmatch(name) or kind not in ('ca', 'server', 'client'):
+        die(f'not a certificate name makeCert.sh is given: {kind} {name!r}')
+    r = as_tak(['./makeCert.sh', kind, name], stdin='y\n', check=False, cwd=CERTS)
     pem, p12 = os.path.join(FILES, f'{name}.pem'), os.path.join(FILES, f'{name}.p12')
     made = (r.returncode == 0 and os.path.exists(p12) and os.path.exists(pem)
             and cn(pem) == name)
@@ -300,7 +312,7 @@ def digest():
     h = hashlib.sha256()
     for f in sorted(os.listdir(FILES)):
         p = os.path.join(FILES, f)
-        if os.path.isfile(p) and not OWN.match(f):
+        if os.path.isfile(p) and not OWN.match(f) and not TRANSIENT.search(f):
             h.update(f.encode() + b'\0')
             with open(p, 'rb') as fh:
                 h.update(hashlib.sha256(fh.read()).digest())

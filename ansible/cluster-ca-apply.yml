@@ -17,6 +17,9 @@
 #            of TAK alone). Clients reconnect once (about 3 minutes on the lab).
 - name: Every member takes the primary's certificates
   hosts: tak_hosts
+  # A member left out would keep the old certificates, and for a whole restart its TAK and
+  # Ignite would keep running with the old configuration: one failing stops the run on all.
+  any_errors_fatal: true
   gather_facts: false
   become: true
   tasks:
@@ -61,6 +64,7 @@
 
 - name: Whole - every member and Ignite server stopped, then started in order
   hosts: tak_hosts
+  any_errors_fatal: true
   gather_facts: false
   become: true
   tasks:
