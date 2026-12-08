@@ -123,7 +123,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 5 | Plugins | install/remove a plugin on every member, then 1 | new |
 | 6 | TAK upgrade | stop all, upgrade packages on every member, start in order, verify | lab `run-cluster-upgrade*.sh` |
 | 7 | OS patches | every cluster VM, one at a time, in an order that keeps the cluster serving; see [below](#operation-7-os-patches) | new |
-| 8 | Database maintenance | reindex / VACUUM once against the shared database | new |
+| 8 | Database maintenance | report / VACUUM / REINDEX once, on the leader; see [below](#operation-8-database-maintenance) | new |
 | 9 | Cluster backup / restore | CA, CoreConfig, user files, database together | new |
 | 10 | Add / remove a member | from lab `add-members.sh` | lab |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
@@ -157,6 +157,27 @@ directory the users are the directory's, and the four operations are not offered
   that works everywhere.
 - `admin` and `webadmin` are refused (`cluster_users_protected`): infra-TAK sets `webadmin`'s
   password itself.
+
+## Operation 8: database maintenance
+
+`db-maintenance`, once, on the database leader, while TAK keeps running:
+
+| Mode | What it does |
+|---|---|
+| `report` | the database's size, the ten largest tables with live and dead rows and their last vacuum and analyze, and each standby's state. Changes nothing. |
+| `vacuum` | `VACUUM (ANALYZE)`: dead rows become reusable space and the planner's statistics are fresh. Takes no lock that stops TAK reading or writing. |
+| `reindex` | `REINDEX DATABASE CONCURRENTLY`: each index rebuilt beside the old one and swapped in. Refused unless the leader's data disk has the database's size free; fails if an index is left invalid. |
+
+- **Why it is needed.** The members' Guard Dog auto-vacuum and repack skip a database on another
+  host ("no SSH access"), so on a cluster only PostgreSQL's autovacuum runs. And autovacuum decides
+  by statistics counters that start over on the server Patroni promotes: after a failover the
+  dead-row counts read zero until traffic builds them up again. A vacuum after a failover is
+  cheap insurance.
+- **The leader** is the database VM whose Patroni answers 200 on `/primary`; with one database VM,
+  that VM. Anything but exactly one leader refuses. A managed database (no `tak_db` hosts) is
+  refused: its own tools do this.
+- **Not here:** giving space back to the disk (pg_repack, infra-TAK's "Online Compact", or
+  `VACUUM FULL`, which locks). pg_repack would need its package on every database VM; a later step.
 
 ## Operation 7: OS patches
 

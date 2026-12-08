@@ -31,4 +31,9 @@ all:
 {% if group == 'tak_lb' %}
         tak_lb_vip: {{ hostvars[groups['tak_lb'][0]].tak_lb_vip }}
 {% endif %}
+{% if group == 'tak_db' %}
+        pg_ha: {{ pg_ha | default('none') }}
+        pg_db: {{ pg_db | default('cot') }}
+        patroni_restapi_port: {{ patroni_restapi_port | default(8008) }}
+{% endif %}
 {% endfor %}
