@@ -1,0 +1,45 @@
+---
+# One VM's waiting updates (cluster-os-patch.yml). Read-only but for apt's package lists.
+- name: Fresh package lists
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: What a full upgrade would install
+  ansible.builtin.command: apt-get -s -o Debug::NoLocking=1 dist-upgrade
+  register: os_patch_sim
+  changed_when: false
+
+- name: Is a reboot already waiting
+  ansible.builtin.stat:
+    path: /run/reboot-required
+  register: os_patch_reboot_file
+
+# "Inst <name> [<old>] (<new> <archive>, ...)"; a security fix comes from a -security pocket.
+- name: Sum it up
+  ansible.builtin.set_fact:
+    os_patch_waiting: "{{ os_patch_sim.stdout_lines | select('match', '^Inst ') | map('split', ' ') | map(attribute=1) | list }}"
+    os_patch_security: "{{ os_patch_sim.stdout_lines | select('match', '^Inst ') | select('search', '-security[ ,/)]') | map('split', ' ') | map(attribute=1) | list }}"
+
+- name: Reboot expected
+  ansible.builtin.set_fact:
+    os_patch_reboot_expected: >-
+      {{ os_patch_reboot_file.stat.exists
+         or (os_patch_waiting | select('match', os_patch_reboot_packages) | list | length > 0) }}
+
+# TAK Server is installed from an uploaded package and is in no repository: if apt offers
+# it, someone added one, and an OS patch must not move TAK Server (operation 6 does).
+- name: TAK Server is not among them
+  ansible.builtin.assert:
+    that: os_patch_waiting | select('match', '^takserver') | list | length == 0
+    fail_msg: >-
+      apt offers {{ os_patch_waiting | select('match', '^takserver') | join(', ') }} on {{ inventory_hostname }}:
+      a package source for TAK Server was added. Remove it; TAK upgrades are operation 6.
+    quiet: true
+
+- name: Waiting on {{ inventory_hostname }}
+  ansible.builtin.debug:
+    msg: >-
+      {{ os_patch_waiting | length }} update(s), {{ os_patch_security | length }} security,
+      reboot {{ 'expected' if os_patch_reboot_expected else 'not expected' }}.
+      {%- if os_patch_waiting %} Packages: {{ os_patch_waiting | join(' ') }}{% endif %}

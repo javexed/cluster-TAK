@@ -1,0 +1,78 @@
+---
+# Is the cluster whole? Before cluster-os-patch.yml touches anything, and again after each VM.
+# Run once, from any host of the play; every check runs on the VM it asks about.
+#   - each TAK member: Guard Dog's /health 200 (members, quorum, grid, NATS link, API);
+#   - Patroni (when there is a witness): one leader, a synchronous standby, every member
+#     running or streaming;
+#   - etcd: every member healthy;
+#   - the load balancers (tak_lb): HAProxy and keepalived running, the address on one of them.
+- name: Every TAK member serves
+  ansible.builtin.uri:
+    url: http://127.0.0.1:8080/health
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['tak_hosts'] }}"
+  register: os_patch_tak_health
+  until: os_patch_tak_health.status == 200
+  retries: 30
+  delay: 10
+  run_once: true
+
+- name: Patroni and etcd
+  when: groups['pg_witness'] | default([]) | length > 0
+  run_once: true
+  block:
+    - name: Patroni has a leader and a synchronous standby, every member running or streaming
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[item].ansible_host }}:{{ patroni_restapi_port }}/cluster"
+        return_content: true
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_db'][:1] }}"
+      register: os_patch_patroni
+      until: >-
+        os_patch_patroni.json is defined
+        and os_patch_patroni.json.members | selectattr('role', 'in', ['leader', 'standby_leader']) | list | length == 1
+        and os_patch_patroni.json.members | selectattr('role', 'eq', 'sync_standby') | list | length > 0
+        and os_patch_patroni.json.members | rejectattr('state', 'in', ['running', 'streaming']) | list | length == 0
+        and os_patch_patroni.json.members | length == groups['tak_db'] | length
+      retries: 30
+      delay: 5
+
+    - name: Every etcd member is healthy
+      ansible.builtin.command:
+        argv: [etcdctl, "--endpoints={{ (groups['tak_db'] + groups['pg_witness']) | map('extract', hostvars, 'ansible_host') | map('regex_replace', '^(.*)$', 'http://\\1:' ~ etcd_client_port) | join(',') }}",
+               endpoint, health]
+      environment:
+        ETCDCTL_API: '3'
+      delegate_to: "{{ groups['tak_db'][0] }}"
+      register: os_patch_etcd
+      until: os_patch_etcd.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+
+- name: The load balancers
+  when: groups['tak_lb'] | default([]) | length > 0
+  run_once: true
+  block:
+    - name: HAProxy and keepalived run on each
+      ansible.builtin.command: systemctl is-active haproxy keepalived
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_lb'] }}"
+      register: os_patch_lb_units
+      until: os_patch_lb_units.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+
+    - name: Where the address is
+      ansible.builtin.command: ip -o -4 addr show
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_lb'] }}"
+      register: os_patch_lb_addrs
+      changed_when: false
+
+    - name: The address is on one load balancer
+      ansible.builtin.assert:
+        that: os_patch_lb_addrs.results | selectattr('stdout', 'search', os_patch_lb_vip_match) | list | length == 1
+        fail_msg: "{{ hostvars[groups['tak_lb'][0]].tak_lb_vip }} is on {{ os_patch_lb_addrs.results | selectattr('stdout', 'search', os_patch_lb_vip_match) | map(attribute='item') | list }}"
+        quiet: true

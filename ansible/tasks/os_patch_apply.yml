@@ -1,0 +1,252 @@
+---
+# cluster-os-patch.yml, os_patch_mode=apply: one VM at a time, the cluster checked whole
+# before the first and after each (os_patch_cluster_whole.yml). any_errors_fatal: the first
+# failure ends the run, and the VMs not yet patched are left as they are.
+- name: OS patches - the order, and is the cluster whole
+  hosts: localhost
+  gather_facts: false
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    - name: Patroni's members
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[groups['tak_db'][0]].ansible_host }}:{{ patroni_restapi_port }}/cluster"
+        return_content: true
+      delegate_to: "{{ groups['tak_db'][0] }}"
+      register: os_patch_members
+      when: groups['pg_witness'] | default([]) | length > 0
+
+    - name: Where the load balancers' address is
+      ansible.builtin.command: ip -o -4 addr show
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['tak_lb'] | default([]) }}"
+      register: os_patch_lb_addrs
+      changed_when: false
+
+    - name: The order
+      ansible.builtin.set_fact:
+        os_patch_db_leader: "{{ (os_patch_members.json.members | selectattr('role', 'eq', 'leader') | map(attribute='name') | list) if os_patch_members.json is defined else [] }}"
+        os_patch_lb_active: "{{ os_patch_lb_addrs.results | default([]) | selectattr('stdout', 'search', os_patch_lb_vip_match) | map(attribute='item') | list }}"
+
+    - name: The groups each step runs on
+      ansible.builtin.add_host:
+        name: "{{ item.0 }}"
+        groups: "{{ item.1 }}"
+      loop: >-
+        {{ (groups['tak_db'] | reject('in', os_patch_db_leader) | product(['os_patch_db_standbys']) | list)
+           + (os_patch_db_leader | product(['os_patch_db_leader']) | list)
+           + (groups['tak_lb'] | default([]) | reject('in', os_patch_lb_active) | product(['os_patch_lb_backup']) | list)
+           + (os_patch_lb_active | product(['os_patch_lb_active']) | list) }}
+      changed_when: false
+
+    - name: The plan
+      ansible.builtin.debug:
+        msg:
+          - "database standbys: {{ groups['tak_db'] | reject('in', os_patch_db_leader) | join(', ') or '-' }}"
+          - "database leader, after a switchover: {{ os_patch_db_leader | join(', ') or '-' }}"
+          - "load balancers: {{ (groups['tak_lb'] | default([]) | reject('in', os_patch_lb_active) | list + os_patch_lb_active) | join(', then ') or '-' }}"
+          - "TAK members: {{ (groups['tak_secondary'] | default([]) + groups['tak_primary']) | join(', then ') }}"
+          - "witness: {{ groups['pg_witness'] | default([]) | join(', ') or '-' }}"
+
+    - name: The cluster is whole
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+- name: OS patches - database standbys
+  hosts: os_patch_db_standbys
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # any_errors_fatal does not count a VM that stopped answering: without this the next
+    # VM of the play would be patched while that one is still away.
+    - name: Every VM of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: db
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+- name: OS patches - the database leader
+  hosts: os_patch_db_leader
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # As roles/postgres/tasks/patroni_rolling_restart.yml: only the synchronous standby
+    # may take over. Writes stop for the switchover (about 2 s with vip-manager).
+    - name: The synchronous standby to hand over to (patched already)
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ patroni_restapi_port }}/cluster"
+        return_content: true
+      register: os_patch_cluster_now
+      until: os_patch_cluster_now.json.members | selectattr('role', 'eq', 'sync_standby') | list | length > 0
+      retries: 30
+      delay: 2
+      when: os_patch_needed | bool
+
+    - name: Switch over to it
+      ansible.builtin.command:
+        argv: [patronictl, -c, /etc/patroni/config.yml, switchover, --force,
+               --leader, "{{ inventory_hostname }}",
+               --candidate, "{{ (os_patch_cluster_now.json.members | selectattr('role', 'eq', 'sync_standby') | first).name }}"]
+      become_user: postgres
+      changed_when: true
+      when: os_patch_needed | bool
+
+    - name: Wait for the new leader
+      ansible.builtin.uri:
+        url: "http://{{ hostvars[(os_patch_cluster_now.json.members | selectattr('role', 'eq', 'sync_standby') | first).name].ansible_host }}:{{ patroni_restapi_port }}/primary"
+      register: os_patch_new_primary
+      until: os_patch_new_primary.status == 200
+      retries: 30
+      delay: 2
+      when: os_patch_needed | bool
+
+    - name: Patch it, now a standby
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: db
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+- name: OS patches - the backup load balancer
+  hosts: os_patch_lb_backup
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # any_errors_fatal does not count a VM that stopped answering: without this the next
+    # VM of the play would be patched while that one is still away.
+    - name: Every VM of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: lb
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+# When HAProxy, keepalived or the VM restarts, the address moves to the backup (lab: about
+# 4 s); clients reconnect.
+- name: OS patches - the active load balancer
+  hosts: os_patch_lb_active
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # any_errors_fatal does not count a VM that stopped answering: without this the next
+    # VM of the play would be patched while that one is still away.
+    - name: Every VM of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: lb
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+# One member at a time, the primary last. With TAK's config service on two members
+# (docs/cluster-ops-design.md), the others serve while any one is down.
+- name: OS patches - TAK secondaries
+  hosts: tak_secondary
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # any_errors_fatal does not count a VM that stopped answering: without this the next
+    # VM of the play would be patched while that one is still away.
+    - name: Every VM of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+    - name: Check the member
+      ansible.builtin.include_tasks: cluster_member_check.yml
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: tak
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+- name: OS patches - TAK primary
+  hosts: tak_primary
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # any_errors_fatal does not count a VM that stopped answering: without this the next
+    # VM of the play would be patched while that one is still away.
+    - name: Every VM of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+    - name: Check the member
+      ansible.builtin.include_tasks: cluster_member_check.yml
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: tak
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+
+# The management VM: this run's own. A reboot, when needed, is scheduled a minute after the
+# run ends, so the run's result is written first; after the boot a plan shows nothing waiting.
+- name: OS patches - the witness
+  hosts: pg_witness
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [os_patch_vars.yml]
+  tasks:
+    # any_errors_fatal does not count a VM that stopped answering: without this the next
+    # VM of the play would be patched while that one is still away.
+    - name: Every VM of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+    - name: Patch
+      ansible.builtin.include_tasks: os_patch_vm.yml
+      vars:
+        os_patch_kind: witness
+      when: os_patch_needed | bool
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: os_patch_cluster_whole.yml
+    - name: Reboot a minute after this run
+      ansible.builtin.command: systemd-run --on-active=60 --unit=infratak-os-patch-reboot /usr/bin/systemctl reboot
+      changed_when: true
+      when: os_patch_needed | bool and os_patch_reboot
+    - name: The witness
+      ansible.builtin.debug:
+        msg: "{{ 'reboots in a minute' if os_patch_needed | bool and os_patch_reboot else 'no reboot needed' }}"

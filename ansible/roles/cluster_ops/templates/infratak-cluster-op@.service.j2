@@ -13,7 +13,8 @@ Group={{ cluster_ops_user }}
 ExecStart=/usr/local/libexec/infratak-cluster-op %i
 WorkingDirectory={{ cluster_ops_dir }}
 Environment=HOME={{ cluster_ops_home }}
-RuntimeMaxSec=2h
+# OS patches with reboots take about an hour on a four-member cluster.
+RuntimeMaxSec=4h
 Nice=10
 CPUWeight={{ cluster_ops_cpu_weight }}
 IOWeight={{ cluster_ops_io_weight }}
