@@ -304,6 +304,7 @@
       ansible.builtin.debug:
         msg:
           - "The members run as one cluster; cluster operations are on the management VM."
-          - "By hand: console TLS to ssl_mode custom with the enterprise PKI certificate."
+          - "Web certificate: on the management console's Caddy page (Let's Encrypt or"
+          - "  upload), then the Web certificate (8446) cluster operation for the members."
           - "Not yet automated: NATS and Ignite TLS (the overlay is not encrypted either)."
       when: cluster_mode | bool

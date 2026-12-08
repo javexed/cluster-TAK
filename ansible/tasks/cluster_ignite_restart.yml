@@ -12,12 +12,6 @@
     state: stopped
   when: cluster_member.ignite_unit is defined
 
-- name: When they start (the host's clock, for the journal)
-  ansible.builtin.command: date '+%Y-%m-%d %H:%M:%S'
-  register: ignite_since
-  changed_when: false
-  when: cluster_member.ignite_unit is defined
-
 - name: Start every Ignite server
   ansible.builtin.systemd_service:
     name: "{{ cluster_member.ignite_unit }}"
@@ -29,9 +23,12 @@
     servers: >-
       {{ ansible_play_hosts | map('extract', hostvars, 'cluster_member')
          | selectattr('ignite_unit', 'defined') | list | length }}
+  # The running process's lines only (its systemd invocation). Not --since the start: it is
+  # whole seconds, and the old process's last snapshots, logged in the same second as it
+  # stopped, carry higher versions (lab: ver=63 servers=1 read as the new grid's size).
   ansible.builtin.shell: |
     set -o pipefail
-    journalctl -u {{ cluster_member.ignite_unit }} --since '{{ ignite_since.stdout }}' -o cat \
+    journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value {{ cluster_member.ignite_unit }})" -o cat \
       | grep -oE 'Topology snapshot \[ver=[0-9]+[^]]*servers=[0-9]+' \
       | sed -E 's/.*ver=([0-9]+).*servers=([0-9]+)/\1 \2/' | sort -n | tail -1 | cut -d' ' -f2
   args:
