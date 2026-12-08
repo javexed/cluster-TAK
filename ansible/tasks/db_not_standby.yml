@@ -1,0 +1,7 @@
+---
+# On the host found by cluster-db-leader.yml, as postgres: refuse a server in recovery.
+- name: This database server is not a standby
+  ansible.builtin.command: psql -XAt -d postgres -c 'SELECT pg_is_in_recovery()'
+  register: db_recovery
+  changed_when: false
+  failed_when: db_recovery.stdout | trim != 'f'

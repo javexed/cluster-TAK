@@ -1,0 +1,264 @@
+---
+# Cluster operation 9b: put a cluster backup back (cluster-backup.yml). An OUTAGE: TAK stops on
+# every member until the restore is done (minutes, plus the database's restore time).
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-restore.yml -e backup=<run of the backup>
+#
+# backup names the backup run's directory, beside this run's (infratak-cluster-op: out/<run>/;
+# by hand: ./out/<name>/). Refused unless every file matches the manifest, and the backup is of
+# this cluster as it is now: the same members, roles and components, and the same TAK version
+# on each (a database dump of one release is not restored under another).
+#
+#   1. TAK stops on every member (tasks/cluster_stop.yml).
+#   2. The database is restored beside the running one, as <db>_restore, and swapped in: <db>
+#      becomes <db>_pre_restore (the previous one of that name is dropped), <db>_restore becomes
+#      <db>. A restore that fails before the swap leaves <db> as it was. Drop <db>_pre_restore
+#      once the restore is accepted: it holds the database's size on every database VM.
+#   3. Each member's files are put back. What was there is kept in /opt/tak/pre-restore.tar.
+#   4. Every Ignite server is restarted together (tasks/cluster_ignite_restart.yml): a grid that
+#      outlived the old database would serve its cached rows.
+#   5. TAK starts in order (tasks/cluster_start.yml); the secondaries take the primary's restored
+#      user file; every member's Guard Dog /health must say healthy.
+- name: The backup
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: A backup's name
+      ansible.builtin.assert:
+        that: backup | default('') is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+        fail_msg: "Give -e backup=<the backup run's directory name>."
+        quiet: true
+
+    - name: Where things are
+      ansible.builtin.set_fact:
+        restore_out: "{{ artifact_dir | default(playbook_dir ~ '/out/restore-' ~ lookup('ansible.builtin.pipe', 'date -u +%Y%m%dT%H%M%SZ')) }}"
+
+    - name: The backup's file
+      ansible.builtin.stat:
+        path: "{{ restore_out | dirname }}/{{ backup }}/cluster-backup.tar"
+      register: backup_tar
+
+    - name: It is there
+      ansible.builtin.assert:
+        that: backup_tar.stat.exists
+        fail_msg: "No cluster-backup.tar for {{ backup }} (only the newest backups are kept)."
+        quiet: true
+
+    - name: Staging a failed run left (a dump and keys)
+      ansible.builtin.find:
+        paths: "{{ restore_out | dirname }}"
+        patterns: staging
+        file_type: directory
+        recurse: true
+        depth: 2
+      register: stale_staging
+
+    - name: Remove it
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ stale_staging.files | map(attribute='path') | list }}"
+
+    - name: Staging, readable by the runner alone
+      ansible.builtin.file:
+        path: "{{ restore_out }}/staging"
+        state: directory
+        mode: '0700'
+
+    - name: Unpack it
+      ansible.builtin.command:
+        argv: [tar, -C, "{{ restore_out }}/staging", -xf, "{{ backup_tar.stat.path }}"]
+      changed_when: true
+
+    - name: The manifest
+      ansible.builtin.set_fact:
+        manifest: "{{ lookup('ansible.builtin.file', restore_out ~ '/staging/manifest.json') | from_json }}"
+
+    - name: Every file as the manifest says
+      ansible.builtin.stat:
+        path: "{{ restore_out }}/staging/{{ item.key }}"
+        checksum_algorithm: sha256
+      register: unpacked
+      failed_when: not unpacked.stat.exists or unpacked.stat.checksum != item.value
+      loop: "{{ manifest.files | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+
+    - name: The same members
+      ansible.builtin.assert:
+        that: manifest.members.keys() | sort == groups['tak_hosts'] | sort
+        fail_msg: >-
+          The backup is of {{ manifest.members.keys() | sort | join(', ') }}; this cluster is
+          {{ groups['tak_hosts'] | sort | join(', ') }}.
+        quiet: true
+
+- name: The database leader
+  ansible.builtin.import_playbook: cluster-db-leader.yml
+
+- name: Check every member, then stop TAK
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    was: "{{ hostvars['localhost'].manifest.members[inventory_hostname] }}"
+  tasks:
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: TAK's version
+      ansible.builtin.shell: |
+        dpkg-query -W -f='${Version}' takserver 2>/dev/null || rpm -q --qf '%{VERSION}-%{RELEASE}' takserver
+      register: tak_version
+      changed_when: false
+
+    - name: This member as it was backed up
+      ansible.builtin.assert:
+        that:
+          - cluster_member.role == was.role
+          - cluster_member.components == was.components
+          - tak_version.stdout == was.tak_version
+        fail_msg: >-
+          {{ inventory_hostname }} is {{ cluster_member.role }} {{ cluster_member.components | join(',') }}
+          on TAK {{ tak_version.stdout }}; the backup has {{ was.role }} {{ was.components | join(',') }}
+          on TAK {{ was.tak_version }}.
+        quiet: true
+
+    # From here on TAK is down until the restore has finished.
+    - name: Stop every member
+      ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+- name: Restore the database beside the old one, and swap
+  hosts: db_leader
+  gather_facts: false
+  become: true
+  vars:
+    db: "{{ pg_db | default('cot') }}"
+    manifest: "{{ hostvars['localhost'].manifest }}"
+    dump: /var/tmp/cluster-restore.pgdump
+    psql: psql -XAt -v ON_ERROR_STOP=1 -d postgres
+  tasks:
+    - name: Not a standby
+      ansible.builtin.include_tasks: tasks/db_not_standby.yml
+      args:
+        apply: {become_user: postgres}
+
+    - name: Room for a second database (twice the backed-up size)
+      ansible.builtin.shell: |
+        set -o pipefail
+        dir=$(psql -XAt -d postgres -c 'SHOW data_directory')
+        [ "$(df -B1 --output=avail "$dir" | tail -1)" -gt {{ manifest.database.size | int * 2 }} ]
+      args:
+        executable: /bin/bash
+      become_user: postgres
+      changed_when: false
+
+    - name: The database's owner now (TAK's database user)
+      ansible.builtin.command: >-
+        {{ psql }} -c "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{{ db }}'"
+      become_user: postgres
+      register: db_owner
+      changed_when: false
+      failed_when: db_owner.stdout | trim == ''
+
+    - name: Restore, then swap
+      block:
+        - name: The dump, for postgres alone
+          ansible.builtin.copy:
+            src: "{{ hostvars['localhost'].restore_out }}/staging/cot.pgdump"
+            dest: "{{ dump }}"
+            owner: postgres
+            mode: '0600'
+
+        - name: An empty database beside it
+          ansible.builtin.command: "{{ psql }} -c 'DROP DATABASE IF EXISTS {{ db }}_restore' -c 'CREATE DATABASE {{ db }}_restore OWNER {{ db_owner.stdout | trim }} TEMPLATE template0'"
+          become_user: postgres
+          changed_when: true
+
+        - name: pg_restore into it
+          ansible.builtin.command: pg_restore --exit-on-error -d {{ db }}_restore {{ dump }}
+          become_user: postgres
+          timeout: "{{ [600 + (manifest.database.size | int) * 900 // 1073741824, 21600] | min }}"
+          changed_when: true
+
+        - name: The previous {{ db }}_pre_restore goes
+          ansible.builtin.command: "{{ psql }} -c 'DROP DATABASE IF EXISTS {{ db }}_pre_restore'"
+          become_user: postgres
+          changed_when: true
+
+        # TAK is stopped; Guard Dog's database watch and anything else is let go, and no new
+        # connection is let in between that and the rename; under its new name it takes
+        # connections again, to read back what the restore replaced. Never retried: a second attempt
+        # after a first rename would find a different database under each name.
+        - name: Swap it in (the old one becomes {{ db }}_pre_restore)
+          ansible.builtin.command:
+            argv: [psql, -XAt, -v, ON_ERROR_STOP=1, -d, postgres,
+                   -c, "ALTER DATABASE {{ db }} ALLOW_CONNECTIONS false",
+                   -c, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = '{{ db }}'",
+                   -c, "ALTER DATABASE {{ db }} RENAME TO {{ db }}_pre_restore",
+                   -c, "ALTER DATABASE {{ db }}_restore RENAME TO {{ db }}",
+                   -c, "ALTER DATABASE {{ db }}_pre_restore ALLOW_CONNECTIONS true"]
+          become_user: postgres
+          changed_when: true
+      always:
+        - name: No dump left on the leader
+          ansible.builtin.file:
+            path: "{{ dump }}"
+            state: absent
+
+- name: Put each member's files back, then start the cluster
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    member_tar: /var/tmp/cluster-restore-{{ inventory_hostname }}.tar
+    member_files: [CoreConfig.xml, TAKIgniteConfig.xml, UserAuthenticationFile.xml, certs/files]
+  tasks:
+    - name: Put the files back
+      block:
+        - name: The member's files from the backup
+          ansible.builtin.copy:
+            src: "{{ hostvars['localhost'].restore_out }}/staging/members/{{ inventory_hostname }}.tar"
+            dest: "{{ member_tar }}"
+            mode: '0600'
+
+        - name: Keep what is there now (/opt/tak/pre-restore.tar)
+          ansible.builtin.shell: |
+            cd /opt/tak && ls -d {{ member_files | join(' ') }} 2>/dev/null | xargs -r tar -cf pre-restore.tar
+            chmod 600 pre-restore.tar
+          changed_when: true
+
+        # Removed first, so a certificate made after the backup does not stay behind.
+        - name: Put them back
+          ansible.builtin.shell: |
+            set -e
+            rm -rf /opt/tak/certs/files
+            tar -C /opt/tak --same-owner -xf {{ member_tar }}
+          changed_when: true
+      always:
+        - name: Nothing left in /var/tmp
+          ansible.builtin.file:
+            path: "{{ member_tar }}"
+            state: absent
+
+    - name: A fresh Ignite grid
+      ansible.builtin.include_tasks: tasks/cluster_ignite_restart.yml
+
+    - name: Start in order
+      ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: Done
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: No staging left
+      ansible.builtin.file:
+        path: "{{ restore_out }}/staging"
+        state: absent
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: >-
+          Restored backup {{ manifest.backup }} ({{ manifest.created }}) on
+          {{ groups['tak_hosts'] | length }} members; the database before it is
+          {{ hostvars[groups['db_leader'][0]].pg_db | default('cot') }}_pre_restore: drop it once
+          the restore is accepted.

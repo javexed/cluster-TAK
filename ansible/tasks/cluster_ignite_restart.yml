@@ -1,0 +1,42 @@
+---
+# Restart every member's standalone Ignite server together (cluster.json "ignite_unit"), with
+# TAK stopped. Every server is stopped before any starts: in a rolling restart each server that
+# rejoins gets the cached rows back from the others (lab), and a fresh grid is the point. Then
+# wait until every server's latest "Topology snapshot" counts them all. Members whose Ignite runs
+# inside TAK's own JVMs (no ignite_unit) skip this: stopping TAK already cleared it.
+# Included by a play on tak_hosts after tasks/cluster_member_check.yml and tasks/cluster_stop.yml.
+- name: Stop every Ignite server
+  ansible.builtin.systemd_service:
+    name: "{{ cluster_member.ignite_unit }}"
+    state: stopped
+  when: cluster_member.ignite_unit is defined
+
+- name: When they start (the host's clock, for the journal)
+  ansible.builtin.command: date '+%Y-%m-%d %H:%M:%S'
+  register: ignite_since
+  changed_when: false
+  when: cluster_member.ignite_unit is defined
+
+- name: Start every Ignite server
+  ansible.builtin.systemd_service:
+    name: "{{ cluster_member.ignite_unit }}"
+    state: started
+  when: cluster_member.ignite_unit is defined
+
+- name: Every server sees all of them
+  vars:
+    servers: >-
+      {{ ansible_play_hosts | map('extract', hostvars, 'cluster_member')
+         | selectattr('ignite_unit', 'defined') | list | length }}
+  ansible.builtin.shell: |
+    set -o pipefail
+    journalctl -u {{ cluster_member.ignite_unit }} --since '{{ ignite_since.stdout }}' -o cat \
+      | grep -oE 'Topology snapshot \[[^]]*servers=[0-9]+' | grep -oE '[0-9]+$' | tail -1
+  args:
+    executable: /bin/bash
+  register: ignite_servers
+  until: ignite_servers.stdout | trim == servers | string
+  retries: 36
+  delay: 5
+  changed_when: false
+  when: cluster_member.ignite_unit is defined

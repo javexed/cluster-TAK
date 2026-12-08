@@ -124,7 +124,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 6 | TAK upgrade | stop all, upgrade packages on every member, start in order, verify | lab `run-cluster-upgrade*.sh` |
 | 7 | OS patches | every cluster VM, one at a time, in an order that keeps the cluster serving; see [below](#operation-7-os-patches) | new |
 | 8 | Database maintenance | report / VACUUM / REINDEX once, on the leader; see [below](#operation-8-database-maintenance) | new |
-| 9 | Cluster backup / restore | CA, CoreConfig, user files, database together | new |
+| 9 | Cluster backup / restore | CA, CoreConfig, user files, database together; see [below](#operation-9-backup-and-restore) | new |
 | 10 | Add / remove a member | from lab `add-members.sh` | lab |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
 | 12 | CA / server cert rotation | new CA or certs once, distribute with truststores, ordered restart; needs a client re-enrolment plan | new, last |
@@ -178,6 +178,50 @@ directory the users are the directory's, and the four operations are not offered
   refused: its own tools do this.
 - **Not here:** giving space back to the disk (pg_repack, infra-TAK's "Online Compact", or
   `VACUUM FULL`, which locks). pg_repack would need its package on every database VM; a later step.
+
+## Operation 9: backup and restore
+
+`backup` runs while TAK serves; `restore` is an outage. Both work on the whole cluster at once:
+the database and the members' files belong together (a user in the file whose missions are not
+in the database, or a CA that did not sign the members' certificates, is a broken cluster).
+
+**`backup`** makes one file, `cluster-backup.tar`, offered as the run's download:
+
+| In the file | What |
+|---|---|
+| `manifest.json` | when; each member's role, components and TAK version; the database's leader, size and PostgreSQL version; every file's sha256 |
+| `cot.pgdump` | `pg_dump -Fc` on the leader, as infra-TAK's own snapshot does it: table locks waited for at most 120 s, and 10 min plus 15 per GB allowed. Checked with `pg_restore -l` before it is fetched |
+| `members/<host>.tar` | each member's `CoreConfig.xml`, `TAKIgniteConfig.xml`, `UserAuthenticationFile.xml` and `certs/files/` |
+
+- **It holds the CA's and every member's private keys.** The run's directory is the runner's and
+  the console's group's only; a downloaded copy must be kept as carefully as the CA.
+- The newest three backups stay on the management VM (`cluster_backup_keep`); older ones are
+  removed. Refused unless the leader and the management VM each have twice the database's size free.
+- Nothing is left on the leader or the members; a failed run's staging (a dump and keys) is
+  removed by the next backup or restore.
+
+**`restore`** takes a backup's run id (from Recent runs) and, in this order:
+
+1. Checks every file against the manifest, and that the backup is of this cluster as it is now:
+   the same members, roles, components and TAK version on each. A dump is never restored under a
+   different TAK release. Up to here nothing has changed.
+2. Stops TAK on every member (the first half of the ordered restart).
+3. Restores the dump into a new database beside TAK's, then swaps the names: `cot` becomes
+   `cot_pre_restore`, the new one `cot`. A restore that fails before the swap leaves `cot` as it
+   was. `cot_pre_restore` takes connections, to read back what the restore replaced; drop it once
+   the restore is accepted (it holds the database's size).
+4. Puts each member's files back; what was there is kept in `/opt/tak/pre-restore.tar`.
+5. Restarts every Ignite server together. A grid that outlived the old database would serve its
+   cached rows, and a rolling restart hands them back to each server that rejoins.
+6. Starts TAK in order (the second half of the ordered restart): the secondaries take the
+   primary's restored user file, and every member's Guard Dog `/health` must say healthy.
+
+Lab (four members, Patroni with four database VMs, 103 MB database): backup in about a minute
+while TAK serves; restore 4.5 to 5 minutes from the console to every member healthy. A user and a
+table added after the backup were gone after it, the table still in `cot_pre_restore`; CoT
+through the load balancers' address flowed with nothing lost afterwards. A backup id that does
+not exist, and a backup with a member file changed after its manifest, were refused with TAK
+never stopped.
 
 ## Operation 7: OS patches
 

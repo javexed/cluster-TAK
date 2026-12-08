@@ -48,6 +48,23 @@ cluster_ops_operations:
       replication, and changes nothing. vacuum runs VACUUM (ANALYZE): dead rows become reusable
       and the statistics fresh (worth it after a failover). reindex rebuilds every index beside
       the old one; it needs the database's size free on the leader's disk.
+  - id: backup
+    label: Back up the cluster
+    playbook: cluster-backup.yml
+    artifact: cluster-backup.tar
+    confirm: >-
+      TAK keeps running. Saves the database and every member's configuration, user file and
+      certificates (the CA and its keys) in one file, kept on this VM (the newest three) and
+      offered for download. Keep any copy as carefully as the CA itself.
+  - id: restore
+    label: Restore a backup (outage)
+    playbook: cluster-restore.yml
+    vars:
+      backup: {type: string, pattern: '^[0-9a-f]{16}$', max_length: 16}
+    confirm: >-
+      TAK STOPS on every member until the restore is done. The database and every member's
+      configuration, user file and certificates go back to the backup given (its run id, from
+      Recent runs); anything since is lost. The database before it is kept beside it.
 
 # Users and groups: only where the members' user files hold them (cluster_user_store: file).
 # A password is never asked for: add and password make one, and the run offers it as a file.
@@ -98,6 +115,13 @@ cluster_ops_files:
   - tasks/os_patch_vm.yml
   - tasks/os_patch_cluster_whole.yml
   - cluster-db-maintenance.yml
+  - cluster-db-leader.yml
+  - tasks/db_not_standby.yml
+  - tasks/cluster_stop.yml
+  - tasks/cluster_start.yml
+  - tasks/cluster_ignite_restart.yml
+  - cluster-backup.yml
+  - cluster-restore.yml
   - cluster-user.yml
   - cluster-user-add.yml
   - cluster-user-groups.yml
