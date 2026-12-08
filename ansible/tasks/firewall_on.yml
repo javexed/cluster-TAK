@@ -1,0 +1,14 @@
+---
+# ufw on, denying what no rule allows. The rules the VM needs are written before this.
+# SSH first: enabling a default-deny firewall before this rule exists locks out any new
+# connection Ansible opens in between (ControlPersist expiry, a retry).
+- name: Allow SSH before the firewall goes on
+  community.general.ufw:
+    rule: allow
+    name: OpenSSH
+
+- name: Enable the firewall
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming

@@ -79,6 +79,11 @@
       vars:
         cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
 
+    # The rules for the console (above), checkd and Nuthatch (roles/monitoring) are written:
+    # until now nothing on this VM turned ufw on, so they filtered nothing.
+    - name: The firewall
+      ansible.builtin.include_tasks: tasks/firewall_on.yml
+
 # Each member's Guard Dog names the console in what it refuses ("use Cluster operations at
 # ..."): management_url in /etc/takguard/cluster.json, where the member has one.
 - name: The members know where the console is
