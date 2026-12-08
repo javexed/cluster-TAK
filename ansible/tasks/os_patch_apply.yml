@@ -25,6 +25,9 @@
     - name: The order
       ansible.builtin.set_fact:
         os_patch_db_leader: "{{ (os_patch_members.json.members | selectattr('role', 'eq', 'leader') | map(attribute='name') | list) if os_patch_members.json is defined else [] }}"
+        # One database server without Patroni: nothing takes over while it reboots, so TAK
+        # would lose its database. Left out of apply; patched by hand in a maintenance window.
+        os_patch_db_alone: "{{ groups['tak_db'] | default([]) if pg_ha | default('none') != 'patroni' else [] }}"
         os_patch_lb_active: "{{ os_patch_lb_addrs.results | default([]) | selectattr('stdout', 'search', os_patch_lb_vip_match) | map(attribute='item') | list }}"
 
     - name: The groups each step runs on
@@ -32,7 +35,7 @@
         name: "{{ item.0 }}"
         groups: "{{ item.1 }}"
       loop: >-
-        {{ (groups['tak_db'] | reject('in', os_patch_db_leader) | product(['os_patch_db_standbys']) | list)
+        {{ (groups['tak_db'] | reject('in', os_patch_db_leader) | reject('in', os_patch_db_alone) | product(['os_patch_db_standbys']) | list)
            + (os_patch_db_leader | product(['os_patch_db_leader']) | list)
            + (groups['tak_lb'] | default([]) | reject('in', os_patch_lb_active) | product(['os_patch_lb_backup']) | list)
            + (os_patch_lb_active | product(['os_patch_lb_active']) | list) }}
@@ -41,7 +44,8 @@
     - name: The plan
       ansible.builtin.debug:
         msg:
-          - "database standbys: {{ groups['tak_db'] | reject('in', os_patch_db_leader) | join(', ') or '-' }}"
+          - "database standbys: {{ groups['tak_db'] | reject('in', os_patch_db_leader) | reject('in', os_patch_db_alone) | join(', ') or '-' }}"
+          - "database left out: {{ (os_patch_db_alone | join(', ') ~ ', the only database server - patching it stops the TAK database, so patch it by hand in a maintenance window') if os_patch_db_alone else 'none' }}"
           - "database leader, after a switchover: {{ os_patch_db_leader | join(', ') or '-' }}"
           - "load balancers: {{ (groups['tak_lb'] | default([]) | reject('in', os_patch_lb_active) | list + os_patch_lb_active) | join(', then ') or '-' }}"
           - "TAK members: {{ (groups['tak_secondary'] | default([]) + groups['tak_primary']) | join(', then ') }}"
