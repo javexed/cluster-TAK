@@ -20,7 +20,11 @@
     content: "{{ tak_cluster_member | to_nice_json }}\n"
   vars:
     is_primary: "{{ inventory_hostname in groups['tak_primary'] }}"
-    runs_config: "{{ is_primary or (tak_second_config | bool and inventory_hostname == groups['tak_secondary'][0]) }}"
+    # The first secondary that stays: while a member leaves (tak_cluster_leaving), the next one
+    # takes config over from it.
+    runs_config: >-
+      {{ is_primary or (tak_second_config | bool
+         and inventory_hostname in (groups['tak_secondary'] | reject('in', tak_cluster_leaving | default([])) | list)[:1]) }}
     tak_cluster_member: >-
       {{ ({'role': 'primary', 'components': ['config', 'messaging', 'api', 'retention']}
           if is_primary else
