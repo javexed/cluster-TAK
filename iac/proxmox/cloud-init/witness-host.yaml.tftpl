@@ -1,7 +1,7 @@
 #cloud-config
 # Witness for a two-database Patroni cluster: the third etcd member, so that two
-# members can always outvote one. It holds no PostgreSQL. Ansible installs etcd (the
-# postgres role) and, beside it, the monitoring.
+# members can always outvote one. It holds no PostgreSQL, and runs nothing but etcd
+# (the postgres role installs it).
 hostname: ${hostname}
 preserve_hostname: false
 

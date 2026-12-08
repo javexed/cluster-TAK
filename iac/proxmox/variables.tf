@@ -348,11 +348,10 @@ variable "pg_witness_cores" {
   default = 2
 }
 
-# etcd needs little; the monitoring beside it (nuthatch) is built with Node, which wants
-# room while it builds.
+# etcd alone: the management VM runs the rest.
 variable "pg_witness_memory_mb" {
   type    = number
-  default = 3072
+  default = 2048
 }
 
 variable "pg_witness_os_disk_gb" {
@@ -392,4 +391,84 @@ variable "docker_pool_base" {
 variable "tags" {
   type    = list(string)
   default = ["tak", "terraform"]
+}
+
+# --- cluster support VMs (cluster_mode only; configure.sh asks) -----------------------
+
+variable "mgmt_ip" {
+  description = <<-EOT
+    Static address for the management VM (<prefix>-mgmt): the infra-TAK console with its
+    Cluster operations page, the runner that carries the operations out, and Nuthatch. Every
+    cluster build has one; empty - the default, and every single or two server build - builds none.
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "mgmt_vm_id" {
+  description = "Proxmox VM ID for the management VM, or null to let the provider pick."
+  type        = number
+  default     = null
+}
+
+variable "mgmt_node" {
+  description = "Proxmox node for the management VM. Empty puts it on pve_node."
+  type        = string
+  default     = ""
+}
+
+variable "mgmt_cores" {
+  type    = number
+  default = 2
+}
+
+# infra-TAK's console, the runner's Ansible runs, and Nuthatch (built with Node, which wants
+# room while it builds).
+variable "mgmt_memory_mb" {
+  type    = number
+  default = 4096
+}
+
+variable "mgmt_os_disk_gb" {
+  type    = number
+  default = 32
+}
+
+variable "signoz_ip" {
+  description = <<-EOT
+    Static address for the SigNoz VM (<prefix>-signoz): application monitoring for a cluster
+    (metrics, logs and traces through OpenTelemetry, kept in ClickHouse). Empty - the default -
+    builds none. configure.sh asks on cluster builds.
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "signoz_vm_id" {
+  description = "Proxmox VM ID for the SigNoz VM, or null to let the provider pick."
+  type        = number
+  default     = null
+}
+
+variable "signoz_node" {
+  description = "Proxmox node for the SigNoz VM. Empty puts it on pve_node."
+  type        = string
+  default     = ""
+}
+
+# SigNoz's own minimum for ClickHouse and its collector.
+variable "signoz_cores" {
+  type    = number
+  default = 4
+}
+
+variable "signoz_memory_mb" {
+  type    = number
+  default = 8192
+}
+
+# What SigNoz keeps (ClickHouse) lives on this disk.
+variable "signoz_os_disk_gb" {
+  type    = number
+  default = 100
 }

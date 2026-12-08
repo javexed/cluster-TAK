@@ -1,0 +1,76 @@
+---
+# The OpenTelemetry Collector (contrib) on this VM, sending to SigNoz.
+- name: A database password in the vault
+  ansible.builtin.assert:
+    that: otel_postgres_password | default('') not in ['', 'change-me']
+    fail_msg: Set otel_postgres_password in group_vars/all/99-vault.yml.
+    quiet: true
+  no_log: true
+  when: otel_role == 'database'
+
+- name: The collector's package
+  ansible.builtin.get_url:
+    url: "{{ otelcol_url }}"
+    dest: /var/cache/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb
+    checksum: "sha256:{{ otelcol_sha256 }}"
+    mode: '0644'
+
+- name: Installed
+  ansible.builtin.apt:
+    deb: /var/cache/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb
+  notify: Restart the collector
+
+# The journal is read with journalctl, as the collector's own user.
+- name: It may read the journal
+  ansible.builtin.user:
+    name: otelcol-contrib
+    groups: [systemd-journal]
+    append: true
+  notify: Restart the collector
+
+- name: PostgreSQL's monitoring login
+  ansible.builtin.include_tasks: postgres.yml
+  when: otel_role == 'database'
+
+# Checked before it replaces the running one. On a database VM it holds the monitoring
+# login's password: the collector's group alone may read it.
+- name: Its configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: /etc/otelcol-contrib/config.yaml
+    mode: '0640'
+    group: otelcol-contrib
+    validate: /usr/bin/otelcol-contrib validate --config=%s
+  no_log: "{{ otel_role == 'database' }}"
+  notify: Restart the collector
+
+- name: The collector runs
+  ansible.builtin.systemd_service:
+    name: otelcol-contrib
+    enabled: true
+    state: started
+
+- name: Restarted now if anything changed
+  ansible.builtin.meta: flush_handlers
+
+# The package starts the collector with its own example configuration on install; a run that
+# stopped before the restart above leaves that one running.
+- name: Running the configuration it has now
+  ansible.builtin.shell: |
+    set -o pipefail
+    started=$(date -d "$(systemctl show -p ActiveEnterTimestamp --value otelcol-contrib)" +%s)
+    if [ "$started" -lt "$(stat -c %Y /etc/otelcol-contrib/config.yaml)" ]; then
+      systemctl restart otelcol-contrib && echo restarted
+    fi
+  args:
+    executable: /bin/bash
+  register: otelcol_current
+  changed_when: otelcol_current.stdout == 'restarted'
+
+- name: And keeps running
+  ansible.builtin.command: systemctl is-active otelcol-contrib
+  register: otelcol_active
+  until: otelcol_active.rc == 0
+  retries: 6
+  delay: 5
+  changed_when: false

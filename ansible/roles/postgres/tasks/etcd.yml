@@ -43,6 +43,15 @@
   loop_control:
     label: "{{ item.0 }} from {{ item.1 }}"
 
+# The management VM's monitoring checks each member's client port.
+- name: Firewall - etcd's client port to the management VM
+  community.general.ufw:
+    rule: allow
+    port: "{{ etcd_client_port | string }}"
+    proto: tcp
+    src: "{{ hostvars[item].ansible_host }}"
+  loop: "{{ groups['management'] | default([]) }}"
+
 # The database members enable it in main.yml; the witness has nothing else that would.
 - name: Allow SSH before the firewall goes on (witness)
   community.general.ufw:

@@ -768,7 +768,8 @@ CONSOLE_ALLOW_YAML=""
 if [[ "$CLUSTER_MODE" == true ]]; then
   say "6c. Cluster operations"
   note "The coordinator is the cluster's management VM: cluster operations and infra-TAK's"
-  note "console for them run there."
+  note "console for them run there, with Nuthatch watching the hosts. Application monitoring"
+  note "on Azure is Application Insights, not SigNoz, so there is no SigNoz VM to ask about."
   ask_console_access "10.0.0.0/8"
 fi
 
@@ -1014,6 +1015,9 @@ chmod 600 "$STATE"
     echo "// Three hosts across three zones, consecutive from the address you gave."
     echo "param hostPrivateIps = [ '$HOST_IP', '$IP2', '$IP3' ]"
     echo "param zones = [ '1', '2', '3' ]"
+    echo "// The cluster's management VM: the console, cluster operations and Nuthatch. Every"
+    echo "// cluster has one; Ansible refuses cluster_mode without it."
+    echo "param enableCoordinator = true"
   fi
   echo
   echo "param enablePrivateLink = $ENABLE_PLS"

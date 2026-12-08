@@ -281,7 +281,8 @@ One VM at a time, in this order. Each VM's step ends only when that VM serves ag
 | 3 | backup load balancer | as 1 | nothing |
 | 4 | active load balancer | as 1; HAProxy, keepalived or the VM restarted only when needed | when restarted, the address moves (lab: about 4 s, a few CoT messages); clients reconnect |
 | 5 | TAK members, the primary last | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
-| 6 | witness / management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
+| 6 | witness, SigNoz VM | as 1 (the witness: etcd healthy again) | nothing |
+| 7 | management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
 
 **Two config services.** TAK's config service is the one component the other members cannot
 do without: with it on the primary only, the other members stop taking new subscriptions while
@@ -354,25 +355,63 @@ restarted; since then a VM with nothing waiting is skipped, which D shows.
 
 ## The management VM
 
-- **Azure:** the coordinator VM from the Bicep (`enableCoordinator`, see `iac/azure/README.md`;
-  the basic build in `docs/deployment-plan.md` leaves it out): no TAK, the only cluster SSH key
-  (from Key Vault). It gains the infra-TAK console, a checkout of this
-  repo, the runner and the switch file.
-- **Proxmox lab:** the PostgreSQL witness VM (2 vCPU, 3 GB, ~450 MB in use today: etcd,
-  nuthatch). It has the headroom, and saves building a VM. Conditions:
-  - etcd stays the priority: the runner gets `CPUWeight=20`, `IOWeight=20`, `Nice=10`, and
-    Ansible `forks` is capped at 5, so a run cannot starve etcd's heartbeats;
-  - the console's Guard Dog and TAK modules stay uninstalled there (no TAK on that VM);
-  - port 5001 only from the management network: `configure.sh` asks who may reach the console
-    and writes `cluster_ops_console_allow_from` (CIDRs); `cluster-ops.yml` turns `start.sh`'s
-    "from anywhere" rule into one rule per network and removes networks no longer listed. An
-    empty list keeps `start.sh`'s rule. Lab: restricted to host-1's address, the workstation got
-    no answer and host-1 got the login page; back to the lab network, both did.
+Every cluster build has one, and only cluster builds do (single and two server builds are not
+asked, and get none of this):
+
+| VM | Runs | Default size |
+|---|---|---|
+| management (`<prefix>-mgmt`, group `management`) | the infra-TAK console with its Cluster operations page, the runner, Nuthatch and checkd (with the agents' listener) | 2 vCPU, 4 GB, 32 GB |
+| witness (`<prefix>-witness`, `pg_witness`), only with two database VMs | etcd, nothing else | 2 vCPU, 2 GB |
+| SigNoz (`<prefix>-signoz`, `signoz`), when `configure.sh`'s "Application monitoring (SigNoz) on its own VM?" says yes | SigNoz (ClickHouse, its collector) | 4 vCPU, 8 GB, 100 GB |
+
+- **Proxmox:** `mgmt_ip` and `signoz_ip` in tofu; `configure.sh` asks for both when
+  `cluster_mode` is on. **Azure:** the coordinator VM from the Bicep (`enableCoordinator`,
+  always on for a cluster; see `iac/azure/README.md`): no TAK, the only cluster SSH key (from
+  Key Vault). Its NSG admits the console, Nuthatch and the agents; no SigNoz VM on Azure.
+- **Application monitoring by platform** (`signoz_enabled`): SigNoz and the collectors on a
+  Proxmox cluster with a SigNoz VM; on Azure, Application Insights (backlog) instead, so never
+  SigNoz. Nuthatch is on both.
+- Ansible refuses `cluster_mode` without exactly one VM in the `management` group.
+- **Why not the witness** (the lab's first home for all this): the witness is a quorum voter, and
+  whatever runs there shares its fate; a three-database cluster has no witness at all. Moved in
+  the lab on 2026-12-07: the witness now uses about 410 MB.
+- The runner still yields to the console and Nuthatch (`CPUWeight=20`, `IOWeight=20`, `Nice=10`,
+  Ansible `forks` 5); the console's Guard Dog and TAK modules stay uninstalled (no TAK there).
+- **Port 5001 only from the management network:** `configure.sh` asks who may reach the console
+  and writes `cluster_ops_console_allow_from` (CIDRs); `cluster-ops.yml` turns `start.sh`'s
+  "from anywhere" rule into one rule per network and removes networks no longer listed. An
+  empty list keeps `start.sh`'s rule. Lab: restricted to host-1's address, the workstation got
+  no answer and host-1 got the login page; back to the lab network, both did.
 - **Access:** the console's user (`takwerx`) joins the runner's group (`takops`), which may write
   `requests/` and read the list and `out/`; the SSH key, the vault password and the runner's own
   state stay `takops`'s alone.
-- **Trade-off:** the witness is a quorum voter; whatever runs there shares its fate. For
-  production we keep a separate VM (the Azure coordinator); the witness is a lab economy.
+- **The members know where it is:** `cluster-ops.yml` writes `management_url` into each member's
+  `/etc/takguard/cluster.json`, which Guard Dog names in what a member refuses.
+
+### Monitoring: Nuthatch and SigNoz, each a menu entry
+
+| | Nuthatch | SigNoz |
+|---|---|---|
+| Answers | is every VM and service up, now | what happened, over weeks: metrics and logs |
+| Where | the management VM, `https://<mgmt>:7780/` | its own VM, `http://<signoz>:8080/` |
+| Fed by | checkd: its own checks, and checkd-agent on every other cluster VM | an OpenTelemetry Collector on every cluster VM (`roles/otel_agent`) |
+| Role | `monitoring`, `monitoring_agent` | `signoz`, `otel_agent` |
+
+- **The collectors** send each VM's metrics (CPU, memory, disk, filesystems, network, load), its
+  journal from warning up, and everything its own services log (TAK's components and Guard
+  Dog; Patroni, etcd and vip-manager; HAProxy and keepalived); on a TAK host TAK's own log files
+  (a stack trace kept with its line); on a database VM PostgreSQL's statistics, through a login
+  that may only read them (`pg_monitor`, password `otel_postgres_password`). Pinned
+  (otelcol-contrib 0.166.0), and a configuration is checked before it replaces the running one.
+- **SigNoz** is installed with SigNoz's Foundry (Docker Compose), its images pinned (a manifest
+  that still names `:latest` is refused). Docker publishes its ports past ufw, so they are
+  filtered in `DOCKER-USER`: the web interface from the console's networks and the management VM,
+  OpenTelemetry (4317, 4318) from the cluster's VMs only. The role makes the admin account
+  (`signoz_admin_password`), so nobody can claim it by opening the page first.
+- **In the console:** `cluster-ops.yml` lists both in `/etc/infratak/cluster-ops.json`
+  (`monitoring`), and infra-TAK shows a menu entry for each under Cluster operations. The page
+  shows the tool's state (Nuthatch: hosts and services by state, from checkd's metrics; SigNoz:
+  its version and whether its admin account exists) and opens the tool, which has its own login.
 
 ## Security notes
 
@@ -390,11 +429,12 @@ restarted; since then a VM with nothing waiting is skipped, which D shows.
    package (native-cluster support: Guard Dog on members, infra-TAK review PR 6; the console guard,
    #7; cluster operations) and each piece then follows as its own clean PR. Drafted for review
    before it is posted.
-2. **Cluster state lives in Nuthatch, not in infra-TAK (decided, 2026-12-06).** Nuthatch already
-   runs on the witness (the lab management VM) and watches the TAK hosts' ports, Patroni, etcd,
+2. **Cluster state lives in Nuthatch, not in infra-TAK (decided, 2026-12-06).** Nuthatch
+   runs on the management VM and watches the TAK hosts' ports, Patroni, etcd,
    disk, memory and units. It gains checks for each TAK Server host's Guard Dog `/health` (200)
    and `/cluster` (quorum, grid, NATS link), plus the Ignite servers, NATS and the load
-   balancers. infra-TAK's Cluster operations page links to it instead of drawing its own status.
+   balancers. infra-TAK shows it as a menu entry (with SigNoz, 2026-12-07) instead of drawing
+   its own status.
    Monitoring in Nuthatch, actions in infra-TAK, cluster logic in Ansible.
 3. **Users (decided, 2026-12-06):** where the cluster uses a directory (LDAP / Authentik), user and
    group changes are directory operations and the members' user files stay unused. Operation 4

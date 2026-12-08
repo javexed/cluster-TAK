@@ -1,8 +1,10 @@
 ---
-# Monitoring on the witness (pg_witness): checkd, a Naemon-compatible engine, and nuthatch,
-# its web interface, watching the TAK hosts and the database cluster from outside both.
+# Monitoring on a cluster's management VM (group management): checkd, a Naemon-compatible
+# engine, and nuthatch, its web interface, watching the TAK hosts, the database cluster and
+# the other support VMs from outside them.
 
-checkd_version: 0.1.0
+# checkd_version and the agents' settings (checkd_workers_*, checkd_engine_name, checkd_http):
+# group_vars/all/10-defaults.yml, shared with roles/monitoring_agent.
 # SHA256SUMS of the release: https://github.com/javexed/checkd/releases
 checkd_sha256: 25729e9e4ecfec80fd2b56a1e48ebcf415483e003a0d1cabf6cb1568353f81dc
 checkd_url: "https://github.com/javexed/checkd/releases/download/v{{ checkd_version }}/checkd-{{ checkd_version }}-linux-x86_64"
@@ -15,5 +17,9 @@ nuthatch_dir: /opt/nuthatch
 nodejs_major: 22
 nuthatch_port: 7780
 nuthatch_admin_user: admin
-# Who may open nuthatch. Empty: anyone who can reach the witness.
+# Who may open nuthatch. Empty: anyone who can reach the management VM.
 nuthatch_allowed_from: []
+
+# The VMs that run checkd-agent (monitoring_agent role): every one but this.
+# In inventory order, so the checks file stays the same from one run to the next.
+monitoring_agent_hosts: "{{ groups['all'] | reject('in', groups['management'] | default([])) | list }}"

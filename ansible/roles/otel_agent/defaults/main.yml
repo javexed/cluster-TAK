@@ -1,0 +1,39 @@
+---
+# The OpenTelemetry Collector (contrib) on every cluster VM, sending to SigNoz (group signoz):
+# the VM's metrics, its journal's warnings and errors and its own services' logs, TAK's logs
+# on a TAK host, and PostgreSQL's statistics on a database VM. cluster_mode with a SigNoz VM.
+
+otelcol_version: 0.166.0
+# otelcol-contrib_<version>_linux_amd64.deb.sha256 of the release:
+# https://github.com/open-telemetry/opentelemetry-collector-releases/releases
+otelcol_sha256: 004813c6eac6f7e5d5d7d50dd3376afbd73610993600e9fccd4e17291e79e9b5
+otelcol_url: "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v{{ otelcol_version }}/otelcol-contrib_{{ otelcol_version }}_linux_amd64.deb"
+
+# Where it sends: SigNoz's OpenTelemetry port (gRPC), on the cluster's network.
+otel_endpoint: "{{ hostvars[groups['signoz'][0]].ansible_host }}:4317"
+otel_interval: 60s
+
+# This VM's role in the cluster, as an attribute on everything it sends.
+otel_role: >-
+  {{ 'tak' if inventory_hostname in groups['tak_hosts'] | default([])
+     else 'database' if inventory_hostname in groups['tak_db'] | default([])
+     else 'loadbalancer' if inventory_hostname in groups['tak_lb'] | default([])
+     else 'witness' if inventory_hostname in groups['pg_witness'] | default([])
+     else 'management' if inventory_hostname in groups['management'] | default([])
+     else 'signoz' if inventory_hostname in groups['signoz'] | default([]) else 'other' }}
+
+# Each role's own services: their whole journal goes to SigNoz; every other unit's only from
+# warning up. Left out for their volume: Guard Dog's checks (a timer every 20 seconds) and
+# HAProxy (a line per connection).
+otel_units:
+  tak: [takserver-config, takserver-messaging, takserver-api, takserver-retention, tak-cluster-start]
+  database: [patroni, etcd, vip-manager]
+  loadbalancer: [keepalived]
+  witness: [etcd]
+  management: [checkd, nuthatch, takwerx-console]
+  signoz: [docker]
+  other: []
+
+# PostgreSQL's statistics, on a database VM: a login that may read them (pg_monitor) and no
+# more, over 127.0.0.1. Its password is otel_postgres_password in the vault.
+otel_postgres_user: otel_monitor

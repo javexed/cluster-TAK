@@ -21,6 +21,23 @@
   roles:
     - os_updates
 
+# Every cluster build has a management VM (Proxmox: mgmt_ip; Azure: the coordinator): the
+# console, the runner and Nuthatch run there, and the agents connect to it.
+- name: A cluster has its management VM
+  hosts: localhost
+  connection: local
+  tags: [always]
+  gather_facts: false
+  tasks:
+    - name: The management group has one VM
+      ansible.builtin.assert:
+        that: groups['management'] | default([]) | length == 1
+        fail_msg: >-
+          cluster_mode needs one VM in the inventory's management group: mgmt_ip on Proxmox,
+          the coordinator (enableCoordinator) on Azure. Re-run inventory-from-outputs.sh.
+        quiet: true
+      when: hostvars[groups['all'][0]].cluster_mode | default(false) | bool
+
 # pg_ha: patroni only. etcd on the database VMs and the witness at once - a member
 # starting a new etcd cluster waits for the others - before PostgreSQL and Patroni.
 - name: etcd for the Patroni cluster
@@ -47,16 +64,34 @@
     - role: postgres
       when: tak_db_mode != 'two_server'
 
-# Monitoring on the witness, from outside the TAK hosts and the database members.
-- name: Monitoring on the witness
-  hosts: pg_witness
-  tags: [database, monitoring]
+# A cluster's monitoring on its management VM, from outside every other cluster VM.
+- name: Monitoring on the management VM
+  hosts: management
+  tags: [monitoring]
   gather_facts: true
   roles:
     - role: monitoring
       when:
-        - witness_monitoring | default(true) | bool
-        - pg_ha | default('none') == 'patroni'
+        - cluster_mode | bool
+        - cluster_monitoring | default(true) | bool
+
+# A cluster's application monitoring (signoz_enabled: Proxmox, with a SigNoz VM).
+- name: SigNoz
+  hosts: signoz
+  tags: [monitoring]
+  gather_facts: true
+  roles:
+    - role: signoz
+      when: signoz_enabled | bool
+
+# Every cluster VM's telemetry to SigNoz.
+- name: OpenTelemetry collectors
+  hosts: all
+  tags: [monitoring]
+  gather_facts: true
+  roles:
+    - role: otel_agent
+      when: signoz_enabled | bool
 
 - name: Verify what the infrastructure layer left behind
   hosts: tak_hosts
@@ -64,6 +99,18 @@
   tags: [preflight]
   roles:
     - preflight
+
+# Every other cluster VM: checkd-agent, connecting out to checkd on the management VM
+# (above). After preflight, so nothing is installed on a TAK host before it passes.
+- name: Monitoring agents
+  hosts: all:!management
+  tags: [monitoring]
+  gather_facts: true
+  roles:
+    - role: monitoring_agent
+      when:
+        - cluster_mode | bool
+        - cluster_monitoring | default(true) | bool
 
 # The stopgap: PostgreSQL on the TAK host itself, when local_database is set. After
 # preflight, so the disk and network checks have passed before anything is installed.

@@ -1,0 +1,113 @@
+---
+# checkd-agent on this VM. It connects out to the engine (no port opens here), proves who it
+# is with a token the engine made for it, and runs this VM's checks: checkd's own (disk,
+# memory, load, a local web page) and the plugins under checkd_agent_plugin_dirs only.
+- name: Plugins
+  ansible.builtin.include_tasks: plugins.yml
+
+- name: The agent's user
+  ansible.builtin.user:
+    name: checkd-agent
+    system: true
+    home: /var/lib/checkd-agent
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: The release's agents (checksum-verified)
+  ansible.builtin.get_url:
+    url: "{{ checkd_agents_url }}"
+    dest: /var/cache/checkd-agents-{{ checkd_version }}.tar.gz
+    checksum: "sha256:{{ checkd_agents_sha256 }}"
+    mode: '0644'
+
+- name: A directory to unpack them in
+  ansible.builtin.file:
+    path: /var/cache/checkd-agents-{{ checkd_version }}
+    state: directory
+    mode: '0755'
+
+- name: Unpack them
+  ansible.builtin.unarchive:
+    src: /var/cache/checkd-agents-{{ checkd_version }}.tar.gz
+    dest: /var/cache/checkd-agents-{{ checkd_version }}
+    remote_src: true
+    creates: /var/cache/checkd-agents-{{ checkd_version }}/agent/SHA256SUMS
+
+# The tarball's checksum covers the binaries; this catches an unpack that went wrong.
+- name: This machine's binary matches the release's list
+  ansible.builtin.shell: |
+    set -o pipefail
+    cd /var/cache/checkd-agents-{{ checkd_version }}/agent && grep " checkd-agent-linux-{{ ansible_facts.architecture }}$" SHA256SUMS | sha256sum -c --quiet
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: The agent
+  ansible.builtin.copy:
+    src: /var/cache/checkd-agents-{{ checkd_version }}/agent/checkd-agent-linux-{{ ansible_facts.architecture }}
+    dest: /usr/local/bin/checkd-agent
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0755'
+  notify: restart checkd-agent
+
+- name: Its configuration directory
+  ansible.builtin.file:
+    path: /etc/checkd-agent
+    state: directory
+    owner: root
+    group: checkd-agent
+    mode: '0750'
+
+- name: Its token and the engine's CA, from the engine
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - "{{ checkd_workers_dir }}/agents/{{ inventory_hostname }}.token"
+    - "{{ checkd_workers_dir }}/ca.crt"
+  delegate_to: "{{ groups['management'][0] }}"
+  register: agent_secrets
+  no_log: true
+
+- name: Token and CA in place
+  ansible.builtin.copy:
+    content: "{{ item.content | b64decode }}"
+    dest: /etc/checkd-agent/{{ 'token' if item.item.endswith('.token') else 'ca.crt' }}
+    owner: root
+    group: checkd-agent
+    mode: '0640'
+  loop: "{{ agent_secrets.results }}"
+  loop_control:
+    label: "{{ item.item | basename }}"
+  no_log: true
+  notify: restart checkd-agent
+
+- name: The agent's service
+  ansible.builtin.template:
+    src: checkd-agent.service.j2
+    dest: /etc/systemd/system/checkd-agent.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: restart checkd-agent
+
+- name: The agent runs
+  ansible.builtin.systemd:
+    name: checkd-agent
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Apply a changed agent before checking
+  ansible.builtin.meta: flush_handlers
+
+- name: The engine sees this agent
+  ansible.builtin.uri:
+    url: "http://{{ checkd_http }}/metrics"
+    return_content: true
+  delegate_to: "{{ groups['management'][0] }}"
+  register: engine_metrics
+  until: ('checkd_pool_workers{pool="host_' ~ inventory_hostname ~ '"} 1') in engine_metrics.content
+  retries: 12
+  delay: 5

@@ -16,13 +16,20 @@ locals {
   witness_name        = "${var.name_prefix}-witness"
   witness_node        = var.pg_witness_node != "" ? var.pg_witness_node : var.pve_node
 
+  # Cluster support VMs, each only when its address is given.
+  support_vms = { for k, v in {
+    mgmt   = { ip = var.mgmt_ip, vm_id = var.mgmt_vm_id, node = var.mgmt_node, cores = var.mgmt_cores, memory_mb = var.mgmt_memory_mb, disk_gb = var.mgmt_os_disk_gb }
+    signoz = { ip = var.signoz_ip, vm_id = var.signoz_vm_id, node = var.signoz_node, cores = var.signoz_cores, memory_mb = var.signoz_memory_mb, disk_gb = var.signoz_os_disk_gb }
+    } : k => merge(v, { name = "${var.name_prefix}-${k}", node = v.node != "" ? v.node : var.pve_node }) if v.ip != ""
+  }
+
   # Node of each secondary and load balancer (pve_node unless placed elsewhere).
   tak_secondary_nodes = [for i in range(length(var.tak_secondary_ips)) : length(var.tak_secondary_nodes) > 0 ? var.tak_secondary_nodes[i] : var.pve_node]
   lb_nodes            = [for i in range(length(var.lb_ips)) : length(var.lb_nodes) > 0 ? var.lb_nodes[i] : var.pve_node]
   pg_replica_nodes    = [for i in range(length(var.pg_replica_ips)) : length(var.pg_replica_nodes) > 0 ? var.pg_replica_nodes[i] : var.pve_node]
 
   # A VM imports its disk from an image on its own node, so every node in use gets a copy.
-  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes, local.pg_replica_nodes, var.pg_witness_ip != "" ? [local.witness_node] : [])), [var.pve_node])
+  extra_image_nodes = setsubtract(toset(concat(local.tak_secondary_nodes, local.lb_nodes, local.pg_replica_nodes, var.pg_witness_ip != "" ? [local.witness_node] : [], [for v in values(local.support_vms) : v.node])), [var.pve_node])
   image_ids = merge(
     { (var.pve_node) = proxmox_download_file.ubuntu.id },
     { for n, f in proxmox_download_file.ubuntu_extra : n => f.id },
@@ -624,3 +631,86 @@ resource "proxmox_virtual_environment_vm" "witness" {
     ignore_changes = [disk[0].file_id]
   }
 }
+
+# --- cluster support VMs: the management VM and the SigNoz VM -----------------------
+
+resource "proxmox_virtual_environment_file" "support_user_data" {
+  for_each = local.support_vms
+
+  content_type = "snippets"
+  datastore_id = var.snippets_datastore
+  node_name    = each.value.node
+
+  source_raw {
+    file_name = "${each.value.name}-user-data.yaml"
+    data = templatefile("${path.module}/cloud-init/support-host.yaml.tftpl", {
+      hostname = each.value.name
+      username = var.admin_username
+      ssh_key  = var.admin_public_key
+    })
+  }
+}
+
+resource "proxmox_virtual_environment_vm" "support" {
+  for_each  = local.support_vms
+  name      = each.value.name
+  node_name = each.value.node
+  vm_id     = each.value.vm_id
+  tags      = var.tags
+  migrate   = true
+
+  depends_on = [proxmox_virtual_environment_file.support_user_data]
+
+  agent {
+    enabled = true
+  }
+
+  cpu {
+    cores = each.value.cores
+    type  = "host"
+  }
+
+  memory {
+    dedicated = each.value.memory_mb
+  }
+
+  disk {
+    datastore_id = var.datastore
+    file_id      = local.image_ids[each.value.node]
+    interface    = "scsi0"
+    size         = each.value.disk_gb
+    discard      = "on"
+    ssd          = true
+  }
+
+  network_device {
+    bridge  = var.network_bridge
+    vlan_id = var.vlan_id
+  }
+
+  initialization {
+    datastore_id      = var.datastore
+    user_data_file_id = "${var.snippets_datastore}:snippets/${each.value.name}-user-data.yaml"
+
+    ip_config {
+      ipv4 {
+        address = "${each.value.ip}/${var.netmask}"
+        gateway = var.gateway
+      }
+    }
+
+    dns {
+      servers = var.nameservers
+      domain  = var.search_domain
+    }
+  }
+
+  operating_system {
+    type = "l26"
+  }
+
+  lifecycle {
+    ignore_changes = [disk[0].file_id]
+  }
+}
+

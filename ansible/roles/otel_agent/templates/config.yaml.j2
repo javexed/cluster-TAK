@@ -1,0 +1,103 @@
+# Managed by infra-TAK-deploy (roles/otel_agent). This VM's telemetry to SigNoz.
+{% set units = otel_units[otel_role] | default([]) %}
+{% set metrics_in = ['host_metrics'] + (['postgresql'] if otel_role == 'database' else []) %}
+{% set logs_in = ['journald/problems'] + (['journald/services'] if units else []) + (['filelog/tak'] if otel_role == 'tak' else []) %}
+receivers:
+  host_metrics:
+    collection_interval: {{ otel_interval }}
+    scrapers:
+      cpu: {}
+      load: {}
+      memory: {}
+      disk: {}
+      filesystem: {}
+      network: {}
+      paging: {}
+      processes: {}
+  # Every unit, from warning up.
+  journald/problems:
+    priority: warning
+    operators: &journal
+      # The entry's message as the body, its priority as the severity, its unit kept.
+      - type: severity_parser
+        parse_from: body.PRIORITY
+        overwrite_text: true
+        mapping: {fatal: ['0', '1', '2'], error: '3', warn: '4', info: ['5', '6'], debug: '7'}
+      - type: copy
+        if: body._SYSTEMD_UNIT != nil
+        from: body._SYSTEMD_UNIT
+        to: attributes["systemd.unit"]
+      - type: move
+        if: body.MESSAGE != nil
+        from: body.MESSAGE
+        to: body
+{% if units %}
+  # This VM's own services, everything they log.
+  journald/services:
+    units: {{ units | to_json }}
+    priority: info
+    operators: *journal
+{% endif %}
+{% if otel_role == 'tak' %}
+  # TAK's own logs; a line not starting with a time (a stack trace) belongs to the one before.
+  filelog/tak:
+    include: [/opt/tak/logs/takserver-*.log]
+    exclude: [/opt/tak/logs/*-console.log, /opt/tak/logs/*-access.log]
+    start_at: end
+    multiline:
+      line_start_pattern: '^\d{4}-\d{2}-\d{2}-\d{2}:\d{2}:\d{2}\.\d{3} '
+    operators:
+      - type: regex_parser
+        regex: '^(?P<time>\S+) \[(?P<thread>[^\]]*)\] (?P<level>[A-Z]+) +(?P<logger>\S+) - (?P<message>(?s:.*))$'
+        timestamp: {parse_from: attributes.time, layout: '%Y-%m-%d-%H:%M:%S.%L'}
+        severity: {parse_from: attributes.level}
+      - type: move
+        from: attributes.message
+        to: body
+      - type: remove
+        field: attributes.time
+{% endif %}
+{% if otel_role == 'database' %}
+  # PostgreSQL's statistics, as the monitoring login, over 127.0.0.1.
+  postgresql:
+    endpoint: 127.0.0.1:5432
+    transport: tcp
+    username: {{ otel_postgres_user }}
+    password: {{ otel_postgres_password | to_json }}
+    databases: [{{ pg_db | default('cot') }}]
+    collection_interval: {{ otel_interval }}
+    tls:
+      insecure_skip_verify: true
+{% endif %}
+
+processors:
+  memory_limiter:
+    check_interval: 5s
+    limit_mib: 256
+  resource:
+    attributes:
+      - {key: host.name, value: "{{ inventory_hostname }}", action: upsert}
+      - {key: service.name, value: "{{ otel_role }}", action: upsert}
+      - {key: deployment.environment, value: "{{ name_prefix | default('tak') }}", action: upsert}
+  batch: {}
+
+exporters:
+  # Plain gRPC on the cluster's network; SigNoz's firewall takes it from the cluster's VMs only.
+  otlp_grpc:
+    endpoint: {{ otel_endpoint }}
+    tls:
+      insecure: true
+
+service:
+  telemetry:
+    logs:
+      level: warn
+  pipelines:
+    metrics:
+      receivers: {{ metrics_in | to_json }}
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp_grpc]
+    logs:
+      receivers: {{ logs_in | to_json }}
+      processors: [memory_limiter, resource, batch]
+      exporters: [otlp_grpc]

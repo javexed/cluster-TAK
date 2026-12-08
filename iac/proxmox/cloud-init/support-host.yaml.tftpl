@@ -1,0 +1,29 @@
+#cloud-config
+# A cluster support VM: the management VM (infra-TAK console, cluster operations runner,
+# Nuthatch) or the SigNoz VM. No TAK, no database. Ansible installs what runs on it.
+hostname: ${hostname}
+preserve_hostname: false
+
+users:
+  - name: ${username}
+    groups: [ sudo ]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${ssh_key}
+
+package_update: true
+write_files:
+  # Proxmox derives the cloud-init instance-id from the snippet's content, so any edit to
+  # this template made the VM a "new instance" at its next reboot: new SSH host keys and
+  # every file here written again. Trust the instance cloud-init already has instead.
+  - path: /etc/cloud/cloud.cfg.d/99-keep-instance.cfg
+    permissions: '0644'
+    content: |
+      manual_cache_clean: true
+
+packages:
+  - qemu-guest-agent
+
+runcmd:
+  - [ systemctl, enable, --now, qemu-guest-agent ]

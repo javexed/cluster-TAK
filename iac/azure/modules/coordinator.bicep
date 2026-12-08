@@ -1,7 +1,9 @@
-// The cluster coordinator: control plane only.
+// The cluster coordinator, which is the cluster's management VM: control plane only.
 //
-// No public IP, no client-facing ports, not in the load balancer's backend pool, no
-// Docker and no TAK. It exists so the three client-facing hosts hold no credentials
+// No public IP, no client-facing ports, not in the load balancer's backend pool, no TAK
+// (infra-TAK's installer adds Docker; nothing runs in it). Ansible puts the infra-TAK console with its Cluster operations page,
+// the operations runner and Nuthatch on it (ansible/cluster-ops.yml, the monitoring role);
+// from the management network only. It exists so the three client-facing hosts hold no credentials
 // for one another - compromise of a TAK host yields nothing with which to reach its
 // peers. It also executes restart-on-heal, which cannot safely be delegated to the
 // node that was segmented.
@@ -15,7 +17,7 @@ param privateIp string
 
 param zone string = '1'
 
-@description('Control plane only - it runs Ansible and SSH, not TAK.')
+@description('Control plane only - Ansible, the infra-TAK console, the operations runner and Nuthatch; not TAK.')
 param vmSize string = 'Standard_D2s_v5'
 
 param adminUsername string = 'takadmin'
