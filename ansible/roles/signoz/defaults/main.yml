@@ -17,7 +17,7 @@ signoz_dir: /opt/signoz
 
 # The first account is SigNoz's admin; the role makes it, so nobody else can by opening the
 # page first. Its password is signoz_admin_password in the vault.
-signoz_admin_email: "admin@{{ tak_domain | default('signoz.local') }}"
+signoz_admin_email: "admin@{{ tak_service_fqdn | default('signoz.local') }}"
 signoz_admin_name: admin
 signoz_org_name: "{{ name_prefix | default('TAK') }}"
 
