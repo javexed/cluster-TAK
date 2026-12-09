@@ -80,7 +80,9 @@ With `web_cert_mode` `internal` (the management console's own CA) or `custom` on
 your network knows, `workstation.yml` sets up the computer you run Ansible from and browse
 on. It puts the console's names in `/etc/hosts`: each page goes to the management VM, and the
 cluster's name to the load balancers. With `internal` it also adds the console's root CA to the
-system trust store, so browsers trust the pages.
+system trust store, so browsers trust the pages, and to each Firefox profile it finds (normal,
+snap or flatpak): Firefox keeps its own certificates and does not read the system's. That part
+needs `certutil` (package `nss`, or `libnss3-tools` on Debian/Ubuntu); restart Firefox after.
 
 ```bash
 ansible-playbook workstation.yml --ask-vault-pass -K                              # add
