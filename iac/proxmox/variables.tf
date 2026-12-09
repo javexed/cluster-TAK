@@ -211,6 +211,16 @@ variable "lb_os_disk_gb" {
   default = 16
 }
 
+variable "tak_lb_vip" {
+  description = <<-EOT
+    The cluster's address, which devices connect to: keepalived keeps it on one load balancer.
+    Set it exactly when lb_ips is set; it must not be one of them. Goes into the inventory as
+    tak_lb_vip; this does not create anything.
+  EOT
+  type        = string
+  default     = ""
+}
+
 variable "tak_vm_id" {
   description = <<-EOT
     Proxmox VM ID for the TAK host, or null to let the provider pick. Set it when the

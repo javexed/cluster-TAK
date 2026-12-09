@@ -7,6 +7,9 @@
 #   ./provision.sh takserver       # stage 3: TAK Server against the managed database
 #   ./provision.sh guarddog        # stage 4: Guard Dog
 #   ./provision.sh all             # site.yml end to end
+#
+# A cluster (cluster_mode) has more stages: lab_dns, cluster (the members joined, the load
+# balancers, cluster operations on the management VM) and monitoring. `all` builds it whole.
 #   ./provision.sh secrets         # create or edit the vault file
 #
 #   --on-host     run Ansible ON the TAK host (the default when there is none here)
@@ -39,10 +42,10 @@ STAGE=""
 WHERE=""
 for arg in "$@"; do
   case "$arg" in
-    preflight|database|infratak|takserver|guarddog|all|secrets) STAGE="$arg" ;;
+    preflight|database|infratak|takserver|guarddog|lab_dns|cluster|monitoring|all|secrets) STAGE="$arg" ;;
     --on-host)   WHERE="host" ;;
     --from-here) WHERE="here" ;;
-    -h|--help) sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) bad "Unknown argument: $arg"; exit 2 ;;
   esac
 done
@@ -62,6 +65,12 @@ PLATFORM="$(sed -n 's/^platform:[[:space:]]*\([a-z]*\).*/\1/p' "$SITE")"
 
 if [[ -z "$WHERE" ]]; then
   if command -v ansible-playbook >/dev/null 2>&1; then WHERE="here"; else WHERE="host"; fi
+fi
+CLUSTER="$(sed -nE 's/^cluster_mode:[[:space:]]*(true|false).*/\1/p' "$SITE")"
+if [[ "$WHERE" == "host" && "$CLUSTER" == true ]]; then
+  bad "--on-host is for a single host: a cluster's Ansible configures many VMs."
+  note "Run this from WSL, Linux or macOS, with ansible-core installed."
+  exit 1
 fi
 if [[ "$WHERE" == "host" && "$PLATFORM" == "proxmox" ]]; then
   bad "--on-host is Azure only: the Proxmox build has a database VM to configure too."
@@ -137,6 +146,12 @@ STAGES=(preflight infratak takserver guarddog)
 if grep -qE '^local_database:[[:space:]]*(true|yes)' "$SITE"; then
   STAGES=(preflight database infratak takserver guarddog)
 fi
+# A cluster: TAK on every member first, then the members joined into one; Guard Dog after
+# that, since it watches the cluster.
+if [[ "$CLUSTER" == true ]]; then
+  STAGES=(preflight infratak takserver lab_dns cluster guarddog monitoring)
+  [[ "$PLATFORM" == "proxmox" ]] && STAGES=(database "${STAGES[@]}")
+fi
 stage_label() {
   case "$1" in
     database)  echo "database  - PostgreSQL on the database VM, or on the TAK host with local_database" ;;
@@ -144,6 +159,9 @@ stage_label() {
     infratak)  echo "infratak  - install infra-TAK and its console" ;;
     takserver) echo "takserver - TAK Server against the database, then verify the schema" ;;
     guarddog)  echo "guarddog  - monitoring and alerting" ;;
+    lab_dns)   echo "lab_dns   - the management VM answers for the private names (lab_dns)" ;;
+    cluster)   echo "cluster   - join the members, the load balancers, cluster operations" ;;
+    monitoring) echo "monitoring - Nuthatch, and Grafana with every VM's collector" ;;
     all)       echo "all       - every stage in order" ;;
     secrets)   echo "secrets   - create or edit the vault file" ;;
   esac
@@ -254,6 +272,12 @@ if run_ansible "$ARGS"; then
   # An if, not `[[ ]] && note`: as the last command run, a false test would become the
   # script's exit status and report a successful `all` run as a failure.
   if [[ "$STAGE" != "all" ]]; then note "Next: ./provision.sh"; fi
+  # The names a cluster's pages use, private ones especially, and the console's own CA on
+  # the computer you browse from. Not run from here: it changes this computer, with sudo.
+  if [[ "$STAGE" == "all" && "$CLUSTER" == true ]] && grep -qE '^web_cert_mode:[[:space:]]*(internal|custom)' "$SITE"; then
+    note "Then, for this computer's browser: cd ansible && ansible-playbook workstation.yml --ask-vault-pass -K"
+    note "  (the cluster's names in /etc/hosts and the console's CA; ansible/README.md)"
+  fi
   exit 0
 else
   printf "# Answers from the last ./provision.sh run. Delete to start clean.\nDNS_READY='%s'\nLAST_DONE='%s'\n" \

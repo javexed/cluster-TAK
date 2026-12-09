@@ -214,6 +214,15 @@ set_site_var() {
   good "ansible/inventory/group_vars/all/90-site.yml: $k: $v"
 }
 
+# unset_site_var KEY - comment a key out of 90-site.yml, so 10-defaults.yml's value applies again.
+unset_site_var() {
+  local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  local k="$1" f="$root/ansible/inventory/group_vars/all/90-site.yml"
+  [[ -f "$f" ]] && grep -qE "^$k:" "$f" || return 0
+  sed -i -E "s/^$k:/# $k:/" "$f"
+  good "ansible/inventory/group_vars/all/90-site.yml: $k back to the default"
+}
+
 # site_var KEY - the value of a top-level key in 90-site.yml, or nothing.
 site_var() {
   local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -339,6 +348,50 @@ ask_lab_dns() {
   note "The VMs look these names up too (Authentik, for one, checks its own). Your computers"
   note "can use workstation.yml (ansible/README.md) instead of DNS."
   ask_yn LAB_DNS "Your DNS has no records for $WEB_DOMAIN: the management VM answers for it?" "${LAB_DNS:-no}"
+}
+
+# ask_infratak_source
+#
+# Where a cluster's infra-TAK comes from. A cluster needs one with cluster support: Guard Dog
+# watching the cluster on every member, and the Cluster operations page on the management VM.
+# The release 10-defaults.yml pins has neither yet, so this asks for a repository and a branch
+# or tag, and checks them now with a shallow clone rather than halfway through the build.
+# Sets INFRATAK_REPO, INFRATAK_REF and INFRATAK_VERSION_STR for the caller to save and to
+# write with
+#   set_site_var infratak_repo "\"$INFRATAK_REPO\""   (and infratak_version, infratak_version_str)
+# A single server keeps the pinned release: the caller does not ask, and unsets the three.
+ask_infratak_source() {
+  local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  local defaults="$root/ansible/inventory/group_vars/all/10-defaults.yml" tmp version keep
+  local pinned_repo pinned_ref
+  pinned_repo="$(sed -nE 's/^infratak_repo:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
+  pinned_ref="$(sed -nE 's/^infratak_version:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
+  note "A cluster needs infra-TAK with cluster support: Guard Dog watching the cluster on every"
+  note "member, and the Cluster operations page. The pinned release ($pinned_ref) has neither"
+  note "yet: give a repository and branch or tag that does."
+  while true; do
+    ask INFRATAK_REPO "infra-TAK repository (git URL)" "${INFRATAK_REPO:-$pinned_repo}"
+    ask INFRATAK_REF "Branch or tag" "${INFRATAK_REF:-$pinned_ref}"
+    tmp="$(mktemp -d)"
+    if ! git clone --quiet --depth 1 --branch "$INFRATAK_REF" -- "$INFRATAK_REPO" "$tmp/infra-TAK" 2>/dev/null; then
+      rm -rf -- "$tmp"
+      bad "Could not clone $INFRATAK_REF from $INFRATAK_REPO."
+      keep=no
+      ask_yn keep "Use it anyway, unchecked? (Ansible checks it on the hosts.)" no
+      [[ "$keep" == yes ]] || continue
+      ask INFRATAK_VERSION_STR "Its version, as app.py's VERSION says (such as 10.4.13-alpha)" "${INFRATAK_VERSION_STR:-}"
+      return 0
+    fi
+    version="$(sed -nE 's/^VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$tmp/infra-TAK/app.py" | head -1)"
+    if [[ -f "$tmp/infra-TAK/scripts/guarddog/tak-cluster-watch.sh" && -f "$tmp/infra-TAK/cluster_ops.py" ]]; then
+      rm -rf -- "$tmp"
+      INFRATAK_VERSION_STR="$version"
+      good "infra-TAK ${version:-of unknown version}, with cluster support."
+      return 0
+    fi
+    rm -rf -- "$tmp"
+    bad "infra-TAK ${version:-of unknown version} at $INFRATAK_REF has no cluster support."
+  done
 }
 
 # ask_console_access DEFAULT_CIDR

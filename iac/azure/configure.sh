@@ -773,8 +773,11 @@ if [[ "$CLUSTER_MODE" == true ]]; then
   ask_console_access "10.0.0.0/8"
   note ""
   ask_server_cert_signer
+  note ""
+  ask_infratak_source
 else
   SERVER_CERT_SIGNER=""
+  INFRATAK_REPO=""; INFRATAK_REF=""; INFRATAK_VERSION_STR=""
 fi
 
 say "7. Host"
@@ -963,6 +966,9 @@ DOCKER_POOL='$DOCKER_POOL'
 EGRESS_CHOICE='${EGRESS_CHOICE:-}'
 ONPREM_NEXTHOP='${ONPREM_NEXTHOP:-}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
+INFRATAK_REPO='${INFRATAK_REPO:-}'
+INFRATAK_REF='${INFRATAK_REF:-}'
+INFRATAK_VERSION_STR='${INFRATAK_VERSION_STR:-}'
 SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
 STATEEOF
 chmod 600 "$STATE"
@@ -1090,6 +1096,17 @@ chmod 600 "$STATE"
 } > "$OUT"
 
 say "Wrote $OUT"
+# The Bicep's clusterMode and Ansible's cluster_mode must agree, and the name devices use is
+# the certificate's.
+set_site_var cluster_mode "$CLUSTER_MODE"
+set_site_var tak_service_fqdn "\"$FQDN\""
+if [[ "$CLUSTER_MODE" == true ]]; then
+  set_site_var infratak_repo "\"$INFRATAK_REPO\""
+  set_site_var infratak_version "\"$INFRATAK_REF\""
+  set_site_var infratak_version_str "\"$INFRATAK_VERSION_STR\""
+else
+  unset_site_var infratak_repo; unset_site_var infratak_version; unset_site_var infratak_version_str
+fi
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 [[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
 # Whatever preflight found: a standalone binary, or az's own managed copy.

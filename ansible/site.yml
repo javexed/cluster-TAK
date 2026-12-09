@@ -22,9 +22,10 @@
   roles:
     - os_updates
 
-# Every cluster build has a management VM (Proxmox: mgmt_ip; Azure: the coordinator): the
-# console, the runner and Nuthatch run there, and the agents connect to it.
-- name: A cluster has its management VM
+# Checks before any VM is touched. Every cluster build has a management VM (Proxmox: mgmt_ip;
+# Azure: the coordinator): the console, the runner and Nuthatch run there, and the agents connect
+# to it. And every secret the build reads is in the vault.
+- name: Before anything is built
   hosts: localhost
   connection: local
   tags: [always]
@@ -38,6 +39,30 @@
           the coordinator (enableCoordinator) on Azure. Re-run inventory-from-outputs.sh.
         quiet: true
       when: hostvars[groups['all'][0]].cluster_mode | default(false) | bool
+
+    # Before any VM is touched, rather than one role at a time halfway through the build.
+    # Names only: no value is printed.
+    - name: Every secret this build reads is in the vault
+      ansible.builtin.assert:
+        that: missing | length == 0
+        fail_msg: >-
+          Not set in group_vars/all/99-vault.yml (empty or change-me): {{ missing | join(', ') }}.
+          Add them with ansible-vault edit; ./provision.sh secrets creates a new vault with all of them.
+        quiet: true
+      vars:
+        v: "{{ hostvars[groups['all'][0]] }}"
+        needed: >-
+          {{ ['console_admin_password', 'pg_admin_password', 'pg_app_password']
+             + (['pg_replication_password', 'pg_rewind_password', 'patroni_restapi_password']
+                if v.pg_ha | default('none') == 'patroni' else [])
+             + (['nuthatch_admin_password']
+                if v.cluster_mode | bool and v.cluster_monitoring | default(true) | bool
+                   and groups['management'] | default([]) else [])
+             + (['grafana_admin_password'] if v.observability_enabled | bool else [])
+             + (['otel_postgres_password']
+                if v.observability_enabled | bool and groups['tak_db'] | default([]) else []) }}
+        missing: >-
+          {% set m = [] %}{% for k in needed %}{% if v[k] | default('') in ['', 'change-me'] %}{% set _ = m.append(k) %}{% endif %}{% endfor %}{{ m }}
 
 # pg_ha: patroni only. etcd on the database VMs and the witness at once - a member
 # starting a new etcd cluster waits for the others - before PostgreSQL and Patroni.

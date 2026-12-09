@@ -3,14 +3,15 @@
 Infrastructure and configuration for a TAK estate on Azure or Proxmox, built on
 [infra-TAK](https://github.com/takwerx/infra-TAK) (AGPL-3.0-or-later, takwerx).
 
-**Current direction, as of 2026-11-25: the basic single-box build.** One VM, stock
-infra-TAK, TAK Server 5.8 native against Azure Database for PostgreSQL Flexible Server
-18, Guard Dog on, console update buttons usable. **HA is deferred, not cancelled** — the
-cluster parameter set (`main.cluster.example.bicepparam`) and the dormant playbooks
-(`hosts.cluster.yml`, `verify.cluster.yml`) sit beside the live ones.
-[docs/backlog.md](docs/backlog.md) says what finishing it would take, including the
-**multi-host testing** that has to come first: whether an Ignite grid forms and stays
-formed across hosts is the premise every multi-host design rests on.
+**Two builds.** The single box: one VM, stock infra-TAK, TAK Server 5.8 native against an
+external PostgreSQL 18 (Azure Database for PostgreSQL Flexible Server, or a database VM on
+Proxmox), Guard Dog on, console update buttons usable. And a **TAK cluster**: several members
+behind two load balancers, a management VM with the console's Cluster operations, and on
+Proxmox a Patroni database and an observability VM. On Proxmox the scripts build the cluster
+end to end (`iac/proxmox/README.md`, "Building a cluster"); its parts are lab-tested (design and
+results in `docs/cluster-ops-design.md`). It needs infra-TAK with cluster support, which
+`configure.sh` asks for. The Azure cluster (`main.cluster.example.bicepparam`) is written but
+has not been built.
 
 ## Layout
 

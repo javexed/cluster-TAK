@@ -1,6 +1,8 @@
 # Proxmox
 
-Two VMs: the TAK host and a PostgreSQL server.
+Two VMs: the TAK host and a PostgreSQL server. Or a TAK cluster: several TAK hosts, two load
+balancers, a management VM and optionally an observability VM, with one database VM or a
+Patroni cluster (see [Building a cluster](#building-a-cluster)).
 
 The database is a separate VM rather than infra-TAK's bundled `takserver_db` container,
 so this build installs TAK Server **exactly the way the Azure one does** — native `.deb`
@@ -79,9 +81,41 @@ server is not authenticated, so a man in the middle on that segment is not detec
 It is fine for a lab. If this ever carries live traffic, put an enterprise PKI certificate on
 the database VM and move the client to `verify-full`.
 
+## Building a cluster
+
+From an empty Proxmox, with the TAK Server `.deb` in `ansible/files/`:
+
+```bash
+./configure.sh proxmox         # answer "a cluster" at 2b; writes terraform.tfvars and 90-site.yml
+cd iac/proxmox && tofu init && tofu plan    # read the plan
+tofu apply
+cd ../..
+./provision.sh secrets         # the vault, every password generated
+./provision.sh all             # the inventory from tofu, then site.yml: the whole cluster
+```
+
+`configure.sh` asks for the cluster at **2b. TAK** (one TAK host, or a cluster):
+
+- **the name devices use** (`tak_service_fqdn`; also on every member's server certificate);
+- **how many TAK hosts** (three is the tested size), each one's address, VM ID and node
+  (`tak_secondary_*`);
+- **the two load balancers** (`lb_*`) and **the cluster's address** they share
+  (`tak_lb_vip`), which devices connect to;
+- **where infra-TAK comes from** (`infratak_repo`, `infratak_version`,
+  `infratak_version_str`). A cluster needs infra-TAK with cluster support - Guard Dog watching
+  the cluster on every member, and the Cluster operations page - which the pinned release does
+  not have yet. The answer is checked there and then with a shallow clone, and the infra-TAK
+  role refuses a cluster on a clone without it. A single server keeps the pinned release.
+
+`site.yml` checks the vault before it touches a VM and names every secret it would need and
+cannot find. `provision.sh` can also run a cluster's stages one at a time (`database`,
+`preflight`, `infratak`, `takserver`, `lab_dns`, `cluster`, `guarddog`, `monitoring`). After
+`all`, `ansible/workstation.yml` puts the cluster's private names and the console's CA on the
+computer you browse from (`ansible/README.md`).
+
 ## A cluster's management VM and observability VM
 
-With `cluster_mode` on, `./configure.sh` also asks for:
+For a cluster, `./configure.sh` also asks for:
 
 - **the management VM** (`mgmt_ip`, `<prefix>-mgmt`; always) - the infra-TAK console with its
   Cluster operations page, the runner that carries the operations out, and Nuthatch;
@@ -150,7 +184,8 @@ TAK connects to `pg_address`, a floating address that `vip-manager` (`vip-manage
 from the PostgreSQL apt repository) keeps on whichever member holds Patroni's leader key
 in etcd (`patroni_vip_manager: true`, which configure.sh sets). With something else
 routing that address to the leader - HAProxy checking each member's `:8008/primary` -
-leave it false and put those hosts in `postgres_extra_allowed_hosts`.
+leave it false. The load balancers (`tak_lb`) are let in to PostgreSQL and Patroni's API
+by themselves; anything else routing to the leader goes in `postgres_extra_allowed_hosts`.
 
 Measured in the lab (TAK on three hosts; three database VMs, and two plus a witness): a
 planned `patronictl switchover` stops writes for about 2 seconds through vip-manager and

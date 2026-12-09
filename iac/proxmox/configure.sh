@@ -206,11 +206,83 @@ else
   WITNESS_IP=""; WITNESS_VMID=""; WITNESS_NODE=""; PG_VIP=""
 fi
 
-# A cluster (cluster_mode in 90-site.yml) has a management VM of its own, and may have a
-# observability VM. Single and two server builds have neither, and are not asked.
+cluster_help() {
+  note "one TAK host - TAK Server on one VM. A restart or a failed VM stops TAK until it is"
+  note "               back. infra-TAK's own build."
+  note "a cluster    - TAK Server on several VMs that share the work and the clients, with two"
+  note "               load balancers in front holding one address for devices. A member can"
+  note "               fail or be patched while the others serve. Adds a management VM (the"
+  note "               infra-TAK console with Cluster operations, and Nuthatch) and optionally"
+  note "               an observability VM (Grafana)."
+}
+CL_ONE="one TAK host"
+CL_MANY="a cluster - several TAK hosts behind two load balancers"
+TAK_SEC_IPS=(${TAK_SEC_IPS:-}); TAK_SEC_VMIDS=(${TAK_SEC_VMIDS:-}); TAK_SEC_NODES=(${TAK_SEC_NODES:-})
+LB_IPS=(${LB_IPS:-}); LB_VMIDS=(${LB_VMIDS:-}); LB_NODES=(${LB_NODES:-})
+say "2b. TAK"
+TAK_NAME="${TAK_NAME:-$(site_var tak_service_fqdn | tr -d '"')}"
+while true; do
+  ask TAK_NAME "Name devices use for TAK (on its server certificate)" "$TAK_NAME"
+  TAK_NAME="${TAK_NAME,,}"
+  [[ "$TAK_NAME" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] && break
+  note "A DNS name, such as tak.example.com."
+done
+if [[ "$DB_MODE" == two_server ]]; then
+  note "Two server is one TAK host: infra-TAK's two server mode has no cluster."
+  CLUSTER=no
+else
+  [[ "${CLUSTER:-$( [[ "$(site_var cluster_mode)" == true ]] && echo yes || echo no )}" == yes ]] \
+    && CLUSTER_CHOICE="$CL_MANY" || CLUSTER_CHOICE="$CL_ONE"
+  ask_explained CLUSTER_CHOICE "One TAK host, or a cluster?" cluster_help "$CL_ONE" "$CL_MANY"
+  [[ "$CLUSTER_CHOICE" == "$CL_MANY" ]] && CLUSTER=yes || CLUSTER=no
+fi
+if [[ "$CLUSTER" == yes ]]; then
+  note "Three members is the tested size: a member can fail and two still serve."
+  ask TAK_COUNT "How many TAK hosts, in all?" "${TAK_COUNT:-3}"
+  while [[ ! "$TAK_COUNT" =~ ^[0-9]+$ ]] || (( TAK_COUNT < 2 || TAK_COUNT > 9 )); do
+    note "Between 2 and 9."; ask TAK_COUNT "How many TAK hosts, in all?" "3"
+  done
+  note "The first TAK host is the one above ($TAK_IP)."
+  # ask_vm_list ARRAY_PREFIX "what" FIRST LAST: <ARRAY_PREFIX>_IPS, _VMIDS ("-" for blank) and
+  # _NODES for VMs FIRST..LAST, offering what a previous run saved.
+  ask_vm_list() {
+    local p="$1" what="$2" first="$3" last="$4" i k ip vmid node
+    local -n ips="${p}_IPS" ids="${p}_VMIDS" nodes="${p}_NODES"
+    for (( i = first; i <= last; i++ )); do
+      k=$(( i - first ))
+      ip=""; vmid=""; node=""
+      [[ "${ids[$k]:-}" == - ]] && ids[$k]=""
+      ask ip "Address for $what $i" "${ips[$k]:-}"
+      while ! valid_ip "$ip"; do note "Not an IPv4 address."; ask ip "Address for $what $i" ""; done
+      ask vmid "VM ID for $what $i (blank: Proxmox picks)" "${ids[$k]:-}"
+      while [[ -n "$vmid" && ! "$vmid" =~ ^[0-9]+$ ]]; do note "A number, or blank."; ask vmid "VM ID for $what $i (blank: Proxmox picks)" ""; done
+      ask node "Proxmox node for $what $i" "${nodes[$k]:-$PVE_NODE}"
+      ips[$k]="$ip"; ids[$k]="${vmid:--}"; nodes[$k]="$node"
+    done
+    ips=("${ips[@]:0:last-first+1}"); ids=("${ids[@]:0:last-first+1}"); nodes=("${nodes[@]:0:last-first+1}")
+  }
+  ask_vm_list TAK_SEC "TAK host" 2 "$TAK_COUNT"
+  note ""
+  note "Two load balancers (HAProxy) send devices to the members that are healthy, and share"
+  note "the cluster's address between them (keepalived): one fails, the other takes it."
+  ask_vm_list LB "load balancer" 1 2
+  ask TAK_VIP "The cluster's address, which devices connect to (not one of the VMs')" "${TAK_VIP:-}"
+  while ! valid_ip "$TAK_VIP" || [[ " $TAK_IP ${TAK_SEC_IPS[*]} ${LB_IPS[*]} " == *" $TAK_VIP "* ]]; do
+    note "An unused IPv4 address."; ask TAK_VIP "The cluster's address" ""
+  done
+  note ""
+  ask_infratak_source
+else
+  TAK_COUNT=1; TAK_SEC_IPS=(); TAK_SEC_VMIDS=(); TAK_SEC_NODES=()
+  LB_IPS=(); LB_VMIDS=(); LB_NODES=(); TAK_VIP=""
+  INFRATAK_REPO=""; INFRATAK_REF=""; INFRATAK_VERSION_STR=""
+fi
+
+# A cluster has a management VM of its own, and may have an observability VM. Single and two
+# server builds have neither, and are not asked.
 CONSOLE_ALLOW_YAML=""
-if [[ "$(site_var cluster_mode)" == true ]]; then
-  say "2b. Cluster management and monitoring"
+if [[ "$CLUSTER" == yes ]]; then
+  say "2c. Cluster management and monitoring"
   note "The management VM runs infra-TAK's console with its Cluster operations page, the"
   note "runner that carries the operations out, and Nuthatch (is every VM and service up)."
   ask_vm MGMT "the management VM"
@@ -325,6 +397,19 @@ OBSERVABILITY='$OBSERVABILITY'
 OBSERVABILITY_IP='$OBSERVABILITY_IP'
 OBSERVABILITY_VMID='$OBSERVABILITY_VMID'
 OBSERVABILITY_NODE='$OBSERVABILITY_NODE'
+TAK_NAME='$TAK_NAME'
+CLUSTER='$CLUSTER'
+TAK_COUNT='$TAK_COUNT'
+TAK_SEC_IPS='${TAK_SEC_IPS[*]}'
+TAK_SEC_VMIDS='${TAK_SEC_VMIDS[*]}'
+TAK_SEC_NODES='${TAK_SEC_NODES[*]}'
+LB_IPS='${LB_IPS[*]}'
+LB_VMIDS='${LB_VMIDS[*]}'
+LB_NODES='${LB_NODES[*]}'
+TAK_VIP='$TAK_VIP'
+INFRATAK_REPO='${INFRATAK_REPO:-}'
+INFRATAK_REF='${INFRATAK_REF:-}'
+INFRATAK_VERSION_STR='${INFRATAK_VERSION_STR:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -337,23 +422,36 @@ insecure="false"
 tak_vmid_line="tak_vm_id = ${TAK_VMID:-null}"
 pg_vmid_line="pg_vm_id  = ${PG_VMID:-null}"
 
-# Patroni: the other database VMs, the witness and the floating address. VM IDs are
-# written only when every one was given ("-" marks a blank).
+# q: a list of strings as HCL; ids: a list of VM IDs as HCL, or nothing when any was left blank.
+q() { local o="" x; for x in "$@"; do o="${o:+$o, }\"$x\""; done; printf '[%s]' "$o"; }
+ids() { [[ " $* " == *" - "* ]] || { local IFS=,; printf '[%s]' "$*" | sed 's/,/, /g'; }; }
+
+# Patroni: the other database VMs, the witness and the floating address.
 ha_block=""
 if [[ "$PG_HA" == patroni ]]; then
-  q() { local o="" x; for x in "$@"; do o="${o:+$o, }\"$x\""; done; printf '[%s]' "$o"; }
   ha_block=$'\n# Patroni HA: the other database VMs, and the address vip-manager keeps on the leader.\n'
   ha_block+="pg_replica_ips   = $(q "${PG_REPLICA_IPS[@]}")"$'\n'
   ha_block+="pg_replica_nodes = $(q "${PG_REPLICA_NODES[@]}")"$'\n'
-  if [[ " ${PG_REPLICA_VMIDS[*]} " != *" - "* ]]; then
-    ha_block+="pg_replica_vm_ids = [$(IFS=,; echo "${PG_REPLICA_VMIDS[*]}" | sed 's/,/, /g')]"$'\n'
-  fi
+  [[ -n "$(ids "${PG_REPLICA_VMIDS[@]}")" ]] && ha_block+="pg_replica_vm_ids = $(ids "${PG_REPLICA_VMIDS[@]}")"$'\n'
   ha_block+="pg_address       = \"$PG_VIP\""$'\n'
   if [[ -n "$WITNESS_IP" ]]; then
     ha_block+="pg_witness_ip    = \"$WITNESS_IP\""$'\n'
     ha_block+="pg_witness_node  = \"$WITNESS_NODE\""$'\n'
     ha_block+="pg_witness_vm_id = ${WITNESS_VMID:-null}"$'\n'
   fi
+fi
+
+# A cluster's other TAK hosts and its load balancers.
+cluster_block=""
+if [[ "$CLUSTER" == yes ]]; then
+  cluster_block=$'\n# The cluster: the other TAK hosts, and the load balancers with the address they share.\n'
+  cluster_block+="tak_secondary_ips   = $(q "${TAK_SEC_IPS[@]}")"$'\n'
+  cluster_block+="tak_secondary_nodes = $(q "${TAK_SEC_NODES[@]}")"$'\n'
+  [[ -n "$(ids "${TAK_SEC_VMIDS[@]}")" ]] && cluster_block+="tak_secondary_vm_ids = $(ids "${TAK_SEC_VMIDS[@]}")"$'\n'
+  cluster_block+="lb_ips              = $(q "${LB_IPS[@]}")"$'\n'
+  cluster_block+="lb_nodes            = $(q "${LB_NODES[@]}")"$'\n'
+  [[ -n "$(ids "${LB_VMIDS[@]}")" ]] && cluster_block+="lb_vm_ids           = $(ids "${LB_VMIDS[@]}")"$'\n'
+  cluster_block+="tak_lb_vip          = \"$TAK_VIP\""$'\n'
 fi
 
 # A cluster's management VM and observability VM.
@@ -419,7 +517,7 @@ pg_data_disk_gb  = $PG_DATA
 # Docker's default is 172.17.0.0/12; anything on-prem inside it becomes unreachable
 # from the TAK host, silently.
 docker_pool_base = "$DOCKER_POOL"
-$ha_block$support_block
+$cluster_block$ha_block$support_block
 TFEOF
 
 say "Wrote $OUT"
@@ -435,6 +533,15 @@ else
   set_site_var infratak_block_ip_echo false
 fi
 set_site_var tak_db_mode "$DB_MODE"
+set_site_var tak_service_fqdn "\"$TAK_NAME\""
+set_site_var cluster_mode "$([[ "$CLUSTER" == yes ]] && echo true || echo false)"
+if [[ "$CLUSTER" == yes ]]; then
+  set_site_var infratak_repo "\"$INFRATAK_REPO\""
+  set_site_var infratak_version "\"$INFRATAK_REF\""
+  set_site_var infratak_version_str "\"$INFRATAK_VERSION_STR\""
+else
+  unset_site_var infratak_repo; unset_site_var infratak_version; unset_site_var infratak_version_str
+fi
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 [[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
 if [[ -n "${WEB_CERT_MODE:-}" ]]; then

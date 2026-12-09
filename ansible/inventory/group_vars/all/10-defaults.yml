@@ -279,8 +279,8 @@ checkd_workers_dir: /etc/checkd/workers
 checkd_engine_name: checkd               # the name in the engine's certificate
 checkd_http: 127.0.0.1:6559              # checkd's HTTP API (/metrics), for nuthatch
 
-# Hosts that reach the database besides the TAK hosts, such as the load balancers in front
-# of a Patroni cluster: HAProxy passes TCP through, so the connection arrives from them.
+# Hosts that reach the database besides the TAK hosts and the load balancers (tak_lb, which a
+# Patroni cluster lets in by itself: roles/postgres, postgres_lb_hosts).
 postgres_extra_allowed_hosts: []
 pg_db:   "cot"
 pg_app_user: "martiuser"

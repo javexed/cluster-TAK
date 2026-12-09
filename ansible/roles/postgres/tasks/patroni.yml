@@ -25,8 +25,8 @@
     port: "{{ patroni_restapi_port | string }}"
     proto: tcp
     src: "{{ item }}"
-  loop: "{{ postgres_extra_allowed_hosts
-            + (groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list) }}"
+  loop: "{{ (postgres_lb_hosts + postgres_extra_allowed_hosts
+            + (groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list)) | unique }}"
 
 # etcd itself is set up by etcd.yml, from its own play in site.yml, on the database
 # members and the witness together. Patroni needs it whole before it starts.
