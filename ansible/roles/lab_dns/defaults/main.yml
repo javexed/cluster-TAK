@@ -1,0 +1,25 @@
+---
+# lab_dns (group_vars; configure.sh asks): for a network whose DNS does not know web_domain and
+# the cluster's name, and should not have to. dnsmasq on the management VM answers for every name
+# under web_domain (the console's pages, Authentik, the monitoring) with the management VM, and
+# for the cluster's name with the load balancers' address; it passes every other name on to
+# lab_dns_upstream. Only lab_dns_clients ask it, and only for those names: the rest of the network
+# and every other lookup keep their own DNS. With lab_dns false the role takes all of it out.
+
+# The address the management VM's DNS gets from its network (DHCP): the gateway, usually.
+lab_dns_upstream: "{{ ansible_default_ipv4.gateway | default('') }}"
+
+# Who asks it: the management VM (Authentik's containers among them) and the observability VM
+# (Grafana's server, for a sign-in provider under web_domain).
+lab_dns_clients: "{{ groups['management'] | default([]) + groups['observability'] | default([]) }}"
+
+lab_dns_server: "{{ hostvars[groups['management'][0]].ansible_host }}"
+# The cluster's name: the load balancers' address, else the first TAK host.
+lab_dns_cluster_ip: >-
+  {{ hostvars[groups['tak_lb'][0]].tak_lb_vip if groups['tak_lb'] | default([]) | length > 0
+     else hostvars[groups['tak_hosts'][0]].ansible_host }}
+# Docker's networks on the management VM: Authentik's containers ask from there.
+lab_dns_docker_networks: [172.16.0.0/12]
+
+lab_dns_conf: /etc/dnsmasq.d/infratak-lab-dns.conf
+lab_dns_resolved_conf: /etc/systemd/resolved.conf.d/infratak-lab-dns.conf

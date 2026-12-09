@@ -85,6 +85,16 @@
     - role: observability
       when: observability_enabled | bool
 
+# The lab's names from the management VM, for the VMs that need them (lab_dns). Also takes them
+# out again when lab_dns is off and they were there.
+- name: Lab DNS
+  hosts: management:observability
+  tags: [lab_dns]
+  gather_facts: true
+  roles:
+    - role: lab_dns
+      when: cluster_mode | bool
+
 # Every cluster VM's telemetry to the observability VM.
 - name: OpenTelemetry collectors
   hosts: all

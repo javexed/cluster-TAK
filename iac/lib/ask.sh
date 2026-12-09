@@ -297,7 +297,7 @@ ask_web_cert() {
     "$w_lab") WEB_CERT_MODE=internal ;;
     "$w_own") WEB_CERT_MODE=custom ;;
     "$w_le")  WEB_CERT_MODE=fqdn ;;
-    *)        WEB_CERT_MODE=self-signed; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; return ;;
+    *)        WEB_CERT_MODE=self-signed; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; LAB_DNS=no; return ;;
   esac
   note "The console's pages are named under a base domain: infratak.<base domain> and the like."
   while true; do
@@ -306,6 +306,7 @@ ask_web_cert() {
     [[ "$WEB_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] && break
     note "A domain name, such as tak.example.com or lab.home.arpa."
   done
+  ask_lab_dns
   if [[ "$WEB_CERT_MODE" != custom ]]; then
     WEB_CERT_FILE=""; WEB_KEY_FILE=""
     return
@@ -323,6 +324,21 @@ ask_web_cert() {
     fi
     note "Not the key of that certificate: $WEB_KEY_FILE"
   done
+}
+
+# ask_lab_dns
+#
+# Whether the network's DNS knows the names under WEB_DOMAIN and the cluster's name. If not, the
+# management VM answers for them, to itself and the observability VM only (roles/lab_dns). Let's
+# Encrypt needs them in public DNS. Sets LAB_DNS (yes or no).
+ask_lab_dns() {
+  if [[ "$WEB_CERT_MODE" == fqdn ]]; then
+    LAB_DNS=no
+    return
+  fi
+  note "The VMs look these names up too (Authentik, for one, checks its own). Your computers"
+  note "can use workstation.yml (ansible/README.md) instead of DNS."
+  ask_yn LAB_DNS "Your DNS has no records for $WEB_DOMAIN: the management VM answers for it?" "${LAB_DNS:-no}"
 }
 
 # ask_console_access DEFAULT_CIDR

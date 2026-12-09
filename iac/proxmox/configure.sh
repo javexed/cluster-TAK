@@ -232,7 +232,7 @@ if [[ "$(site_var cluster_mode)" == true ]]; then
 else
   MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
   SERVER_CERT_SIGNER=""
-  WEB_CERT_MODE=""; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""
+  WEB_CERT_MODE=""; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; LAB_DNS=""
 fi
 
 say "3. Access"
@@ -317,6 +317,7 @@ WEB_CERT_MODE='${WEB_CERT_MODE:-}'
 WEB_DOMAIN='${WEB_DOMAIN:-}'
 WEB_CERT_FILE='${WEB_CERT_FILE:-}'
 WEB_KEY_FILE='${WEB_KEY_FILE:-}'
+LAB_DNS='${LAB_DNS:-}'
 MGMT_IP='$MGMT_IP'
 MGMT_VMID='$MGMT_VMID'
 MGMT_NODE='$MGMT_NODE'
@@ -441,6 +442,7 @@ if [[ -n "${WEB_CERT_MODE:-}" ]]; then
   set_site_var web_domain "\"${WEB_DOMAIN:-}\""
   set_site_var web_cert_file "\"${WEB_CERT_FILE:-}\""
   set_site_var web_key_file "\"${WEB_KEY_FILE:-}\""
+  set_site_var lab_dns "$([[ "${LAB_DNS:-}" == yes ]] && echo true || echo false)"
 fi
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then

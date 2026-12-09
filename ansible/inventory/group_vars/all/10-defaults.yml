@@ -184,6 +184,10 @@ monitoring_behind_caddy: >-
      and web_domain | length > 0 }}
 nuthatch_site: "nuthatch.{{ web_domain }}"
 grafana_site: "grafana.{{ web_domain }}"
+# The names under web_domain and the cluster's name from a DNS server on the management VM, for
+# the management and observability VMs only, when your network's DNS does not know them and
+# should not have to (a lab). roles/lab_dns; configure.sh asks. Off: your DNS has them.
+lab_dns: false
 
 # Fail the drift check this far ahead of expiry. Set it to whatever your certificate
 # issuing process actually needs, not to a number that feels tidy.

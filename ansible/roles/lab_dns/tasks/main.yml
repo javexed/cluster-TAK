@@ -1,0 +1,17 @@
+---
+- name: A domain and a management VM to answer for it
+  ansible.builtin.assert:
+    that:
+      - web_domain | length > 0
+      - groups['management'] | default([]) | length > 0
+    fail_msg: lab_dns needs web_domain (web_cert_mode internal or custom) and a management VM.
+    quiet: true
+  when: lab_dns | bool
+
+- name: The server
+  ansible.builtin.include_tasks: server.yml
+  when: inventory_hostname in groups['management'] | default([])
+
+- name: A client
+  ansible.builtin.include_tasks: client.yml
+  when: inventory_hostname in lab_dns_clients

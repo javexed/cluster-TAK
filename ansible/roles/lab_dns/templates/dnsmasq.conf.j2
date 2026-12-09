@@ -1,0 +1,9 @@
+# Managed by infra-TAK-deploy (roles/lab_dns): the lab's names, on this address only.
+listen-address={{ ansible_host }}
+bind-interfaces
+no-resolv
+no-hosts
+server={{ lab_dns_upstream }}
+# Every name under {{ web_domain }}, and {{ tak_cluster_name }}.
+address=/{{ web_domain }}/{{ ansible_host }}
+address=/{{ tak_cluster_name }}/{{ lab_dns_cluster_ip }}
