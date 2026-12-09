@@ -10,7 +10,8 @@
 # The names come from the console's Caddyfile: each of its pages to the management VM, the
 # cluster's name to the load balancers' address. Phones and other computers are not covered:
 # give them the names in your network's DNS, and install the root from the console's Caddy page.
-# Linux only: Arch, Debian and Ubuntu, Fedora and RHEL trust stores.
+# Linux only: Arch, Debian and Ubuntu, Fedora and RHEL trust stores, and Firefox's own (each
+# profile, also the snap's and the flatpak's), which does not read the system's.
 - name: The management console's names and root
   hosts: management
   gather_facts: false
@@ -57,6 +58,12 @@
     # Where this computer keeps them; the tests point them elsewhere.
     hosts_file: "{{ workstation_hosts_file | default('/etc/hosts') }}"
     anchor_name: "infra-tak-{{ web_domain | default('lab', true) }}.crt"
+    firefox_nick: "infra-TAK {{ web_domain | default('lab', true) }}"
+    home: "{{ lookup('ansible.builtin.env', 'HOME') }}"
+    firefox_dirs: >-
+      {{ workstation_firefox_dirs | default([home ~ '/.mozilla/firefox',
+                                            home ~ '/snap/firefox/common/.mozilla/firefox',
+                                            home ~ '/.var/app/org.mozilla.firefox/.mozilla/firefox']) }}
   tasks:
     - name: present or absent
       ansible.builtin.assert:
@@ -122,9 +129,72 @@
       changed_when: true
       when: ws_anchor_added is changed or ws_anchor_removed is changed
 
+    # Firefox keeps its own certificates, in each profile (cert9.db), as you, not root.
+    - name: Firefox's profiles
+      ansible.builtin.find:
+        paths: "{{ firefox_dirs }}"
+        patterns: cert9.db
+        recurse: true
+        depth: 2
+      register: ws_firefox
+      become: false
+
+    - name: certutil, which writes to them
+      ansible.builtin.command: sh -c 'command -v certutil'
+      register: ws_certutil
+      changed_when: false
+      failed_when: false
+      become: false
+      when: ws_firefox.files | length > 0
+
+    - name: The console's root, trusted by Firefox
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          pem=$(cat)
+          want=$(printf '%s\n' "$pem" | openssl x509 -noout -fingerprint -sha256)
+          have=$(certutil -L -d "sql:$DIR" -n "$NICK" -a 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)
+          [ "$have" = "$want" ] && { echo same; exit 0; }
+          certutil -D -d "sql:$DIR" -n "$NICK" 2>/dev/null || true
+          f=$(mktemp); trap 'rm -f "$f"' EXIT
+          printf '%s\n' "$pem" > "$f"
+          certutil -A -a -d "sql:$DIR" -n "$NICK" -t C,, -i "$f"
+          echo added
+        stdin: "{{ hostvars[mgmt].ws_root.content | b64decode }}"
+      environment:
+        DIR: "{{ item.path | dirname }}"
+        NICK: "{{ firefox_nick }}"
+      loop: "{{ ws_firefox.files }}"
+      loop_control:
+        label: "{{ item.path | dirname }}"
+      register: ws_firefox_added
+      changed_when: ws_firefox_added.stdout == 'added'
+      become: false
+      when: state == 'present' and web_cert_mode == 'internal' and ws_certutil.rc | default(1) == 0
+
+    - name: Not any more
+      ansible.builtin.shell:
+        cmd: |
+          if certutil -L -d "sql:$DIR" -n "$NICK" > /dev/null 2>&1; then
+            certutil -D -d "sql:$DIR" -n "$NICK"; echo removed
+          fi
+      environment:
+        DIR: "{{ item.path | dirname }}"
+        NICK: "{{ firefox_nick }}"
+      loop: "{{ ws_firefox.files }}"
+      loop_control:
+        label: "{{ item.path | dirname }}"
+      register: ws_firefox_removed
+      changed_when: ws_firefox_removed.stdout == 'removed'
+      become: false
+      when: (state == 'absent' or web_cert_mode != 'internal') and ws_certutil.rc | default(1) == 0
+
     - name: What to open
       ansible.builtin.debug:
         msg: >-
           {{ hostvars[mgmt].ws_names | map('regex_replace', '^', 'https://') | join('  ') }}
           {{- '  (restart the browser once, for the new root)' if ws_anchor_added is changed else '' }}
+          {{- '  (restart Firefox, for the new root)' if ws_firefox_added is changed else '' }}
+          {{- '  Firefox has its own certificates, and certutil (package nss or libnss3-tools) is not installed: import the root in Firefox by hand.'
+              if ws_firefox.files | length > 0 and ws_certutil.rc | default(0) != 0 else '' }}
       when: state == 'present'
