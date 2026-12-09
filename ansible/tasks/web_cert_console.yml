@@ -38,8 +38,9 @@
   changed_when: false
   failed_when: false
 
-# Caddy writes its sites when it is deployed: a site cluster-ops.json names since (the cluster's
-# name, a monitoring tool's) needs another deploy.
+# The console writes the Caddyfile when Caddy is deployed or reloaded: a site cluster-ops.json
+# names since (the cluster's name, a monitoring tool's), or no longer names (a monitoring tool's,
+# web_cert_mode back to self-signed), needs a reload.
 - name: The sites cluster-ops.json names
   ansible.builtin.slurp:
     src: /etc/infratak/cluster-ops.json
@@ -63,16 +64,20 @@
     settings: "{{ web_settings_raw.content | b64decode | from_json }}"
     leaf: '-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----'
     ops: "{{ web_ops_json.content | b64decode | from_json }}"
-    wanted: >-
-      {{ ([ops.web_cert.name] if ops.web_cert | default(none) else [])
-         + (ops.monitoring | default([]) | map(attribute='site', default=none) | select
-            | map(attribute='name') | list) }}
-    served: "{{ (web_caddyfile.content | default('') | b64decode) | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*[a-z0-9]) \\{$') }}"
+    caddyfile: "{{ web_caddyfile.content | default('') | b64decode }}"
+    monitoring_wanted: "{{ ops.monitoring | default([]) | map(attribute='site', default=none) | select | map(attribute='name') | list }}"
+    wanted: "{{ ([ops.web_cert.name] if ops.web_cert | default(none) else []) + monitoring_wanted }}"
+    served: "{{ caddyfile | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*[a-z0-9]) \\{$') }}"
+    # infra-TAK heads each monitoring tool's site with this comment.
+    monitoring_served: '{{ caddyfile | regex_findall("(?m)^# .*, the cluster''s monitoring\n([a-z0-9][a-z0-9.-]*[a-z0-9]) \{$") }}'
   ansible.builtin.set_fact:
+    web_sites_stale: >-
+      {{ web_caddy_active.stdout == 'active' and settings.fqdn | default('') | length > 0
+         and (wanted | difference(served) | length > 0
+              or monitoring_served | difference(monitoring_wanted) | length > 0) }}
     web_console_change: >-
       {{ web_cert_mode != 'self-signed' and (
            web_caddy_active.stdout != 'active'
-           or wanted | difference(served) | length > 0
            or settings.fqdn | default('') != web_domain
            or settings.ssl_mode | default('') != web_cert_mode
            or (web_cert_mode == 'custom'
@@ -140,6 +145,36 @@
         that: web_deploy_log.json.complete | default(false)
         fail_msg: "{{ web_deploy_log.json.entries[-12:] | default([]) | join('\n') }}"
         quiet: true
+
+# The mode stays; the Caddyfile is written again from cluster-ops.json (the Caddy page's Reload).
+- name: Caddy's sites as cluster-ops.json names them
+  when: web_sites_stale | bool and not web_console_change | bool
+  block:
+    - name: Reload it
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/caddy/control"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body: {action: reload}
+        validate_certs: false
+      changed_when: true
+      register: web_reload
+
+    - name: The console took it
+      ansible.builtin.assert:
+        that: web_reload.json.success | default(false)
+        fail_msg: "The console refused the Caddy reload: {{ web_reload.json.error | default('no answer') }}"
+        quiet: true
+
+    # The reload itself runs just after the answer.
+    - name: Caddy running again
+      ansible.builtin.command: systemctl is-active caddy
+      register: web_caddy_after
+      until: web_caddy_after.stdout == 'active'
+      retries: 12
+      delay: 5
+      changed_when: false
 
 # --- the members' 8446 ---------------------------------------------------------------------
 - name: What the members serve
