@@ -38,10 +38,17 @@ tempo_otlp_port: 14317
 grafana_admin_user: admin
 
 # Who may open Grafana: the console's networks (configure.sh asks), else anyone; and always
-# the management VM, whose console shows Grafana's state.
+# the management VM, whose console shows Grafana's state. With monitoring_behind_caddy only the
+# management VM: people open it at grafana_site, through the console's Caddy, which keeps to
+# the console's networks.
+observability_management_ips: "{{ groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list }}"
 observability_allowed_from: >-
-  {{ (cluster_ops_console_allow_from | default([]))
-     + ((groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list)
-        if cluster_ops_console_allow_from | default([]) else []) }}
+  {{ observability_management_ips if monitoring_behind_caddy | default(false) | bool
+     else (cluster_ops_console_allow_from | default([]))
+          + (observability_management_ips if cluster_ops_console_allow_from | default([]) else []) }}
+# The address Grafana's links and redirects use.
+grafana_root_url: >-
+  {{ 'https://' ~ grafana_site ~ '/' if monitoring_behind_caddy | default(false) | bool
+     else 'http://' ~ ansible_host ~ ':' ~ grafana_port ~ '/' }}
 # Who may send telemetry to the gateway (4317 gRPC, 4318 HTTP): every other VM of the cluster.
 observability_ingest_from: "{{ groups['all'] | reject('in', groups['observability']) | map('extract', hostvars, 'ansible_host') | list }}"

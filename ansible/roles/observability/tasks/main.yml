@@ -262,6 +262,26 @@
   ansible.builtin.meta: flush_handlers
 
 # --- the firewall --------------------------------------------------------------------------
+- name: The firewall's rules now
+  ansible.builtin.command: ufw status
+  register: observability_ufw
+  changed_when: false
+
+# "Anywhere" is the rule for anyone; its IPv6 twin goes with it.
+- name: Firewall - Grafana, from whom no longer listed
+  community.general.ufw:
+    rule: allow
+    port: "{{ grafana_port | string }}"
+    proto: tcp
+    src: "{{ 'any' if item == 'Anywhere' else item }}"
+    delete: true
+  loop: >-
+    {{ observability_ufw.stdout_lines
+       | select('search', '# observability [(]Ansible[)]: Grafana') | reject('search', '[(]v6[)]')
+       | map('split') | map(attribute=2) | list
+       | difference((observability_allowed_from if observability_allowed_from else ['Anywhere'])
+                    | map('regex_replace', '/32$', '') | list) }}
+
 - name: Firewall - Grafana
   community.general.ufw:
     rule: allow
@@ -323,4 +343,4 @@
 
 - name: Grafana
   ansible.builtin.debug:
-    msg: "Grafana: http://{{ ansible_host }}:{{ grafana_port }}/ (user {{ grafana_admin_user }}, grafana_admin_password in the vault)"
+    msg: "Grafana: {{ grafana_root_url }} (user {{ grafana_admin_user }}, grafana_admin_password in the vault)"

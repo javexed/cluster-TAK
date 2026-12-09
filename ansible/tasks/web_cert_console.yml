@@ -38,6 +38,19 @@
   changed_when: false
   failed_when: false
 
+# Caddy writes its sites when it is deployed: a site cluster-ops.json names since (the cluster's
+# name, a monitoring tool's) needs another deploy.
+- name: The sites cluster-ops.json names
+  ansible.builtin.slurp:
+    src: /etc/infratak/cluster-ops.json
+  register: web_ops_json
+
+- name: The sites Caddy serves
+  ansible.builtin.slurp:
+    src: /etc/caddy/Caddyfile
+  register: web_caddyfile
+  failed_when: false
+
 - name: The console's uploaded certificate now
   ansible.builtin.slurp:
     src: "{{ infratak_console_dir }}/.config/ssl/custom-fullchain.pem"
@@ -49,10 +62,17 @@
   vars:
     settings: "{{ web_settings_raw.content | b64decode | from_json }}"
     leaf: '-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----'
+    ops: "{{ web_ops_json.content | b64decode | from_json }}"
+    wanted: >-
+      {{ ([ops.web_cert.name] if ops.web_cert | default(none) else [])
+         + (ops.monitoring | default([]) | map(attribute='site', default=none) | select
+            | map(attribute='name') | list) }}
+    served: "{{ (web_caddyfile.content | default('') | b64decode) | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*[a-z0-9]) \\{$') }}"
   ansible.builtin.set_fact:
     web_console_change: >-
       {{ web_cert_mode != 'self-signed' and (
            web_caddy_active.stdout != 'active'
+           or wanted | difference(served) | length > 0
            or settings.fqdn | default('') != web_domain
            or settings.ssl_mode | default('') != web_cert_mode
            or (web_cert_mode == 'custom'

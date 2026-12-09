@@ -577,7 +577,7 @@ asked, and get none of this):
 | | Nuthatch | Grafana |
 |---|---|---|
 | Answers | is every VM and service up, now | what happened, over weeks: metrics, logs and traces |
-| Where | the management VM, `https://<mgmt>:7780/` | its own VM, `http://<observability>:3000/` |
+| Where | the management VM, `https://nuthatch.<web_domain>/` (else `https://<mgmt>:7780/`) | its own VM, `https://grafana.<web_domain>/` (else `http://<observability>:3000/`) |
 | Fed by | checkd: its own checks, and checkd-agent on every other cluster VM | an OpenTelemetry Collector on every cluster VM (`roles/otel_agent`) |
 | Role | `monitoring`, `monitoring_agent` | `observability`, `otel_agent` |
 
@@ -600,7 +600,18 @@ asked, and get none of this):
   (`monitoring`), and infra-TAK shows a menu entry for each under Cluster operations. The page
   shows the tool's state (Nuthatch: hosts and services by state, from checkd's metrics; Grafana:
   its version and whether its database answers, from `/api/health`) and opens the tool, which
-  has its own login.
+  has its own login. It also says what signing in once through Authentik needs (Caddy in front of
+  the tool, and Authentik), with links to set up what is missing.
+- **Under the console's domain:** with a `web_domain` (`web_cert_mode` internal, custom or fqdn;
+  `monitoring_behind_caddy`) the console's Caddy serves both, with the certificate its own pages
+  have: `nuthatch_site` (`nuthatch.<web_domain>`) proxied to Nuthatch, which then listens on
+  loopback in plain HTTP (`behind_proxy`) and loses its firewall rule, and `grafana_site`
+  (`grafana.<web_domain>`) proxied to Grafana, which then takes connections from the management
+  VM only and has that address as its `root_url`. Caddy keeps each to who could open it directly
+  (`nuthatch_allowed_from`, the console's networks). `cluster-ops.json` names the sites
+  (`monitoring[].site`); infra-TAK writes them into its Caddyfile, and `cluster-ops.yml` redeploys
+  Caddy when the Caddyfile lacks one. The step Caddy to Grafana is plain HTTP between the two VMs.
+  The witness's Nuthatch is unchanged.
 
 ## Security notes
 

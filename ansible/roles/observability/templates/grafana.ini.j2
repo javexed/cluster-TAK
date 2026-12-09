@@ -2,7 +2,7 @@
 [server]
 http_addr = {{ ansible_host }}
 http_port = {{ grafana_port }}
-root_url = http://{{ ansible_host }}:{{ grafana_port }}/
+root_url = {{ grafana_root_url }}
 
 [security]
 admin_user = {{ grafana_admin_user }}

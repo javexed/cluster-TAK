@@ -205,15 +205,25 @@ cluster_ops_roles:
 
 # The cluster's monitoring tools, each a menu entry in the console: Nuthatch on this VM (the
 # monitoring role, cluster_monitoring), Grafana on the observability VM. The console reads each one's
-# status URL from here, on this VM.
+# status URL from here, on this VM. With monitoring_behind_caddy the console's Caddy serves each at
+# its site (the "site" entry), limited to who could open it directly.
+cluster_ops_grafana_at: "{{ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port if observability_enabled | bool else '' }}"
 cluster_ops_monitoring: >-
   {{ ([{'id': 'nuthatch', 'label': 'Nuthatch',
-        'url': 'https://' ~ ansible_host ~ ':' ~ (nuthatch_port | default(7780)) ~ '/',
-        'status': 'http://' ~ checkd_http ~ '/metrics'}]
+        'url': ('https://' ~ nuthatch_site ~ '/') if monitoring_behind_caddy | default(false) | bool
+               else 'https://' ~ ansible_host ~ ':' ~ (nuthatch_port | default(7780)) ~ '/',
+        'status': 'http://' ~ checkd_http ~ '/metrics',
+        'site': {'name': nuthatch_site, 'upstream': 'http://127.0.0.1:' ~ (nuthatch_port | default(7780)),
+                 'allowed_from': nuthatch_allowed_from | default([])}
+                if monitoring_behind_caddy | default(false) | bool else none}]
       if cluster_monitoring | default(true) | bool else [])
      + ([{'id': 'grafana', 'label': 'Grafana',
-          'url': 'http://' ~ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port ~ '/',
-          'status': 'http://' ~ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port ~ '/api/health'}]
+          'url': ('https://' ~ grafana_site ~ '/') if monitoring_behind_caddy | default(false) | bool
+                 else 'http://' ~ cluster_ops_grafana_at ~ '/',
+          'status': 'http://' ~ cluster_ops_grafana_at ~ '/api/health',
+          'site': {'name': grafana_site, 'upstream': 'http://' ~ cluster_ops_grafana_at,
+                   'allowed_from': cluster_ops_console_allow_from | default([])}
+                  if monitoring_behind_caddy | default(false) | bool else none}]
         if observability_enabled | bool else []) }}
 
 # The VMs the operations reach: the TAK members; for OS patches also the database VMs, the

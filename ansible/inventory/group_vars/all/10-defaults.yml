@@ -176,6 +176,14 @@ web_cert_mode: self-signed
 web_domain: ""
 web_cert_file: ""
 web_key_file: ""
+# With a domain (internal, custom, fqdn) the console's Caddy also serves the cluster's monitoring
+# under it, with the same certificate: Nuthatch at nuthatch_site (then only through Caddy) and
+# Grafana at grafana_site (then only from the management VM). workstation.yml finds them too.
+monitoring_behind_caddy: >-
+  {{ cluster_ops_console | default(true) | bool and web_cert_mode != 'self-signed'
+     and web_domain | length > 0 }}
+nuthatch_site: "nuthatch.{{ web_domain }}"
+grafana_site: "grafana.{{ web_domain }}"
 
 # Fail the drift check this far ahead of expiry. Set it to whatever your certificate
 # issuing process actually needs, not to a number that feels tidy.
