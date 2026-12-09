@@ -613,6 +613,28 @@ asked, and get none of this):
   Caddy when the Caddyfile lacks one. The step Caddy to Grafana is plain HTTP between the two VMs.
   The witness's Nuthatch is unchanged.
 
+**Lab test** (2026-12-09; `~/the lab tools/web-cert-test.sh`, four TAK hosts behind two load
+balancers): internal → custom (a test CA) → `nuthatch_allowed_from` elsewhere → internal →
+self-signed → internal, then `workstation.yml` on copies. After each step every name was fetched
+trusting only the CA it should have, and 8446 through the VIP compared by fingerprint.
+
+- Custom: the console, Nuthatch, Grafana and WebTAK (`tak.lab` through the VIP's 443) serve the
+  test certificate, and so does every member's 8446 after a whole restart; the record says
+  `install`. Back to internal: a whole restart, the members on the TAK CA, the record `revert`.
+- `nuthatch_allowed_from` a network the workstation is not on: Nuthatch answers 403, Grafana is
+  unchanged; taken out, Nuthatch answers again (`cluster-ops.json` changed, Caddy reloaded).
+- Self-signed: Caddy's Nuthatch and Grafana sites go (the tak.lab site stays), Nuthatch is back on
+  `:7780` with its own certificate, Grafana on `:3000` with `root_url` `http://<observability>:3000/`,
+  the menu links follow, 8446 untouched. Internal again: the sites come back.
+- Every step: `:7780` and `:3000` closed from the workstation while the sites exist, every member
+  healthy, and a second `cluster-ops.yml` run changing nothing.
+- `workstation.yml`: the hosts block (the console, Nuthatch and Grafana to the management VM,
+  `tak.lab` to the VIP) and the root; a rerun changes nothing; `absent` gives the hosts file back
+  byte for byte.
+- 86 checks in two runs, all passing in the end. Two failed in the first: the hosts check started
+  from a file that already had the block (the test's mistake), and Grafana's login page once came
+  back without its address, which the rerun did not repeat; the check now prints the HTTP status.
+
 ## Security notes
 
 - What a compromised console can do: run a listed operation with values that pass the types.
