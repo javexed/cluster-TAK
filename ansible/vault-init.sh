@@ -130,7 +130,10 @@ printf '%s' "$VAULT_PW" > "$TMP/pw"
 unset VAULT_PW PG_PW CONSOLE_PW PG_APP_PW WEBADMIN_PW CERTSTORE_KEY \
   REPL_PW REWIND_PW PATRONI_PW NUTHATCH_PW GRAFANA_PW OTEL_PG_PW
 
-ansible-vault encrypt --vault-password-file "$TMP/pw" --output "$VAULT" "$TMP/vault.yml" >/dev/null
+# The password typed here, and no other: one set in the environment as well (a password file
+# kept for later runs) is a second vault ID, and ansible-vault refuses to choose between them.
+env -u ANSIBLE_VAULT_PASSWORD_FILE -u ANSIBLE_VAULT_IDENTITY_LIST \
+  ansible-vault encrypt --vault-password-file "$TMP/pw" --output "$VAULT" "$TMP/vault.yml" >/dev/null
 echo
 echo "  Wrote $VAULT, encrypted."
 echo "  To read a password back - the console login, or the database admin to set on the"
