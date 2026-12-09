@@ -127,7 +127,8 @@ say "2. Reaching the hosts"
 # this the first Ansible run dies on an unknown host key with host_key_checking on.
 SSH_OPTS=(-o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new)
 for ip in "${TARGETS[@]}"; do
-  if ssh "${SSH_OPTS[@]}" -o BatchMode=yes "$ADMIN@$ip" true 2>/dev/null; then
+  # -n: ssh reads stdin otherwise, and swallows answers piped in for the vault's questions.
+  if ssh -n "${SSH_OPTS[@]}" -o BatchMode=yes "$ADMIN@$ip" true 2>/dev/null; then
     good "$ADMIN@$ip"
   else
     bad "Cannot SSH to $ADMIN@$ip without a prompt."
