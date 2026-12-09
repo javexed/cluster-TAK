@@ -277,6 +277,8 @@ else
   LB_IPS=(); LB_VMIDS=(); LB_NODES=(); TAK_VIP=""
   INFRATAK_REPO=""; INFRATAK_REF=""; INFRATAK_VERSION_STR=""
 fi
+note ""
+ask_ca_subject
 
 # A cluster has a management VM of its own, and may have an observability VM. Single and two
 # server builds have neither, and are not asked.
@@ -410,6 +412,13 @@ TAK_VIP='$TAK_VIP'
 INFRATAK_REPO='${INFRATAK_REPO:-}'
 INFRATAK_REF='${INFRATAK_REF:-}'
 INFRATAK_VERSION_STR='${INFRATAK_VERSION_STR:-}'
+CA_COUNTRY='${CA_COUNTRY:-}'
+CA_STATE='${CA_STATE:-}'
+CA_CITY='${CA_CITY:-}'
+CA_ORG='${CA_ORG:-}'
+CA_OU='${CA_OU:-}'
+CA_ROOT_NAME='${CA_ROOT_NAME:-}'
+CA_INT_NAME='${CA_INT_NAME:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -533,6 +542,7 @@ else
   set_site_var infratak_block_ip_echo false
 fi
 set_site_var tak_db_mode "$DB_MODE"
+write_ca_subject
 set_site_var tak_service_fqdn "\"$TAK_NAME\""
 set_site_var cluster_mode "$([[ "$CLUSTER" == yes ]] && echo true || echo false)"
 if [[ "$CLUSTER" == yes ]]; then

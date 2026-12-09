@@ -261,6 +261,46 @@ ask_server_cert_signer() {
   SERVER_CERT_SIGNER="${choice%% *}"
 }
 
+# ask_ca_subject
+#
+# The subject of the TAK CA infra-TAK makes (the one 8089 and every client certificate chain
+# to). It cannot change without re-enrolling every device, so it is asked, not left at the
+# example's ORG placeholders. Defaults: the answers saved last time, then 90-site.yml's values.
+# Sets CA_COUNTRY, CA_STATE, CA_CITY, CA_ORG, CA_OU, CA_ROOT_NAME and CA_INT_NAME for the
+# caller to save and to write with write_ca_subject.
+_ca_field() {
+  local var="$1" prompt="$2" key="$3" re="$4" hint="$5" def
+  def="${!var:-$(site_var "$key" | tr -d '"')}"
+  ask "$var" "$prompt" "$def"
+  while [[ ! "${!var}" =~ $re ]]; do note "$hint"; ask "$var" "$prompt" ""; done
+}
+ask_ca_subject() {
+  local words='^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$' name='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  local wh="Letters, digits, spaces, '.', '_' and '-'." nh="Letters, digits, '.', '_' and '-'; no spaces."
+  note "The TAK CA signs every device's certificate. Its names are in every certificate and"
+  note "cannot change later without enrolling every device again."
+  _ca_field CA_COUNTRY "Country (two letters)" tak_cert_country '^[A-Z]{2}$' "Two capital letters, as CA or US."
+  _ca_field CA_STATE "State or province" tak_cert_state "$words" "$wh"
+  _ca_field CA_CITY "City" tak_cert_city "$words" "$wh"
+  _ca_field CA_ORG "Organisation" tak_cert_org "$words" "$wh"
+  _ca_field CA_OU "Organisational unit" tak_cert_ou "$words" "$wh"
+  # The example's names follow the organisation: offer that, not ORG-..., when it changed.
+  local up="${CA_ORG^^}"; up="${up// /-}"
+  [[ "$(site_var tak_root_ca_name)" == '"ORG-TAK-ROOT-CA-01"' && -z "${CA_ROOT_NAME:-}" ]] && CA_ROOT_NAME="$up-TAK-ROOT-CA-01"
+  [[ "$(site_var tak_int_ca_name)" == '"ORG-TAK-INT-CA-01"' && -z "${CA_INT_NAME:-}" ]] && CA_INT_NAME="$up-TAK-INT-CA-01"
+  _ca_field CA_ROOT_NAME "Root CA name" tak_root_ca_name "$name" "$nh"
+  _ca_field CA_INT_NAME "Intermediate CA name" tak_int_ca_name "$name" "$nh"
+  while [[ "$CA_INT_NAME" == "$CA_ROOT_NAME" || ! "$CA_INT_NAME" =~ $name ]]; do
+    note "Not the root's name. $nh"; ask CA_INT_NAME "Intermediate CA name" ""
+  done
+}
+write_ca_subject() {
+  set_site_var tak_cert_country "\"$CA_COUNTRY\""; set_site_var tak_cert_state "\"$CA_STATE\""
+  set_site_var tak_cert_city "\"$CA_CITY\""; set_site_var tak_cert_org "\"$CA_ORG\""
+  set_site_var tak_cert_ou "\"$CA_OU\""; set_site_var tak_root_ca_name "\"$CA_ROOT_NAME\""
+  set_site_var tak_int_ca_name "\"$CA_INT_NAME\""
+}
+
 # ask_web_cert
 #
 # The certificate a cluster's web pages and enrolment port (8446) present. The management VM's

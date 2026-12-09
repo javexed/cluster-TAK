@@ -522,6 +522,9 @@ while [[ "$DNS_DOMAIN" != *.* ]]; do
 done
 FQDN="${FQDN:-${PROJECT,,}-${ENV_CODE,,}.${DNS_DOMAIN}}"
 ask FQDN "Service name devices connect to (also the certificate SAN)" "$FQDN"
+say "5b. TAK CA"
+ask_ca_subject
+
 # --- database -------------------------------------------------------------------
 
 say "6. Database"
@@ -970,6 +973,13 @@ INFRATAK_REPO='${INFRATAK_REPO:-}'
 INFRATAK_REF='${INFRATAK_REF:-}'
 INFRATAK_VERSION_STR='${INFRATAK_VERSION_STR:-}'
 SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
+CA_COUNTRY='${CA_COUNTRY:-}'
+CA_STATE='${CA_STATE:-}'
+CA_CITY='${CA_CITY:-}'
+CA_ORG='${CA_ORG:-}'
+CA_OU='${CA_OU:-}'
+CA_ROOT_NAME='${CA_ROOT_NAME:-}'
+CA_INT_NAME='${CA_INT_NAME:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -1100,6 +1110,7 @@ say "Wrote $OUT"
 # the certificate's.
 set_site_var cluster_mode "$CLUSTER_MODE"
 set_site_var tak_service_fqdn "\"$FQDN\""
+write_ca_subject
 if [[ "$CLUSTER_MODE" == true ]]; then
   set_site_var infratak_repo "\"$INFRATAK_REPO\""
   set_site_var infratak_version "\"$INFRATAK_REF\""
