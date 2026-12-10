@@ -30,6 +30,12 @@ listen stats
 {% for p in tak_lb_ports %}
 frontend tak_{{ p.name }}
     bind :{{ p.port }}
+{% if p.rate_limit | default(false) and tak_lb_conn_rate_limit | int > 0 %}
+    # At most {{ tak_lb_conn_rate_limit }} new connections per 10 s from one address (tak_lb_conn_rate_limit).
+    stick-table type ipv6 size 100k expire 1m store conn_rate(10s)
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_rate gt {{ tak_lb_conn_rate_limit | int }} }
+{% endif %}
     default_backend tak_{{ p.name }}
 
 # A member is in rotation while Guard Dog's /health answers 200; when it drains (minority

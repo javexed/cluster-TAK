@@ -6,9 +6,16 @@
 tak_lb_vrid: 125
 tak_lb_vip_prefix: 24
 tak_lb_ports:
-  - {name: cot, port: 8089, balance: leastconn}
+  - {name: cot, port: 8089, balance: leastconn, rate_limit: true}
   - {name: https, port: 8443, balance: source}
-  - {name: enroll, port: 8446, balance: source}
+  - {name: enroll, port: 8446, balance: source, rate_limit: true}
+# New connections one address may open per 10 s on the ports marked rate_limit (0: no limit).
+# The members see every client as a load balancer (TLS passes through), so their fail2ban
+# can never ban a client: a flood from one address (a device stuck retrying with a refused
+# certificate, a scanner) is stopped here. ATAK retries about 4 times a minute and TAK Aware
+# about 40; 60 leaves room for a site of devices behind one NAT address reconnecting at once
+# after a member drains. Refused connections are closed; the devices retry.
+tak_lb_conn_rate_limit: 60
 # The cluster's name on 80 and 443 goes to the management VM (operation 13): its infra-TAK
 # console's Caddy obtains the name's certificate there (ACME HTTP-01, TLS-ALPN) and serves WebTAK
 # through the members' 8446. Empty (no management VM): not forwarded.
