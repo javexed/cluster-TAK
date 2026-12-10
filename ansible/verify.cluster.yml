@@ -178,9 +178,30 @@
       vars:
         san: "{{ (certs.stdout_lines[1] | default('')) ~ ',' }}"
 
+    # Guard Dog's cluster checks run on takclusterguard.timer: a timer with nothing left to
+    # fire never checks again, and /health keeps the last answer (lab: a member cut off the
+    # overlay stayed in the load balancers).
+    - name: Guard Dog - when its cluster check runs next
+      ansible.builtin.command: systemctl show takclusterguard.timer -p ActiveState -p NextElapseUSecMonotonic
+      register: cluster_timer
+      changed_when: false
+
+    - name: Guard Dog - its cluster check is due
+      ansible.builtin.assert:
+        that:
+          - "'ActiveState=active' in cluster_timer.stdout_lines"
+          - "'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines"
+        fail_msg: >-
+          takclusterguard.timer on {{ inventory_hostname }} has no next run ({{ cluster_timer.stdout_lines }}):
+          Guard Dog no longer checks this member, and its /health is stale.
+        quiet: true
+
     # The same version string the infratak role checked at install; an Update Now moves it.
+    - name: infra-TAK - where the console runs
+      ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
+
     - name: infra-TAK - read the version
-      ansible.builtin.command: "grep -m1 '^VERSION' {{ infratak_install_dir }}/app.py"
+      ansible.builtin.command: "grep -m1 '^VERSION' {{ infratak_console_dir }}/app.py"
       register: infratak_line
       changed_when: false
 
