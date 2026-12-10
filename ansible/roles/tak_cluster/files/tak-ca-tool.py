@@ -392,6 +392,104 @@ def web_connector(path, on, password):
         print(f'changed {path}')
 
 
+# --- TAK sign-in through Authentik (cluster-ldap.yml) --------------------------------------
+# _apply_coreconfig_ldap_auth_et's attributes: TAK binds Authentik's LDAP outpost as
+# adm_ldapservice, users are cn=NAME in ou=users, TAK groups are Authentik's tak_* groups.
+LDAP_ATTRS = (
+    ('url', None),
+    ('userstring', 'cn={username},ou=users,dc=takldap'),
+    ('updateinterval', '30000'),            # TAK_LDAP_UPDATE_INTERVAL_MS: milliseconds
+    ('groupprefix', 'cn=tak_'),
+    ('groupNameExtractorRegex', 'cn=tak_(.*?)(?:,|$)'),
+    ('serviceAccountDN', 'cn=adm_ldapservice,ou=users,dc=takldap'),
+    ('serviceAccountCredential', None),
+    ('groupBaseRDN', 'ou=groups,dc=takldap'),
+    ('userBaseRDN', 'ou=users,dc=takldap'),
+    ('dnAttributeName', 'DN'),
+    ('nameAttr', 'CN'),
+    ('adminGroup', 'ROLE_ADMIN'),
+    ('enableConnectionPool', 'true'),
+)
+AUTH_ATTRS = (
+    ('default', 'ldap'),
+    ('x509groups', 'true'),
+    ('x509addAnonymous', 'false'),
+    ('x509useGroupCache', 'true'),
+    ('x509useGroupCacheDefaultActive', 'true'),
+    ('x509checkRevocation', 'true'),
+    ('x509useGroupCacheRequiresExtKeyUsage', 'false'),
+)
+AUTH = re.compile(r'(<auth\b[^>]*?)(\s*>)(.*?)(</auth>)', re.S)
+LDAP_ELEMENT = re.compile(r'\s*<ldap\b[^>]*?/>|\s*<ldap\b[^>]*?>.*?</ldap>', re.S)
+URL = re.compile(r'^ldaps?://[A-Za-z0-9.:-]+:[0-9]+$')
+
+
+def xml_attr(value):
+    return (value.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            .replace('"', '&quot;'))
+
+
+def attrs(element):
+    """An element's attributes, unescaped."""
+    return {k: v.replace('&quot;', '"').replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
+            for k, v in re.findall(r'([A-Za-z_][\w.-]*)="([^"]*)"', element)}
+
+
+def set_attr(tag, name, value):
+    """One attribute of an opening tag, replaced where it is, appended where it is not."""
+    pair = f'{name}="{xml_attr(value)}"'
+    at = re.compile(rf'\b{re.escape(name)}="[^"]*"')
+    return at.sub(lambda m: pair, tag, count=1) if at.search(tag) else f'{tag} {pair}'
+
+
+def ldap_auth(path, url, password):
+    """CoreConfig's <auth>: Authentik's LDAP as TAK's default sign-in, with infra-TAK's attributes
+    (_apply_coreconfig_ldap_auth_et). <File> stays. url None: <ldap> goes and file sign-in is
+    the default again; the x509 attributes stay (they mean the same with file sign-in)."""
+    text = read(path)
+    m = AUTH.search(text)
+    if not m:
+        die(f'{path}: no <auth> element')
+    tag, close, body, end = m.groups()
+    values = {'url': url, 'serviceAccountCredential': password}
+    want = {k: v if v is not None else values[k] for k, v in LDAP_ATTRS}
+    have = LDAP_ELEMENT.search(body)
+    # TAK rewrites conf/CoreConfig.xml at every start, in its own attribute order and with
+    # attributes of its own: an element that already says everything asked for stays.
+    if url is not None and have and all(
+            attrs(have.group(0)).get(k) == v for k, v in want.items()) and len(LDAP_ELEMENT.findall(body)) == 1:
+        keep = have.group(0)
+    else:
+        keep = None
+    body = LDAP_ELEMENT.sub('', body) if keep is None else body
+    if url is None:
+        tag = re.sub(r'\s+default="[^"]*"', '', tag)
+    else:
+        if not URL.match(url):
+            die(f'{url}: not an ldap:// or ldaps:// URL with a host and a port')
+        if not password:
+            die('no LDAP service account password on stdin')
+        for name, value in AUTH_ATTRS:
+            tag = set_attr(tag, name, value)
+        if keep is None:
+            ldap = '<ldap ' + ' '.join(f'{k}="{xml_attr(v)}"' for k, v in want.items()) + '/>'
+            indent = re.search(r'\n([ \t]*)<', body)
+            indent = indent.group(1) if indent else '        '
+            outer = re.search(r'\n([ \t]*)$', body)
+            body = body.rstrip() + f'\n{indent}{ldap}\n' + (outer.group(1) if outer else '    ')
+    new = text[:m.start()] + tag + close + body + end + text[m.end():]
+    if new != text:
+        write(path, new)
+        print(f'changed {path}')
+
+
+def ldap_url(path):
+    """The LDAP URL a CoreConfig signs in through, or nothing."""
+    m = AUTH.search(read(path))
+    ldap = re.search(r'<ldap\b[^>]*?\burl="([^"]*)"', m.group(3)) if m else None
+    return ldap.group(1) if ldap and m and re.search(r'\bdefault="ldap"', m.group(1)) else ''
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -427,7 +525,18 @@ def main():
     p.add_argument('cert'), p.add_argument('key'), p.add_argument('name')
     p = sub.add_parser('web-connector', help="a CoreConfig's 8446 connector: web certificate or TAK's own")
     p.add_argument('coreconfig'), p.add_argument('use', choices=['web', 'tak'])
+    p = sub.add_parser('ldap-auth', help="a CoreConfig's sign-in: Authentik's LDAP (password on stdin) or file")
+    p.add_argument('coreconfig'), p.add_argument('url', help="ldap://HOST:PORT, or 'off'")
+    p = sub.add_parser('ldap-url', help='the LDAP URL a CoreConfig signs in through, or nothing')
+    p.add_argument('coreconfig')
     a = ap.parse_args()
+    if a.cmd == 'ldap-url':      # no certificate password needed: nothing here runs as tak
+        print(ldap_url(a.coreconfig))
+        return
+    if a.cmd == 'ldap-auth':
+        ldap_auth(a.coreconfig, None if a.url == 'off' else a.url,
+                  None if a.url == 'off' else sys.stdin.read().strip())
+        return
     password = cert_password()
     # For keytool's -storepass:env and openssl's env: - never on a command line, which every
     # local account can read in ps.

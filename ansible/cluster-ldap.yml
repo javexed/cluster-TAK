@@ -1,0 +1,385 @@
+---
+# Cluster operation: TAK sign-in through Authentik on the management VM, when the cluster's
+# users are a directory's (cluster_user_store: directory; configure.sh asks).
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-ldap.yml       # as 90-site.yml says
+#   ... -e cluster_user_store=file                                         # back to the user files
+#
+# Run it once Authentik is deployed, and after changing cluster_user_store (with cluster-ops.yml,
+# which offers the user operations on the console only with 'file').
+#
+# On one server infra-TAK points TAK at Authentik's LDAP outpost ("Connect TAK Server to LDAP",
+# _apply_coreconfig_ldap_auth_et): TAK users are Authentik's users (TAK Portal makes them),
+# their TAK groups Authentik's tak_* groups. On a cluster Authentik runs on the management VM,
+# whose outpost listens on 127.0.0.1 only (infra-TAK puts it back there). So the management
+# VM gets a relay from its own address's 389 to the outpost, open to the members only, and
+# every member's CoreConfig gets infra-TAK's <ldap> with that address, as infra-TAK does when
+# Authentik runs on another host (ldap://HOST:389, source-scoped).
+#
+# Passwords then come from Authentik only: a user also in a member's user file does not sign in
+# with one (lab, 2026-12-10). So, as infra-TAK: webadmin is made in Authentik (tak_ROLE_ADMIN)
+# and leaves the user files; any other user in both is the operator's, and is listed. Users the
+# file gives a certificate role (admin, the cluster operations' certificate) keep it.
+#
+# The cluster keeps CoreConfig in Ignite, so a change restarts the whole cluster with its
+# Ignite servers (as cluster-web-cert.yml). Nothing restarts when every member already has it.
+# Authentik has to be deployed first (the console's Authentik page); off needs nothing.
+#
+# LDAP crosses the network unencrypted, as with infra-TAK's own remote Authentik: the
+# service account's and users' passwords included. Keep the members and the management VM
+# on a network you trust.
+- name: Authentik's LDAP on the management VM
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    ldap_on: "{{ cluster_user_store | default('file') == 'directory' }}"
+    ldap_members: "{{ groups['tak_hosts'] | map('extract', hostvars, 'ansible_host') | list }}"
+  tasks:
+    - name: Where the console lives
+      ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
+
+    - name: The console user's home
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ infratak_console_user }}"
+
+    - name: Authentik's settings
+      ansible.builtin.stat:
+        path: "{{ getent_passwd[infratak_console_user][4] }}/authentik/.env"
+      register: authentik_env
+
+    - name: Authentik is deployed
+      ansible.builtin.assert:
+        that: authentik_env.stat.exists
+        fail_msg: >-
+          No Authentik on {{ inventory_hostname }} ({{ authentik_env.stat.path }}): deploy it from
+          the console's Authentik page first, then run this again.
+        quiet: true
+      when: ldap_on | bool
+
+    - name: On
+      when: ldap_on | bool
+      block:
+        - name: The LDAP service account's password
+          ansible.builtin.command: >-
+            sed -nE 's/^AUTHENTIK_BOOTSTRAP_LDAPSERVICE_PASSWORD=["]?([^"]*)["]?$/\1/p' {{ authentik_env.stat.path }}
+          register: ldap_service_password
+          changed_when: false
+          failed_when: ldap_service_password.stdout == ''
+          no_log: true
+
+        - name: Authentik's API token
+          ansible.builtin.command: >-
+            sed -nE 's/^AUTHENTIK_BOOTSTRAP_TOKEN=["]?([^"]*)["]?$/\1/p' {{ authentik_env.stat.path }}
+          register: ak_token
+          changed_when: false
+          failed_when: ak_token.stdout == ''
+          no_log: true
+
+        - name: The relay to the outpost
+          ansible.builtin.copy:
+            dest: "/etc/systemd/system/{{ item.name }}"
+            owner: root
+            group: root
+            mode: '0644'
+            content: "{{ item.content }}"
+          loop:
+            - name: tak-ldap-relay.socket
+              content: |
+                [Unit]
+                Description=Authentik's LDAP outpost for the TAK cluster's members ({{ ansible_host }}:389)
+                [Socket]
+                ListenStream={{ ansible_host }}:389
+                FreeBind=yes
+                [Install]
+                WantedBy=sockets.target
+            - name: tak-ldap-relay.service
+              content: |
+                [Unit]
+                Description=Authentik's LDAP outpost (127.0.0.1:389) for the TAK cluster's members
+                Requires=tak-ldap-relay.socket
+                After=tak-ldap-relay.socket
+                [Service]
+                ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:389
+                DynamicUser=yes
+                PrivateTmp=yes
+                NoNewPrivileges=yes
+          loop_control:
+            label: "{{ item.name }}"
+          register: ldap_relay
+
+        - name: The relay listens
+          ansible.builtin.systemd_service:
+            name: tak-ldap-relay.socket
+            state: "{{ 'restarted' if ldap_relay is changed else 'started' }}"
+            enabled: true
+            daemon_reload: "{{ ldap_relay is changed }}"
+
+        - name: Open to the members only
+          community.general.ufw:
+            rule: allow
+            port: '389'
+            proto: tcp
+            from_ip: "{{ item }}"
+            comment: TAK cluster sign-in (Ansible)
+          loop: "{{ ldap_members }}"
+
+        - name: The service account binds through the relay
+          ansible.builtin.command:
+            cmd: >-
+              ldapsearch -x -LLL -H ldap://{{ ansible_host }}:389 -D cn=adm_ldapservice,ou=users,dc=takldap
+              -y /dev/stdin -b ou=users,dc=takldap -s base dn
+            stdin: "{{ ldap_service_password.stdout }}"
+            stdin_add_newline: false
+          register: ldap_bind
+          changed_when: false
+          retries: 6
+          delay: 5
+          until: ldap_bind.rc == 0
+          no_log: true
+
+        # With <ldap> TAK's default, 8446 takes passwords from Authentik only: the user file's
+        # webadmin stops signing in. infra-TAK makes webadmin in Authentik, in tak_ROLE_ADMIN
+        # (_ensure_authentik_webadmin); so does this, with the vault's password, set only when it
+        # makes the user: a password changed in Authentik since is the operator's and stays.
+        - name: webadmin in Authentik
+          when: tak_webadmin_password | default('') | length > 0
+          block:
+            - name: tak_ROLE_ADMIN and webadmin as they are
+              ansible.builtin.uri:
+                url: "http://127.0.0.1:9090/api/v3/core/{{ item }}"
+                headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+              loop: ['groups/?name=tak_ROLE_ADMIN', 'users/?username=webadmin']
+              register: ak_now
+              no_log: true
+
+            - name: tak_ROLE_ADMIN
+              ansible.builtin.uri:
+                url: http://127.0.0.1:9090/api/v3/core/groups/
+                method: POST
+                headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+                body_format: json
+                body: { name: tak_ROLE_ADMIN, is_superuser: false }
+                status_code: 201
+              register: ak_group_made
+              when: ak_now.results[0].json.results | length == 0
+              changed_when: true
+              no_log: true
+
+            - name: webadmin, active, in tak_ROLE_ADMIN
+              ansible.builtin.uri:
+                url: "http://127.0.0.1:9090/api/v3/core/users/{{ (ak_user.pk ~ '/') if ak_user else '' }}"
+                method: "{{ 'PATCH' if ak_user else 'POST' }}"
+                headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+                body_format: json
+                body:
+                  username: webadmin
+                  name: TAK Admin
+                  is_active: true
+                  path: users
+                  groups: "{{ ((ak_user.groups | default([])) + [ak_group_pk]) | unique }}"
+                status_code: [200, 201]
+              register: ak_webadmin
+              changed_when: not ak_user or not ak_user.is_active or ak_group_pk not in ak_user.groups
+              no_log: true
+              vars:
+                ak_user: "{{ ak_now.results[1].json.results | first | default(none) }}"
+                ak_group_pk: "{{ ak_group_made.json.pk if ak_group_made is changed else (ak_now.results[0].json.results | first).pk }}"
+
+            - name: webadmin's password, as it is made
+              ansible.builtin.uri:
+                url: "http://127.0.0.1:9090/api/v3/core/users/{{ ak_webadmin.json.pk }}/set_password/"
+                method: POST
+                headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+                body_format: json
+                body: { password: "{{ tak_webadmin_password }}" }
+                status_code: 204
+              when: ak_now.results[1].json.results | length == 0
+              changed_when: true
+              no_log: true
+
+    - name: Off
+      when: not ldap_on | bool
+      block:
+        - name: No member reaches it
+          community.general.ufw:
+            rule: allow
+            port: '389'
+            proto: tcp
+            from_ip: "{{ item }}"
+            delete: true
+          loop: "{{ ldap_members }}"
+
+        - name: The relay stops
+          ansible.builtin.systemd_service:
+            name: tak-ldap-relay.socket
+            state: stopped
+            enabled: false
+          failed_when: false
+
+        - name: The relay goes
+          ansible.builtin.file:
+            path: "/etc/systemd/system/{{ item }}"
+            state: absent
+          loop: [tak-ldap-relay.socket, tak-ldap-relay.service]
+          register: ldap_relay_gone
+
+        - name: systemd reloaded
+          ansible.builtin.systemd_service:
+            daemon_reload: true
+          when: ldap_relay_gone is changed
+
+- name: Every member's sign-in
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    ldap_mgmt: "{{ hostvars[groups['management'][0]] }}"
+    ldap_on: "{{ cluster_user_store | default('file') == 'directory' }}"
+    ldap_want: "{{ ('ldap://' ~ ldap_mgmt.ansible_host ~ ':389') if ldap_on | bool else 'off' }}"
+    ldap_password: "{{ ldap_mgmt.ldap_service_password.stdout if ldap_on | bool else '' }}"
+  tasks:
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool.yml
+
+    - name: The management VM's LDAP answers this member
+      ansible.builtin.command: timeout 5 bash -c '</dev/tcp/{{ ldap_mgmt.ansible_host }}/389'
+      changed_when: false
+      when: ldap_on | bool
+
+    # On a copy: what the member runs from (conf/CoreConfig.xml) and what it starts from.
+    - name: Would its CoreConfig change
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+          for f in /opt/tak/CoreConfig.xml /opt/tak/conf/CoreConfig.xml; do
+            [ -f "$f" ] || continue
+            cp "$f" "$t/c.xml"
+            tak-ca-tool ldap-auth "$t/c.xml" {{ ldap_want }} | grep -q . && echo "$f"
+          done; true
+        stdin: "{{ ldap_password }}"
+        stdin_add_newline: false
+      register: ldap_differs
+      changed_when: false
+      no_log: true
+
+    - name: How the cluster restarts
+      ansible.builtin.set_fact:
+        ldap_restart: >-
+          {{ groups['tak_hosts'] | map('extract', hostvars, 'ldap_differs') | map(attribute='stdout')
+             | select | list | length > 0 }}
+      run_once: true
+
+    - name: What happens
+      ansible.builtin.debug:
+        msg: >-
+          {{ ('Sign-in changes to ' ~ ('Authentik (' ~ ldap_want ~ ')' if ldap_on | bool else 'the user file only')
+              ~ ': the whole cluster restarts with its Ignite servers.') if ldap_restart | bool
+             else 'Every member already signs in this way: nothing restarts.' }}
+      run_once: true
+
+- name: Whole - every member stopped, the sign-in changed, then started in order
+  hosts: tak_hosts
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars:
+    ldap_mgmt: "{{ hostvars[groups['management'][0]] }}"
+    ldap_on: "{{ cluster_user_store | default('file') == 'directory' }}"
+    ldap_want: "{{ ('ldap://' ~ ldap_mgmt.ansible_host ~ ':389') if ldap_on | bool else 'off' }}"
+    ldap_password: "{{ ldap_mgmt.ldap_service_password.stdout if ldap_on | bool else '' }}"
+  tasks:
+    - name: The whole cluster
+      when: ldap_restart | bool
+      block:
+        - name: Stop every member
+          ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+        # Every copy: TAK 5.8 runs from conf/CoreConfig.xml (roles/tak_cluster convert.yml).
+        - name: The sign-in
+          ansible.builtin.command:
+            cmd: tak-ca-tool ldap-auth {{ item }} {{ ldap_want }}
+            stdin: "{{ ldap_password }}"
+            stdin_add_newline: false
+            removes: "{{ item }}"
+          loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+          register: ldap_written
+          changed_when: ldap_written.stdout is search('^changed ', multiline=true)
+          no_log: true
+
+        - name: The Ignite servers, together
+          ansible.builtin.include_tasks: tasks/cluster_ignite_restart.yml
+
+        - name: Start them in order
+          ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: Every member signs in as asked
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    ldap_on: "{{ cluster_user_store | default('file') == 'directory' }}"
+    ldap_mgmt: "{{ groups['management'][0] }}"
+    ldap_want: "{{ ('ldap://' ~ hostvars[ldap_mgmt].ansible_host ~ ':389') if ldap_on | bool else '' }}"
+    user_file: /opt/tak/UserAuthenticationFile.xml
+  tasks:
+    - name: The URL it signs in through
+      ansible.builtin.command: tak-ca-tool ldap-url /opt/tak/conf/CoreConfig.xml
+      register: ldap_now
+      changed_when: false
+
+    - name: As asked
+      ansible.builtin.assert:
+        that: ldap_now.stdout == ldap_want
+        fail_msg: "{{ inventory_hostname }} signs in through '{{ ldap_now.stdout }}', not '{{ ldap_want }}'"
+        quiet: true
+
+    - name: The users in its file
+      ansible.builtin.command: grep -oP '<User\b[^>]*\bidentifier="\K[^"]+' {{ user_file }}
+      register: file_users
+      changed_when: false
+      failed_when: false
+      when: ldap_on | bool
+
+    # _remove_webadmin_from_userauth: TAK's own tool, on each member (with a directory the
+    # restarts no longer copy the primary's file to the others).
+    - name: webadmin leaves the user file (Authentik has it)
+      ansible.builtin.command:
+        argv: [java, -jar, utils/UserManager.jar, usermod, -D, webadmin]
+        chdir: /opt/tak
+      become_user: tak
+      when: ldap_on | bool and 'webadmin' in file_users.stdout_lines
+
+    - name: Users in a user file and in Authentik
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/core/users/?username={{ item | urlencode }}"
+        headers: { Authorization: "Bearer {{ hostvars[ldap_mgmt].ak_token.stdout }}" }
+      loop: >-
+        {{ groups['tak_hosts'] | map('extract', hostvars, ['file_users', 'stdout_lines']) | flatten
+           | unique | reject('in', ['webadmin']) | list }}
+      register: in_both
+      delegate_to: "{{ ldap_mgmt }}"
+      run_once: true
+      no_log: true
+      when: ldap_on | bool
+
+    # ops #1426: a user in both, with different groups, makes TAK and CloudTAK ask each other
+    # for its groups for ever; and its password works only as Authentik has it.
+    - name: Users to move to Authentik (or out of it)
+      ansible.builtin.debug:
+        msg: >-
+          {{ names | join(', ') }}: in a member's user file and in Authentik. Their passwords
+          sign in as Authentik has them. Delete each from Authentik, or from every member's user
+          file (as tak in /opt/tak: java -jar utils/UserManager.jar usermod -D NAME).
+      vars:
+        names: "{{ in_both.results | default([]) | selectattr('json', 'defined') | selectattr('json.results')
+                   | map(attribute='item') | list }}"
+      when: ldap_on | bool and names | length > 0
+      run_once: true

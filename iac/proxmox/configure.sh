@@ -296,6 +296,8 @@ if [[ "$CLUSTER" == yes ]]; then
   note ""
   ask_cluster_plugins
   note ""
+  ask_cluster_user_store
+  note ""
   note "Observability is Grafana over every cluster VM's metrics and logs, and TAK's and"
   note "PostgreSQL's, in one place, kept for weeks (VictoriaMetrics, VictoriaLogs, Tempo). It"
   note "needs a VM of its own: 2 vCPU, 4 GB of memory and a 60 GB disk."
@@ -307,7 +309,7 @@ if [[ "$CLUSTER" == yes ]]; then
   fi
 else
   MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
-  SERVER_CERT_SIGNER=""; TAK_PLUGINS=no
+  SERVER_CERT_SIGNER=""; TAK_PLUGINS=no; USER_STORE='file'
   WEB_CERT_MODE=""; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; LAB_DNS=""
 fi
 
@@ -390,6 +392,7 @@ PG_FAILSAFE='${PG_FAILSAFE:-true}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
 SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
 TAK_PLUGINS='${TAK_PLUGINS:-no}'
+USER_STORE='${USER_STORE:-file}'
 WEB_CERT_MODE='${WEB_CERT_MODE:-}'
 WEB_DOMAIN='${WEB_DOMAIN:-}'
 WEB_CERT_FILE='${WEB_CERT_FILE:-}'
@@ -558,6 +561,7 @@ fi
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 [[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
 if [[ "${TAK_PLUGINS:-no}" == yes ]]; then set_site_var tak_cluster_plugins true; else unset_site_var tak_cluster_plugins; fi
+if [[ "${USER_STORE:-file}" == directory ]]; then set_site_var cluster_user_store directory; else unset_site_var cluster_user_store; fi
 if [[ -n "${WEB_CERT_MODE:-}" ]]; then
   set_site_var web_cert_mode "$WEB_CERT_MODE"
   set_site_var web_domain "\"${WEB_DOMAIN:-}\""

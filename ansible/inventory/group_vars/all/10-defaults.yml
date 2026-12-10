@@ -14,7 +14,8 @@
 cluster_mode: false
 # cluster_mode only: how users reach TAK. 'file' = each member's UserAuthenticationFile.xml,
 # made equal to the primary's on every ordered restart (cluster-restart.yml); 'directory' =
-# LDAP / Authentik, the files are unused.
+# Authentik on the management VM (cluster-ldap.yml, once Authentik is deployed; configure.sh
+# asks): the files then keep only certificate roles (admin, the cluster operations' certificate).
 cluster_user_store: file
 # cluster_mode only: the VM that runs cluster operations (cluster-ops.yml, roles/cluster_ops):
 # the management VM (mgmt_ip in tofu; the coordinator on Azure).

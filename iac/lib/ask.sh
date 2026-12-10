@@ -261,6 +261,22 @@ ask_server_cert_signer() {
   SERVER_CERT_SIGNER="${choice%% *}"
 }
 
+# ask_cluster_user_store
+#
+# Where the cluster's TAK users are: the members' user files (infra-TAK's default without
+# Authentik), or Authentik on the management VM (cluster-ldap.yml, once Authentik is deployed
+# from the console). Sets USER_STORE (file/directory).
+ask_cluster_user_store() {
+  local USER_FROM_AK
+  note "TAK users can be Authentik's (made in TAK Portal, groups from Authentik) once you deploy"
+  note "Authentik on the management VM; then run cluster-ldap.yml. Or the members' user files,"
+  note "managed with the cluster operations. With Authentik, devices that reconnect while the"
+  note "management VM is down get no TAK groups until they reconnect after it is back."
+  USER_FROM_AK="$([[ "${USER_STORE:-file}" == directory ]] && echo yes || echo no)"
+  ask_yn USER_FROM_AK "TAK users from Authentik (on the management VM)?" "$USER_FROM_AK"
+  USER_STORE="$([[ "$USER_FROM_AK" == yes ]] && echo directory || echo file)"
+}
+
 # ask_cluster_plugins
 #
 # TAK Server plugins in a cluster: TAK's plugin manager on the primary (tak_cluster_plugins).

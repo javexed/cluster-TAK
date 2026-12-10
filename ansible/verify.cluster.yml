@@ -196,6 +196,17 @@
           Guard Dog no longer checks this member, and its /health is stale.
         quiet: true
 
+    # cluster_user_store: directory - TAK signs in through Authentik on the management VM
+    # (cluster-ldap.yml); file - through the user file only.
+    - name: Sign-in - where this member takes passwords from
+      ansible.builtin.command: tak-ca-tool ldap-url /opt/tak/conf/CoreConfig.xml
+      register: signin_url
+      changed_when: false
+      failed_when: >-
+        signin_url.rc != 0 or signin_url.stdout != (
+          ('ldap://' ~ hostvars[groups['management'][0]].ansible_host ~ ':389')
+          if cluster_user_store | default('file') == 'directory' else '')
+
     # tak_cluster_plugins: TAK's plugin manager on the primary, in the cluster (roles/tak_cluster
     # plugins.yml). TAK's own list of plugins comes from it over Ignite.
     - name: Plugins - the plugin manager and its Ignite relay
