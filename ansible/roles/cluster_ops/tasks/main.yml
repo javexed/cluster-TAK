@@ -65,12 +65,14 @@
   loop_control:
     label: "{{ item.item }}"
 
+# 0600, as ssh writes it: the runner's ssh rewrites the file when it learns a host's other
+# key types (UpdateHostKeys), and any other mode would be put back on every run.
 - name: Runner owns its known_hosts
   ansible.builtin.file:
     path: "{{ cluster_ops_home }}/.ssh/known_hosts"
     owner: "{{ cluster_ops_user }}"
     group: "{{ cluster_ops_user }}"
-    mode: '0644'
+    mode: '0600'
 
 - name: Directories for the playbooks
   ansible.builtin.file:
