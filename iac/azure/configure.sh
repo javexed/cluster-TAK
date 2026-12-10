@@ -777,9 +777,11 @@ if [[ "$CLUSTER_MODE" == true ]]; then
   note ""
   ask_server_cert_signer
   note ""
+  ask_cluster_plugins
+  note ""
   ask_infratak_source
 else
-  SERVER_CERT_SIGNER=""
+  SERVER_CERT_SIGNER=""; TAK_PLUGINS=no
   INFRATAK_REPO=""; INFRATAK_REF=""; INFRATAK_VERSION_STR=""
 fi
 
@@ -973,6 +975,7 @@ INFRATAK_REPO='${INFRATAK_REPO:-}'
 INFRATAK_REF='${INFRATAK_REF:-}'
 INFRATAK_VERSION_STR='${INFRATAK_VERSION_STR:-}'
 SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
+TAK_PLUGINS='${TAK_PLUGINS:-no}'
 CA_COUNTRY='${CA_COUNTRY:-}'
 CA_STATE='${CA_STATE:-}'
 CA_CITY='${CA_CITY:-}'
@@ -1120,6 +1123,7 @@ else
 fi
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 [[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
+if [[ "${TAK_PLUGINS:-no}" == yes ]]; then set_site_var tak_cluster_plugins true; else unset_site_var tak_cluster_plugins; fi
 # Whatever preflight found: a standalone binary, or az's own managed copy.
 read -r -a BICEP_CMD <<<"$(bicep_cmd)" || true
 if (( ${#BICEP_CMD[@]} )); then

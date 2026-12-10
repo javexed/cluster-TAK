@@ -196,6 +196,27 @@
           Guard Dog no longer checks this member, and its /health is stale.
         quiet: true
 
+    # tak_cluster_plugins: TAK's plugin manager on the primary, in the cluster (roles/tak_cluster
+    # plugins.yml). TAK's own list of plugins comes from it over Ignite.
+    - name: Plugins - the plugin manager and its Ignite relay
+      ansible.builtin.command: systemctl is-active takserver-plugins tak-plugins-ignite-relay.socket
+      register: plugins_units
+      changed_when: false
+      failed_when: plugins_units.stdout_lines != ['active', 'active']
+      when: tak_cluster_plugins | default(false) | bool and inventory_hostname in groups['tak_primary']
+
+    - name: Plugins - TAK lists the plugins it runs, all started
+      ansible.builtin.command: >-
+        curl -sfk --cert-type P12 --cert /opt/tak/certs/files/admin.p12:{{ tak_cert_password | default('atakatak') }}
+        https://127.0.0.1:8443/Marti/api/plugins/info/all
+      register: plugins_info
+      changed_when: false
+      no_log: true
+      failed_when: >-
+        plugins_info.rc != 0
+        or (plugins_info.stdout | from_json).data | rejectattr('started') | list | length > 0
+      when: tak_cluster_plugins | default(false) | bool and inventory_hostname in groups['tak_primary']
+
     # The same version string the infratak role checked at install; an Update Now moves it.
     - name: infra-TAK - where the console runs
       ansible.builtin.include_tasks: tasks/infratak_console_dir.yml

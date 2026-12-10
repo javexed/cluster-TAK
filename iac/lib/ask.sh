@@ -261,6 +261,17 @@ ask_server_cert_signer() {
   SERVER_CERT_SIGNER="${choice%% *}"
 }
 
+# ask_cluster_plugins
+#
+# TAK Server plugins in a cluster: TAK's plugin manager on the primary (tak_cluster_plugins).
+# Off is infra-TAK's and TAK's cluster as they come. Sets TAK_PLUGINS (yes/no).
+ask_cluster_plugins() {
+  note "TAK Server plugins (jars in /opt/tak/lib) run in TAK's plugin manager. In a cluster it"
+  note "runs on the primary, started after the rest of TAK; it needs a small relay, as TAK's"
+  note "plugin manager only looks for the cluster on 127.0.0.1. No plugins: answer no."
+  ask_yn TAK_PLUGINS "Run TAK Server plugins on the cluster?" "${TAK_PLUGINS:-no}"
+}
+
 # ask_ca_subject
 #
 # The subject of the TAK CA infra-TAK makes (the one 8089 and every client certificate chain
