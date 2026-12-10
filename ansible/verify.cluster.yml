@@ -1,510 +1,291 @@
 ---
-# THE CLUSTER VERIFICATION - dormant. Requires cluster_mode: true and the three-host
-# inventory (inventory/hosts.cluster.yml). Kept because the deviations it checks are
-# real whenever that build returns; it is NOT valid against the basic single-box build,
-# where most of what it asserts deliberately does not exist.
+# The cluster build's checks: is the cluster healthy, and is it still the cluster site.yml
+# built. Read-only and safe any time: it reports and fails, it never repairs (repair is
+# site.yml, or a Cluster operation).
 #
-# The basic build's checks are in verify.yml.
-# Cross-host validation. Run after site.yml and after every upgrade.
+#   ansible-playbook verify.cluster.yml
 #
-# These are Phase 0 tests T2, T3 and T5 turned into repeatable checks. The point of
-# running them from Ansible rather than from a console is that the interesting failures
-# are cross-host: a node whose own view says "all is well" is exactly the node that has
-# been segmented.
+# A play every host fails ends the run, so the first drift found can hide a later one:
+# fix it and run again.
 #
-#   ansible-playbook verify.yml --ask-vault-pass
+# The primary's console, TLS and database checks, and Patroni's, are verify.yml's; this
+# runs them first. The lab's tests (the lab tools) are what break things and watch them
+# recover; this only looks.
 
-- name: Overlay and grid coherence
+- name: The primary, the database and Patroni
+  import_playbook: verify.yml
+
+- name: Every member
   hosts: tak_hosts
   gather_facts: false
   tasks:
 
-    - name: Every peer still has a head-end replication entry
-      ansible.builtin.command: bridge fdb show dev vxlan-tak
-      register: fdb
+    # cluster.json, Guard Dog in cluster mode, and the same role as the inventory.
+    - name: A member Guard Dog recognises
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The members, the other members' addresses, and the cluster's address
+      ansible.builtin.set_fact:
+        members: "{{ groups['tak_hosts'] | reject('in', groups['tak_joining'] | default([])) | list }}"
+        peer_ips: >-
+          {{ groups['tak_hosts'] | reject('in', groups['tak_joining'] | default([]))
+             | map('extract', hostvars, 'ansible_host') | reject('equalto', ansible_host) | list }}
+        # roles/tak_cluster's defaults, unless the inventory sets them.
+        overlay_ip: "{{ tak_overlay_ip | default('10.99.0.' ~ ansible_host.split('.')[-1]) }}"
+        overlay_mtu: "{{ tak_overlay_mtu | default(1450) }}"
+        cluster_address: "{{ (hostvars[groups['tak_lb'][0]].tak_lb_vip | default('')) if groups['tak_lb'] | default([]) else '' }}"
+
+    # Guard Dog's own verdict, the one the load balancers act on: TAK up, 8089 and 8443
+    # listening, the database reachable, NATS linked, this member in the grid.
+    - name: Guard Dog - read this member's health
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+      register: health
+      failed_when: false
+
+    - name: Guard Dog - this member is healthy
+      ansible.builtin.assert:
+        that: health.json.healthy | default(false)
+        fail_msg: >-
+          Guard Dog calls {{ inventory_hostname }} unhealthy, so the load balancers send it
+          nothing. Failing: {{ ((health.json | default({})) | dict2items | rejectattr('value') | map(attribute='key') | join(', '))
+          or (health.msg | default('no answer on 8080')) }}.
+        quiet: true
+
+    - name: TAK - this member's components are running
+      ansible.builtin.shell: |
+        source /opt/tak-guarddog/_gd-tak-lib.sh
+        for c in {{ cluster_member.components | join(' ') }}; do
+          pgrep -f "$(gd_tak_component_pattern "$c")" >/dev/null || echo "$c"
+        done
+      args:
+        executable: /bin/bash
+      register: components_down
+      changed_when: false
+      failed_when: components_down.stdout | length > 0
+
+    # A console TAK deploy, or a TAK upgrade, puts the stock files back.
+    - name: TAK - read CoreConfig and TAKIgniteConfig
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: [/opt/tak/CoreConfig.xml, /opt/tak/TAKIgniteConfig.xml]
+      register: tak_configs
+      no_log: true   # CoreConfig carries the database password
+
+    - name: TAK - still a cluster member, on this cluster's NATS and database
+      ansible.builtin.assert:
+        that:
+          - core is search('<cluster enabled="true" kubernetes="false" natsURL="nats://tak-nats:4222"/>')
+          - core is search('jdbc:postgresql://' ~ (pg_host | regex_escape) ~ ':' ~ pg_port ~ '/' ~ pg_db ~ '"')
+          - ignite is search('clusterEnabled="true"')
+          - ignite is search('clusterKubernetes="false"')
+          - ignite is search('igniteMulticast="true"')
+        quiet: true
+      vars:
+        core: "{{ tak_configs.results[0].content | b64decode }}"
+        ignite: "{{ tak_configs.results[1].content | b64decode }}"
+      no_log: true   # the failure message would print CoreConfig
+
+    # Head-end replication: one all-zeros FDB entry per peer and none for a member that has
+    # left; no snooping, because nothing on this segment queries IGMP.
+    - name: Overlay - read the tunnel, its peers and the bridge
+      ansible.builtin.shell: |
+        ip -d link show vxlan-tak | tr '\n' ' '; echo
+        bridge fdb show dev vxlan-tak | awk '$1 == "00:00:00:00:00:00" && $2 == "dst" {print $3}' | tr '\n' ' '; echo
+        cat /sys/class/net/br-tak/bridge/multicast_snooping
+        ip -4 -br addr show br-tak | awk '{print $3}'
+      args:
+        executable: /bin/bash
+      register: overlay
+      changed_when: false
+      failed_when: overlay.stdout_lines | length < 4
+
+    - name: Overlay - as built
+      ansible.builtin.assert:
+        that:
+          - overlay.stdout_lines[0] is search('mtu ' ~ overlay_mtu ~ ' ')
+          - overlay.stdout_lines[0] is search('nolearning')
+          - overlay.stdout_lines[1].split() | sort == peer_ips | sort
+          - overlay.stdout_lines[2] | trim == '0'
+          - overlay.stdout_lines[3] | trim | regex_replace('/.*', '') == overlay_ip
+        fail_msg: >-
+          The overlay on {{ inventory_hostname }} has drifted: {{ overlay.stdout_lines }}.
+          Expected mtu {{ overlay_mtu }}, nolearning, peers {{ peer_ips | sort }}, snooping 0
+          and {{ overlay_ip }} on br-tak. Run /usr/local/sbin/tak-overlay-up (safe on a running
+          overlay); do not restart tak-overlay, which stops Ignite.
+        quiet: true
+
+    # An MTU fault shows as large messages failing while small ones work.
+    - name: Overlay - every other member answers, full-size and unfragmented
+      ansible.builtin.command: "ping -c 2 -W 2 -M do -s {{ overlay_mtu | int - 28 }} {{ hostvars[item].overlay_ip }}"
+      loop: "{{ members | reject('equalto', inventory_hostname) | list }}"
       changed_when: false
 
-    - name: Assert the peer entries
-      ansible.builtin.assert:
-        that: fdb.stdout is search('00:00:00:00:00:00.*dst ' ~ (item | regex_escape))
-        fail_msg: "Lost the FDB entry for {{ item }} - multicast cannot reach it."
-      loop: "{{ overlay_peers }}"
+    - name: NATS - read this server's routes
+      ansible.builtin.uri:
+        url: "http://{{ overlay_ip }}:8222/routez"
+      register: routez
 
-    # Ignite logs a topology snapshot on every membership change. The server count in
-    # the most recent one is this node's view of the grid.
-    - name: Read this node's view of the Ignite topology
+    - name: NATS - routed to every other member
+      ansible.builtin.assert:
+        that: routed == members | reject('equalto', inventory_hostname) | sort
+        fail_msg: >-
+          {{ inventory_hostname }}'s NATS is routed to {{ routed }}, not to every other member:
+          a message published here does not reach them all.
+        quiet: true
+      vars:
+        routed: "{{ routez.json.routes | map(attribute='remote_name') | unique | sort }}"
+
+    # Ignite logs a topology snapshot on every change; the latest of this run of the server
+    # is this member's view of the grid.
+    - name: Ignite - this member's view of the grid (servers clients)
       ansible.builtin.shell: |
         set -o pipefail
-        docker logs --tail 2000 takserver-messaging 2>&1 \
-          | grep -o 'Topology snapshot \[ver=[0-9]*, locNode=[^,]*, servers=[0-9]*' \
-          | tail -1 | grep -o 'servers=[0-9]*' | cut -d= -f2
+        journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value {{ cluster_member.ignite_unit }})" -o cat \
+          | grep -oE 'Topology snapshot \[ver=[0-9]+[^]]*' \
+          | sed -E 's/.*ver=([0-9]+).*servers=([0-9]+).*clients=([0-9]+).*/\1 \2 \3/' | sort -n | tail -1 | cut -d' ' -f2-
       args:
         executable: /bin/bash
       register: grid
       changed_when: false
-      failed_when: false
 
-    - name: Record the view
-      ansible.builtin.set_fact:
-        grid_servers: "{{ (grid.stdout | trim) | int(default=0) }}"
-
-- name: Compare every node's view of the grid
-  hosts: tak_primary
-  gather_facts: false
-  tasks:
-
-    - name: Collect the views
-      ansible.builtin.set_fact:
-        views: "{{ dict(groups['tak_hosts'] | zip(groups['tak_hosts'] | map('extract', hostvars, 'grid_servers') | list)) }}"
-
-    - name: Show them
-      ansible.builtin.debug:
-        var: views
-
-    # This is the split-brain detector. A partitioned node keeps serving clients with
-    # 8089 listening and nothing reporting an error; the only symptom visible anywhere
-    # is that its grid view disagrees with everyone else's.
-    - name: Assert every node sees the same grid
-      ansible.builtin.assert:
-        that: (views.values() | list | unique | length) == 1
-        fail_msg: >-
-          Nodes disagree about grid membership: {{ views }}. That is a partition. The
-          minority side is serving clients a partial picture. Ignite grids do not merge -
-          the segmented node's TAK containers must be RESTARTED once connectivity is back,
-          not merely reconnected.
-
-    - name: Assert the grid is the expected size
-      ansible.builtin.assert:
-        that: (views.values() | list | first | int) == (groups['tak_hosts'] | length)
-        fail_msg: >-
-          Every node agrees the grid has {{ views.values() | list | first }} servers, but
-          there are {{ groups['tak_hosts'] | length }} hosts. A node is missing from the
-          grid entirely.
-
-- name: Service checks
-  hosts: tak_hosts
-  gather_facts: false
-  tasks:
-
-    - name: NATS is reachable from this node
-      ansible.builtin.wait_for:
-        host: "{{ overlay_self_ip }}"
-        port: 4222
-        timeout: 10
-      failed_when: false
-      register: nats
-
-    - name: Report NATS
-      ansible.builtin.debug:
-        msg: "NATS on {{ inventory_hostname }}: {{ 'reachable' if not nats.failed else 'NOT reachable' }}"
-
-    - name: HAProxy backend states
+    - name: Certificates - the root CA, and this member's certificate
       ansible.builtin.shell: |
-        set -o pipefail
-        echo "show stat" | socat stdio /var/run/haproxy.sock 2>/dev/null \
-          | awk -F, 'NR>1 && $2!="BACKEND" && $2!="FRONTEND" {print $1"/"$2" "$18}'
+        cd /opt/tak/certs/files || exit 1
+        openssl x509 -in root-ca.pem -noout -fingerprint -sha256 | cut -d= -f2
+        openssl x509 -in takserver.pem -noout -ext subjectAltName | tail -1
+        openssl verify -CAfile root-ca.pem -untrusted ca.pem takserver.pem &&
+          openssl x509 -in takserver.pem -noout -checkend {{ 30 * 86400 }}
       args:
         executable: /bin/bash
-      register: haproxy
+      register: certs
       changed_when: false
       failed_when: false
 
-    - name: Report HAProxy
-      ansible.builtin.debug:
-        var: haproxy.stdout_lines
-      when: haproxy.stdout | length > 0
-
-- name: Database checks
-  hosts: tak_primary
-  gather_facts: false
-  tasks:
-
-    # infra-TAK has reported DEPLOYMENT COMPLETE against an empty schema. In external
-    # database mode nothing re-runs SchemaManager when TAK restarts, so this is the only
-    # place the schema is checked after day one.
-    - name: Schema version and table count
-      ansible.builtin.shell: |
-        set -o pipefail
-        PGPASSWORD="$PGPW" psql -h "{{ pg_host }}" -p {{ pg_port }} -U "{{ pg_app_user }}" \
-          -d "{{ pg_db }}" -tAX -c "select (select count(*) from information_schema.tables where table_schema='public') || ',' || coalesce((select max(version::text) from schema_version), 'none')"
-      args:
-        executable: /bin/bash
-      environment:
-        PGPW: "{{ pg_app_password }}"
-      register: schema
-      changed_when: false
-      no_log: true
-
-    - name: Report the schema
-      ansible.builtin.debug:
-        msg: "public tables / schema_version: {{ schema.stdout | trim }}"
-
-    - name: Assert the schema is populated
-      ansible.builtin.assert:
-        that: (schema.stdout | trim).split(',')[0] | int > 40
-        fail_msg: "The cot schema looks empty or partial: {{ schema.stdout | trim }}"
-
-- name: End-to-end picture check
-  hosts: tak_primary
-  gather_facts: false
-  tasks:
-
-    # The only check that actually proves a client on one host can see a client on
-    # another. tak-coherence does this continuously; until it exists this is a
-    # deliberate gap rather than a silent one.
-    - name: Run the tak-coherence self-test
-      ansible.builtin.command: /usr/local/sbin/tak-coherence --selftest
-      register: coherence
-      changed_when: false
-      failed_when: coherence.rc not in [0, 2]
-      when: tak_coherence_installed | default(false)
-
-    - name: Note the gap while tak-coherence is not yet built
-      ansible.builtin.debug:
-        msg: >-
-          No end-to-end CoT check ran. Grid membership agreeing is necessary but not
-          sufficient - it does not prove a device on host 1 is visible to a device on
-          host 3. That proof is tak-coherence's job (Phase 1).
-      when: not (tak_coherence_installed | default(false))
-
-# ---------------------------------------------------------------------------
-# Deviation register - re-assert the base design changes.   tags: drift
-#
-#   ansible-playbook verify.yml --tags drift --ask-vault-pass
-#
-# Everything above checks that the cluster is HEALTHY. This play checks something
-# different: that the cluster is still SHAPED the way we built it.
-#
-# We fork neither infra-TAK nor TAK Server, so there is no merge to go wrong. What
-# goes wrong is quieter - infra-TAK re-asserts its own assumptions over ours, and
-# none of it reports an error. Update Now re-deploys Guard Dog and reconfigures
-# Authentik; selfheal_ip.py runs as ExecStartPre on every console start; the
-# hardening passes rewrite file permissions; a console TAK deploy re-extracts
-# /opt/tak and runs `rm -rf /opt/tak/certs/files` on the way past.
-#
-# Each task below is one line of docs/deviation-register.md (D1-D13). Read-only: this
-# play reports and fails, it never repairs. Repair is site.yml's job.
-# ---------------------------------------------------------------------------
-
-- name: Deviation register - per host
-  hosts: tak_hosts
-  gather_facts: false
-  tags: [drift]
-  tasks:
-
-    # D1 - a console TAK deploy re-extracts the bundle and re-points this symlink.
-    # If the target moved, assume everything under /opt/tak was replaced with stock.
-    - name: D1 - /opt/tak points at the pinned bundle
-      ansible.builtin.command: readlink -f /opt/tak
-      register: d1
-      changed_when: false
-
-    - name: D1 - assert the bundle version
-      ansible.builtin.assert:
-        that: tak_bundle_version in d1.stdout
-        fail_msg: >-
-          /opt/tak -> {{ d1.stdout }}, expected a {{ tak_bundle_version }} bundle. A console
-          TAK deploy re-extracts the bundle and re-points this symlink, taking CoreConfig.xml,
-          TAKIgniteConfig.xml and UserAuthenticationFile.xml with it. Treat this host as
-          reverted to stock and rebuild it from site.yml.
-
-    # CoreConfig carries the martiuser password, so every read of it is no_log.
-    - name: Read CoreConfig and TAKIgniteConfig
-      ansible.builtin.command: "cat {{ item }}"
-      register: cfgs
-      loop:
-        - /opt/tak/CoreConfig.xml
-        - /opt/tak/TAKIgniteConfig.xml
-      changed_when: false
-      failed_when: false
-      no_log: true
-
-    - name: Keep the two files as facts
-      ansible.builtin.set_fact:
-        coreconfig: "{{ cfgs.results[0].stdout | default('') }}"
-        igniteconfig: "{{ cfgs.results[1].stdout | default('') }}"
-      no_log: true
-
-    # D2 - cluster mode on, Kubernetes off, multicast on. This is the configuration
-    # nobody else runs, and it is the first thing a redeploy reverts.
-    - name: D2 - cluster mode is still configured
+    - name: Certificates - signed by the root, naming the member and the cluster, not expiring
       ansible.builtin.assert:
         that:
-          - coreconfig is search('<cluster')
-          - igniteconfig is search('clusterEnabled="true"')
-          - igniteconfig is search('clusterKubernetes="false"')
-          - igniteconfig is search('igniteMulticast="true"')
+          - certs.rc == 0
+          - ('IP Address:' ~ ansible_host ~ ',') in san
+          - ('DNS:' ~ tak_cluster_name ~ ',') in san
+          - cluster_address == '' or ('IP Address:' ~ cluster_address ~ ',') in san
         fail_msg: >-
-          Cluster configuration is missing or reverted. Without it this node forms a
-          one-host Ignite grid of its own JVMs and serves a private picture, with 8089
-          listening and nothing reporting an error.
+          {{ inventory_hostname }}'s takserver.pem is not signed by this cluster's root CA, does not
+          name {{ ansible_host }}, {{ tak_cluster_name }} and {{ cluster_address or 'the cluster address' }},
+          or expires within 30 days: {{ certs.stdout_lines + certs.stderr_lines }}. Clients reaching
+          it through the load balancers would refuse it.
+        quiet: true
+      vars:
+        san: "{{ (certs.stdout_lines[1] | default('')) ~ ',' }}"
 
-    # D3 - the console's container deploy path has NO external-database support: it
-    # always starts a local takserver_db and points CoreConfig at `tak-database`.
-    - name: D3 - CoreConfig still points at the managed database
-      ansible.builtin.assert:
-        that:
-          - coreconfig is search(pg_host | regex_escape)
-          - coreconfig is search(':' ~ tak_db_port ~ '/' ~ pg_db)
-          - not (coreconfig is search('tak-database'))
-        fail_msg: >-
-          CoreConfig no longer points at {{ pg_host }}:{{ tak_db_port }}/{{ pg_db }}. The
-          console's container deploy has no external-database branch - it stands up a local
-          PostgreSQL and repoints CoreConfig at it. This node is serving from an empty
-          local database while still in the load balancer pool.
-
-    # D4 - names that must not exist here.
-    - name: D4 - list containers
-      ansible.builtin.command: docker ps -a --format '{% raw %}{{.Names}}{% endraw %}'
-      register: d4
+    # The same version string the infratak role checked at install; an Update Now moves it.
+    - name: infra-TAK - read the version
+      ansible.builtin.command: "grep -m1 '^VERSION' {{ infratak_install_dir }}/app.py"
+      register: infratak_line
       changed_when: false
 
-    - name: D4 - assert no stock single-container or local-database layout
+    - name: infra-TAK - the version this automation was written against
       ansible.builtin.assert:
-        that: item not in d4.stdout_lines
+        that: infratak_version_str in infratak_line.stdout
         fail_msg: >-
-          Container `{{ item }}` exists on {{ inventory_hostname }}. infra-TAK knows one TAK
-          container called `takserver` and a local `takserver_db`; both mean a console deploy
-          has run here and replaced the cluster layout.
-      loop: "{{ tak_forbidden_containers }}"
-
-    # D5 - the per-role containers. config and plugins are a floating singleton and
-    # are counted cluster-wide in the next play, not here.
-    - name: D5 - the per-role containers are running
-      ansible.builtin.assert:
-        that: item in d4.stdout_lines
-        fail_msg: "{{ item }} is not present on {{ inventory_hostname }}."
-      loop: "{{ tak_role_containers }}"
-
-    - name: D5 - record which singletons are here
-      ansible.builtin.set_fact:
-        singletons_here: "{{ tak_singleton_containers | select('in', d4.stdout_lines) | list }}"
-
-    # D6 - the shared certificate store. A console TAK deploy runs
-    # `rm -rf /opt/tak/certs/files` unconditionally before makeRootCa.sh, and on this
-    # design that path is the Azure Files share holding the fleet CA.
-    - name: D6 - the certificate store is the shared mount
-      ansible.builtin.command: findmnt -no FSTYPE,OPTIONS /opt/tak/certs/files
-      register: d6
-      changed_when: false
-      failed_when: false
-
-    - name: D6 - assert the mount, and read-only off the cert primary
-      ansible.builtin.assert:
-        that:
-          - d6.rc == 0
-          - "'cifs' in d6.stdout"
-          - (inventory_hostname in groups['tak_primary']) or ('ro,' in d6.stdout or d6.stdout is search('[, ]ro$'))
-        fail_msg: >-
-          /opt/tak/certs/files is not the shared read-only mount ({{ d6.stdout | default('not mounted') }}).
-          Read-write off the cert primary means one console TAK deploy can delete the CA,
-          the truststore and every issued certificate for the whole fleet.
-
-    - name: D6 - fingerprint the shared root CA
-      ansible.builtin.shell: >-
-        openssl x509 -in /opt/tak/certs/files/{{ tak_root_ca_name }}.pem
-        -noout -fingerprint -sha256
-      args:
-        executable: /bin/bash
-      register: d6fp
-      changed_when: false
-      failed_when: false
-
-    # D7 - infra-TAK assumes the Authentik LDAP outpost on 127.0.0.1:389. Ours is on
-    # the services host, and since LDAP is ON this is on the path for new connections.
-    - name: D7 - LDAP points at the services host
-      ansible.builtin.assert:
-        that:
-          - coreconfig is search(ldap_expected_url | regex_escape)
-          - not (coreconfig is search('127.0.0.1:389'))
-        fail_msg: >-
-          CoreConfig's ldap url is not {{ ldap_expected_url }}. infra-TAK's own LDAP wiring
-          writes the localhost outpost address, which does not exist on a TAK host.
-      when: ldap_expected_url | length > 0
-
-    # D8 - Guard Dog is deliberately not here. Its 8089 and Process monitors restart a
-    # node without draining it, the Process monitor cannot pass where the singletons are
-    # absent, and its DB maintenance timers all point at one shared database.
-    - name: D8 - Guard Dog is not installed on a TAK host
-      ansible.builtin.stat:
-        path: /opt/tak-guarddog
-      register: d8
-      when: not guarddog_on_tak_hosts
-
-    - name: D8 - assert Guard Dog is absent
-      ansible.builtin.assert:
-        that: not d8.stat.exists
-        fail_msg: >-
-          Guard Dog is installed on {{ inventory_hostname }}. An infra-TAK Update Now
-          re-deploys it automatically, which also restores the per-host auto-VACUUM timer
-          against the shared database and the LE certificate watcher for a keystore that
-          does not exist here.
-      when: not guarddog_on_tak_hosts
-
-    # D9 - one database, so one owner for VACUUM, retention and repack.
-    - name: D9 - which database maintenance timers are enabled here
-      ansible.builtin.shell: >-
-        systemctl list-timers --all --no-legend
-        | grep -Eo 'tak(autovacuum|retention|dbrepack|cotdbguard)[a-z]*\.timer' | sort -u
-      args:
-        executable: /bin/bash
-      register: d9
-      changed_when: false
-      failed_when: false
-
-    # D10 - the console version is pinned. This is the check that catches Update Now.
-    - name: D10 - infra-TAK is on the pinned release
-      ansible.builtin.command: git -C {{ infratak_install_dir }} describe --tags
-      register: d10
-      changed_when: false
-      failed_when: false
-
-    - name: D10 - assert the pinned release
-      ansible.builtin.assert:
-        that: d10.stdout | trim == infratak_version
-        fail_msg: >-
-          infra-TAK on {{ inventory_hostname }} is {{ d10.stdout | trim }}, pinned is
-          {{ infratak_version }}. Somebody clicked Update Now. Re-run site.yml and then this
-          play - the update re-deploys Guard Dog, reconfigures Authentik, and runs
-          selfheal_ip.py on the console restart.
+          infra-TAK on {{ inventory_hostname }} reports {{ infratak_line.stdout | trim }}, pinned
+          at {{ infratak_version_str }}. Somebody updated it from the console: the update
+          redeploys Guard Dog, and site.yml has to put the member's cluster settings back.
+        quiet: true
       when: infratak_enforce_version | bool
 
-    # D11 - selfheal_ip.py runs as the console's ExecStartPre on EVERY start. With no
-    # public IP its detection falls through to ipify (which returns the NAT gateway's
-    # address, not ours) and then to `hostname -I`, which can hand back the br-tak
-    # address. On a change it rewrites settings and rescopes the firewall.
-    - name: D11 - read the console's own idea of this host
-      ansible.builtin.shell: >-
-        grep -o '"\(server_ip\|fqdn\|ssl_mode\)": *"[^"]*"'
-        {{ infratak_install_dir }}/.config/settings.json | tr -d ' ' | tr '\n' ' '
-      args:
-        executable: /bin/bash
-      register: d11
-      changed_when: false
-      failed_when: false
-      no_log: true
-
-    - name: D11 - assert the console still knows its own address and name
-      ansible.builtin.assert:
-        that:
-          - d11.stdout is search('"server_ip":"' ~ (ansible_host | regex_escape) ~ '"')
-          - d11.stdout is search('"fqdn":"' ~ (tak_service_fqdn | regex_escape) ~ '"')
-        fail_msg: >-
-          The console's settings no longer match this host (expected server_ip
-          {{ ansible_host }}, fqdn {{ tak_service_fqdn }}). selfheal_ip.py rewrites both on
-          any detected IP change and rescopes the firewall to match - check the console
-          firewall rules before anything else.
-
-    # D12 - the overlay, re-asserted after reboots and updates rather than only at build.
-    - name: D12 - overlay link properties
-      ansible.builtin.shell: |
-        set -o pipefail
-        ip -d link show vxlan-tak | tr '\n' ' '
-        echo -n " snooping="
-        cat /sys/class/net/br-tak/bridge/multicast_snooping 2>/dev/null || echo "?"
-      args:
-        executable: /bin/bash
-      register: d12
+    # A cluster is patched one VM at a time, by the OS-patch operation.
+    - name: OS - automatic upgrades
+      ansible.builtin.command: systemctl is-enabled unattended-upgrades.service apt-daily-upgrade.timer
+      register: auto_upgrades
       changed_when: false
       failed_when: false
 
-    - name: D12 - assert MTU, nolearning and snooping
+    - name: OS - off, unless os_auto_upgrades turns them on
       ansible.builtin.assert:
-        that:
-          - d12.stdout is search('mtu ' ~ overlay_mtu)
-          - d12.stdout is search('nolearning')
-          - d12.stdout is search('snooping=0')
+        that: ('enabled' in auto_upgrades.stdout_lines) == (os_auto_upgrades | default(false) | bool)
         fail_msg: >-
-          Overlay link properties have drifted: {{ d12.stdout | trim }}. Expected mtu
-          {{ overlay_mtu }}, nolearning, multicast_snooping=0. An MTU fault here presents as
-          large messages failing while small ones work.
+          Automatic upgrades on {{ inventory_hostname }}: {{ auto_upgrades.stdout_lines }}. Each
+          VM's own timer restarts services on every VM at once, in no order. site.yml
+          (roles/os_updates) switches them back.
+        quiet: true
 
-    # D13 - App Insights must reach its endpoint privately or not at all.
-    - name: D13 - the ingestion endpoint resolves privately
-      ansible.builtin.command: getent hosts {{ appinsights_ingest_host }}
-      register: d13
-      changed_when: false
-      failed_when: false
-      when: enable_appinsights | bool and (appinsights_ingest_host | length > 0)
-
-    - name: D13 - assert a private address
-      ansible.builtin.assert:
-        that: d13.stdout.split()[0] is match('^10\.')
-        fail_msg: >-
-          {{ appinsights_ingest_host }} resolves to {{ d13.stdout.split()[0] | default('nothing') }},
-          not a private address. The private DNS zone link for privatelink.monitor.azure.com
-          is missing, so the agent is trying to reach the public internet and telemetry is
-          being dropped silently.
-      when: enable_appinsights | bool and (appinsights_ingest_host | length > 0)
-
-- name: Deviation register - cluster wide
+- name: The cluster as a whole
   hosts: tak_primary
   gather_facts: false
-  tags: [drift]
   tasks:
 
-    # D5 - exactly one holder of the floating singleton, or none while the advisory
-    # lease is still unbuilt. Two holders means two config services against one database.
-    - name: D5 - count singleton holders
-      ansible.builtin.set_fact:
-        singleton_holders: >-
-          {{ dict(groups['tak_hosts']
-             | zip(groups['tak_hosts'] | map('extract', hostvars, 'singletons_here') | list))
-             | dict2items | selectattr('value', 'ne', []) | list }}
-
-    - name: D5 - report the singleton holders
-      ansible.builtin.debug:
-        var: singleton_holders
-
-    - name: D5 - assert at most one holder
+    # A partitioned member keeps serving with 8089 listening and nothing reporting an error;
+    # the symptom is a grid view that disagrees with the others. Ignite grids do not merge:
+    # once connectivity is back, the smaller side needs the ordered restart.
+    - name: Every member sees the same, whole grid
       ansible.builtin.assert:
-        that: singleton_holders | length <= 1
+        that: views.values() | unique | list == [expected]
         fail_msg: >-
-          config/plugins are running on more than one host: {{ singleton_holders }}. They are
-          a floating singleton held by a Postgres advisory lease; two holders means two
-          config services writing to one database.
+          Grid views (servers clients) {{ views }}, expected "{{ expected }}": one server per
+          member and one client per TAK component. A partition, or a component out of the grid.
+        quiet: true
+      vars:
+        views: "{{ dict(members | zip(members | map('extract', hostvars, ['grid', 'stdout']))) }}"
+        expected: >-
+          {{ members | length }} {{ members | map('extract', hostvars, ['cluster_member', 'components']) | map('length') | sum }}
 
-    # D6 - every host must see the same CA. Different fingerprints mean a host generated
-    # its own, which is what a console TAK deploy does after deleting the share's contents.
-    - name: D6 - compare root CA fingerprints across hosts
-      ansible.builtin.set_fact:
-        ca_fps: "{{ groups['tak_hosts'] | map('extract', hostvars, ['d6fp', 'stdout']) | map('trim') | list }}"
-
-    - name: D6 - assert one CA across the cluster
+    - name: Every member has the same root CA
       ansible.builtin.assert:
-        that: (ca_fps | unique | length) == 1 and (ca_fps | first | length) > 0
-        fail_msg: >-
-          The hosts do not agree on the root CA: {{ ca_fps }}. Devices enrolled against one
-          CA will fail to authenticate against a node holding another. Stop and establish
-          which fingerprint is the fleet's before restarting anything.
+        that: cas.values() | unique | list | length == 1
+        fail_msg: "The members disagree on the root CA (SHA-256): {{ cas }}"
+        quiet: true
+      vars:
+        cas: "{{ dict(members | zip(members | map('extract', hostvars, ['certs', 'stdout_lines', 0]))) }}"
 
-    # D9 - one database, one maintenance owner.
-    - name: D9 - collect maintenance timers from every host
-      ansible.builtin.set_fact:
-        maint: >-
-          {{ dict(groups['tak_hosts']
-             | zip(groups['tak_hosts'] | map('extract', hostvars, ['d9', 'stdout_lines']) | list))
-             | dict2items | selectattr('value', 'ne', []) | list }}
+- name: Load balancers
+  hosts: tak_lb
+  gather_facts: false
+  tasks:
 
-    - name: D9 - report the maintenance owners
-      ansible.builtin.debug:
-        var: maint
+    - name: HAProxy and keepalived are running
+      ansible.builtin.command: systemctl is-active haproxy keepalived
+      changed_when: false
 
-    - name: D9 - assert at most one owner
+    - name: Does this one hold the cluster address
+      ansible.builtin.shell: ip -4 -br addr | grep -qwF '{{ tak_lb_vip }}' && echo yes || echo no
+      register: holds_vip
+      changed_when: false
+
+    - name: Exactly one load balancer holds the cluster address
+      ansible.builtin.assert:
+        that: holders | length == 1
+        fail_msg: "{{ tak_lb_vip }} is held by {{ holders or 'no load balancer' }}."
+        quiet: true
+      vars:
+        holders: >-
+          {{ ansible_play_hosts | zip(ansible_play_hosts | map('extract', hostvars, ['holds_vip', 'stdout']))
+             | selectattr('1', 'equalto', 'yes') | map(attribute='0') | list }}
+      run_once: true
+
+    - name: Read HAProxy's backends
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:8404/;csv"
+        return_content: true
+      register: stats
+      when: tak_lb_stats | default(true) | bool
+
+    # Every member UP in every TAK backend, except one still joining (held, so MAINT), and
+    # exactly one database server, the Patroni leader, UP in pg_primary.
+    - name: Every member in service, and one database leader
       ansible.builtin.assert:
         that:
-          - maint | length <= 1
-          - (db_maintenance_owner | length == 0) or (maint | length == 0) or (maint | first).key == db_maintenance_owner
+          - tak_down | length == 0
+          - pg_up | length == 1 or not stats.content is search('^pg_primary,', multiline=true)
         fail_msg: >-
-          Database maintenance timers are enabled on {{ maint | map(attribute='key') | list }};
-          expected {{ db_maintenance_owner | default('none', true) }}. Three hosts now share one
-          database - this is three concurrent VACUUM, retention and repack runs against it, and
-          a Guard Dog deploy or an Update Now reinstates them without asking.
-
-    - name: Deviation register summary
-      ansible.builtin.debug:
-        msg: >-
-          Deviation register D1-D13 passed. Checks that are deliberately NOT covered here:
-          the services host (Authentik compose host, pgbouncer, Guard Dog's own config),
-          the firewall source scoping selfheal_ip.py can rewrite, and the enterprise PKI certificate
-          expiry for 8446. See the register document for what covers those instead.
+          {{ inventory_hostname }}: TAK servers not UP {{ tak_down }}; pg_primary UP {{ pg_up }}.
+          A member's Guard Dog health says why it is out.
+        quiet: true
+      vars:
+        rows: "{{ stats.content.splitlines() | reject('match', '#') | map('split', ',') | list }}"
+        servers: "{{ rows | rejectattr('1', 'in', ['FRONTEND', 'BACKEND']) | list }}"
+        tak_down: >-
+          {{ servers | selectattr('0', 'match', 'tak_') | rejectattr('1', 'in', groups['tak_joining'] | default([]))
+             | rejectattr('17', 'equalto', 'UP') | map('join', ' ') | list }}
+        pg_up: "{{ servers | selectattr('0', 'equalto', 'pg_primary') | selectattr('17', 'equalto', 'UP') | map(attribute='1') | list }}"
+      when: tak_lb_stats | default(true) | bool

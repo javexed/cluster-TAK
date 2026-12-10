@@ -669,8 +669,9 @@ trusting only the CA it should have, and 8446 through the VIP compared by finger
    edits the members' files only for a cluster without a directory.
 4. **Earlier high-availability work:** this continues it. The archived control-plane code
    (coordinator bootstrap, `tak-heal`; Docker-era) is not available, so the operations are built
-   from the lab's native-cluster playbooks, which are the tested code. `ansible/chaos.yml` is
-   already in this repo.
+   from the lab's native-cluster playbooks, which are the tested code. The Docker-era
+   `ansible/chaos.yml` is gone: the lab's failover tests break the cluster and watch it recover,
+   and `ansible/verify.cluster.yml` checks it read-only.
 5. **OS patches (decided, 2026-12-06):** no automatic upgrades on cluster VMs. Patches are
    started from infra-TAK as operation 7, and Nuthatch alerts when patches or a reboot are
    waiting. With config on two members (above) the primary is patched like any member, without

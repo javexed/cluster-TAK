@@ -5,7 +5,7 @@
 #   ansible-playbook verify.yml --tags drift --ask-vault-pass
 #
 # Read-only. It reports and fails; it never repairs. Repair is site.yml plus the
-# console. The cluster register lives in verify.cluster.yml and is dormant.
+# console. A cluster build runs verify.cluster.yml, which runs this first.
 
 - name: Deviation register - basic build
   hosts: tak_primary
@@ -212,19 +212,21 @@
           Guard Dog is missing. In this build it is the monitoring, the restart-loop
           discipline, the boot sequencer and the certificate-expiry alerting.
 
-    - name: infra-TAK - pinned version
-      # The live copy belongs to takwerx; git refuses another owner's repo without this.
-      ansible.builtin.command: git -c safe.directory='*' -C {{ infratak_console_dir }} describe --tags
-      register: infratak_tag
+    # The version string the infratak role checked at install. Not `git describe`: a pin
+    # may be a branch, and an Update Now moves this string either way.
+    - name: infra-TAK - read the version
+      ansible.builtin.command: "grep -m1 '^VERSION' {{ infratak_console_dir }}/app.py"
+      register: infratak_line
       changed_when: false
 
     - name: infra-TAK - assert the pin
       ansible.builtin.assert:
-        that: infratak_tag.stdout | trim == infratak_version
+        that: infratak_version_str in infratak_line.stdout
         fail_msg: >-
-          infra-TAK is at {{ infratak_tag.stdout | trim }}, pinned at
-          {{ infratak_version }}. Never let the console's Update Now move a life-safety
+          infra-TAK reports {{ infratak_line.stdout | trim }}, pinned at
+          {{ infratak_version_str }}. Never let the console's Update Now move a life-safety
           system silently - snapshot, read the release notes, then raise the pin here.
+      when: infratak_enforce_version | bool
 
     # Same test as preflight: by what the disk IS, not what the kernel named it. Azure
     # can enumerate the whole-disk data disk as /dev/sda, and Proxmox uses /dev/vda.

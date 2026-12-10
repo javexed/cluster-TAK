@@ -15,9 +15,9 @@ and automating it before Phase 0 tests T2 and T4 have answered would be automati
 ```
 ansible/
   site.yml                    build
-  verify.yml                  drift check for the basic build, safe any time
-  verify.cluster.yml          drift check for the (dormant) cluster build
-  chaos.yml                   cluster failure drills - cluster only
+  verify.yml                  health and drift check for a single server build, safe any time
+  verify.cluster.yml          the same for a cluster build: runs verify.yml, then the members,
+                              the grid and the load balancers
   cluster-restart.yml         cluster operation: ordered restart of every member
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA

@@ -301,10 +301,10 @@ private_endpoint_hosts: {}
 # The name clients use for a cluster (roles/tak_cluster puts it on every member's server
 # certificate, beside the load balancers' address): the site's TAK name.
 tak_cluster_name: "{{ tak_service_fqdn | default('tak.local') }}"
+# Its name on the console's Cluster operations page (roles/cluster_ops).
+cluster_name: "tak-dev"
 
-# --- overlay (cluster_mode only; must match the Bicep parameters) -----------
-overlay_peers: "{{ groups['tak_hosts'] | map('extract', hostvars, 'overlay_self_ip') | reject('equalto', overlay_self_ip) | list }}"
-overlay_mtu: 1450
+# --- Docker: preflight refuses a host where infra-TAK's network already exists ---
 docker_network_name: tak-cluster
 docker_network_subnet: 10.80.0.0/16
 
@@ -332,54 +332,9 @@ lease_db_port: 5432
 authentik_db_conn_limit: 100
 # authentik_db_password lives in 99-vault.yml
 
-# --- chaos testing ----------------------------------------------------------
-cluster_name: "tak-dev"
-cluster_is_production: false
-# Flip to true once tak-coherence --probe-start exists. Until then chaos.yml verifies
-# recovery but cannot prove clients kept seeing each other through a fault.
-cot_probe_available: false
-chaos_drain_seconds: 60
-chaos_detect_seconds: 120
-chaos_heal_seconds: 300
-
 # --- Application Insights ---------------------------------------------------
 # Off by default. Turning it on attaches a Java agent to every TAK JVM, which changes
 # their command lines - confirm Guard Dog's Process monitor still recognises them.
 enable_appinsights: false
 # appinsights_connection_string is the Bicep output; keep it in 99-vault.yml.
 appinsights_sampling_percentage: 10
-
-# --- deviation register (see docs/deviation-register.md) ---------------------
-# These describe the base-design assumptions we deliberately break. verify.yml's
-# `drift` play asserts every one of them; the register explains why each exists.
-# Changing a value here without changing the register is how the two drift apart.
-
-# D1 - the bundle /opt/tak must be symlinked at. Pinned, like the console version.
-tak_bundle_version: "5.6-RELEASE-22"
-
-# D5 - the per-role containers. infra-TAK knows one container called `takserver`;
-# we run four, and two of them are a floating singleton held by the advisory lease.
-tak_role_containers:      [takserver-messaging, takserver-api]
-tak_singleton_containers: [takserver-config, takserver-plugins]
-
-# D4 - names that must NOT exist on a cluster host. `takserver` is infra-TAK's
-# monolithic container; takserver_db / tak-database mean a console deploy has put a
-# local PostgreSQL back and repointed CoreConfig at it.
-tak_forbidden_containers: [takserver, takserver_db, tak-database]
-
-# D7 - infra-TAK wires TAK to an Authentik LDAP outpost on 127.0.0.1:389. Ours is on
-# the services host. Empty ldap_expected_url skips the check (LDAP not yet wired).
-ldap_expected_url: ""
-
-# D8 - RECOMMENDED, NOT YET DECIDED. site.yml still installs Guard Dog on every host, so
-# D8 fails until the decision is made and site.yml changed. Set true to park the check.
-guarddog_on_tak_hosts: false
-
-# D9 - infra-TAK installs auto-VACUUM, retention and repack timers per host. Three
-# hosts now share ONE database. Exactly one owner, or none while the lease is unbuilt.
-db_maintenance_owner: ""
-
-# D13 - the ingestion host from the App Insights connection string. It must resolve to
-# a private address through privatelink.monitor.azure.com, or the agent is trying to
-# reach the public internet and silently dropping telemetry.
-appinsights_ingest_host: ""
