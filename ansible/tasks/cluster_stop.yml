@@ -3,6 +3,11 @@
 # Included by a play on tak_hosts after tasks/cluster_member_check.yml: Guard Dog's alerts are
 # held for 20 minutes, and each member's components stop with Guard Dog's gd_cluster_stop (only
 # TAK's own JVMs, never the member's Ignite server). Guard Dog leaves a stopped member alone.
+# Then wait until the Ignite servers have dropped TAK's processes from the grid: they are
+# killed (-9), so they never leave it, and the servers notice only when the failure detection
+# times out (about 30 s). A config process started before that finds the old one's
+# distributed-configuration service still listed and deploys none; when the old one is dropped
+# the service goes with it, and no messaging or API process starts again (lab, 2026-12-10).
 - name: Hold Guard Dog's alerts for the restart
   ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 20 cluster ordered restart
   args:
@@ -23,3 +28,22 @@
   args:
     executable: /bin/bash
   changed_when: true
+
+- name: The grid has let go of TAK's processes
+  # This server's newest "Topology snapshot" (the highest ver, of the running process's own
+  # lines, as in tasks/cluster_ignite_restart.yml) counts no clients: TAK's processes are the
+  # only clients, and every member's are stopped. Members whose Ignite runs inside TAK's own
+  # JVMs (no ignite_unit) have no grid left to wait for.
+  ansible.builtin.shell: |
+    set -o pipefail
+    journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value {{ cluster_member.ignite_unit }})" -o cat \
+      | grep -oE 'Topology snapshot \[ver=[0-9]+[^]]*clients=[0-9]+' \
+      | sed -E 's/.*ver=([0-9]+).*clients=([0-9]+)/\1 \2/' | sort -n | tail -1 | cut -d' ' -f2
+  args:
+    executable: /bin/bash
+  register: ignite_clients
+  until: ignite_clients.stdout | trim == '0'
+  retries: 24
+  delay: 5
+  changed_when: false
+  when: cluster_member.ignite_unit is defined
