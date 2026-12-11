@@ -1,7 +1,8 @@
 ---
 # Cluster operation 4: TAK users and groups, when the cluster keeps them in the members'
 # UserAuthenticationFile.xml (cluster_user_store: file). With a directory (LDAP / Authentik)
-# users are the directory's, and this refuses.
+# users are the directory's, and this refuses: cluster-directory-user.yml disables, enables and
+# removes them.
 #
 #   ansible-playbook -i inventory/hosts.cluster.yml cluster-user-add.yml -e username=alice -e user_groups=ops,blue -e role=user
 #   ansible-playbook ... cluster-user-groups.yml   -e username=alice -e user_groups=ops

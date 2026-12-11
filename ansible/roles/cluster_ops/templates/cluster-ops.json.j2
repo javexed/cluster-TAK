@@ -4,7 +4,8 @@
   'inventory': cluster_ops_dir ~ '/inventory.yml',
   'playbook_dir': cluster_ops_dir,
   'operations': cluster_ops_operations
-                + (cluster_ops_user_operations if cluster_user_store | default('file') == 'file' else []),
+                + (cluster_ops_user_operations if cluster_user_store | default('file') == 'file'
+                   else cluster_ops_directory_user_operations),
   'monitoring': cluster_ops_monitoring,
   'web_cert': cluster_ops_web_cert,
 } | to_nice_json(indent=2) }}

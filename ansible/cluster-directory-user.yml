@@ -1,0 +1,269 @@
+---
+# Cluster operation: disable, enable or remove a TAK user whose account is Authentik's
+# (cluster_user_store: directory, cluster-ldap.yml). The user operations of cluster-user.yml
+# are for the user files and refuse here.
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-directory-user-disable.yml -e username=alice
+#   ansible-playbook ... cluster-directory-user-enable.yml -e username=alice
+#   ansible-playbook ... cluster-directory-user-remove.yml -e username=alice
+#
+# Those three set user_action and import this.
+#
+# Deactivating a user in Authentik stops their password: no sign-in, no new certificate. It does
+# not stop a certificate they already have: Authentik's LDAP outpost still returns an inactive
+# user with their groups, and TAK does not ask whether the user is active (lab, 2026-12-11).
+# So disable also takes the user out of their tak_ groups, keeping the groups' names on the
+# user (attribute infratak_tak_groups) for enable to put back. A device that is connected keeps
+# its groups until it reconnects (the lab's held one still had them after 3 minutes), and TAK
+# has no call that ends a client's connection (its subscriptions/delete removes static
+# subscriptions only). So every member closes that user's connections, found by the source TAK
+# reports for them (tak-ca-tool user-connections); the device reconnects with no groups, seeing
+# and seen by nobody. They are looked for before Authentik changes, for 75 seconds as TAK lists
+# connections late, by the user's name and their devices (the clients TAK enrolled them from);
+# then once more by their devices, as TAK blanks the name once the user is disabled.
+#
+# Nothing restarts, and enable takes a minute or so to show: a device gets its groups back when
+# it next connects.
+#
+# remove ends it for good: every certificate TAK issued the user is revoked (the members check
+# revocation: infra-TAK's x509checkRevocation), their connections are closed, and the user is
+# deleted from Authentik. Certificates made outside TAK's enrolment (the client-cert operation's
+# files) are not in TAK's list: revoke those on the CA.
+- name: The user in Authentik
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    ak_api: http://127.0.0.1:9090/api/v3/core
+  tasks:
+    - name: A directory, a user, an action
+      ansible.builtin.assert:
+        that:
+          - cluster_user_store | default('file') == 'directory'
+          - user_action | default('') in ['disable', 'enable', 'remove']
+          - username is defined
+          - username is match('^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$')
+          - username not in ['webadmin', 'akadmin', 'adm_ldapservice']
+        fail_msg: >-
+          Give -e username=<a user of Authentik's, not webadmin or a service account>, on a cluster
+          whose users are Authentik's (cluster_user_store: directory; now
+          {{ cluster_user_store | default('file') }}).
+        quiet: true
+
+    - name: Where the console lives
+      ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
+
+    - name: The console user's home
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ infratak_console_user }}"
+
+    - name: Authentik's API token
+      ansible.builtin.command: >-
+        sed -nE 's/^AUTHENTIK_BOOTSTRAP_TOKEN=["]?([^"]*)["]?$/\1/p'
+        {{ getent_passwd[infratak_console_user][4] }}/authentik/.env
+      register: ak_token
+      changed_when: false
+      failed_when: ak_token.stdout == ''
+      no_log: true
+
+    - name: The user as it is
+      ansible.builtin.uri:
+        url: "{{ ak_api }}/users/?username={{ username | urlencode }}"
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+      register: ak_found
+      no_log: true
+
+    - name: The user exists
+      ansible.builtin.assert:
+        that: ak_found.json.results | length == 1
+        fail_msg: No user {{ username }} in Authentik.
+        quiet: true
+
+    - name: What the user has
+      ansible.builtin.set_fact:
+        ak_user: "{{ user | combine({'tak_now': tak_now, 'tak_kept': tak_kept}) }}"
+      vars:
+        user: "{{ ak_found.json.results[0] }}"
+        tak_now: "{{ user.groups_obj | default([]) | selectattr('name', 'match', '^tak_') | map(attribute='name') | list }}"
+        tak_kept: "{{ user.attributes.infratak_tak_groups | default([]) }}"
+
+- name: The user's certificates and connections on TAK, before
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  vars:
+    # TAK lists a connection late (up to a minute in the lab), so it is looked for this long.
+    user_watch_seconds: 75
+  tasks:
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool.yml
+
+    - name: The certificates TAK issued the user (their devices)
+      ansible.builtin.command: tak-ca-tool user-certs {{ username | quote }}
+      register: user_certs_now
+      changed_when: false
+      when: user_action != 'enable'
+
+    - name: Its connections
+      ansible.builtin.command: >-
+        tak-ca-tool user-connections {{ username | quote }} --watch {{ user_watch_seconds }}
+        --clients {{ (user_certs_now.stdout | from_json).clients | join(',') | quote }}
+      register: user_before
+      changed_when: false
+      when: user_action != 'enable'
+
+    - name: Remove - its certificates revoked
+      ansible.builtin.command: tak-ca-tool user-certs {{ username | quote }} --revoke
+      register: user_revoked
+      changed_when: (user_revoked.stdout | from_json).revoked
+      when: user_action == 'remove'
+
+- name: The user in Authentik, changed
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    ak_api: http://127.0.0.1:9090/api/v3/core
+  tasks:
+    # The groups' names stay on the user while it is disabled. A second disable keeps them.
+    - name: Disable - inactive, out of its TAK groups, which it remembers
+      ansible.builtin.uri:
+        url: "{{ ak_api }}/users/{{ ak_user.pk }}/"
+        method: PATCH
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        body_format: json
+        body:
+          is_active: false
+          groups: "{{ ak_user.groups_obj | rejectattr('name', 'match', '^tak_') | map(attribute='pk') | list }}"
+          attributes: "{{ ak_user.attributes | combine({'infratak_tak_groups': ak_user.tak_now or ak_user.tak_kept}) }}"
+      when: user_action == 'disable' and (ak_user.is_active or ak_user.tak_now | length > 0)
+      changed_when: true
+      no_log: true
+
+    - name: Enable - the groups it had
+      when: user_action == 'enable'
+      block:
+        - name: Those groups
+          ansible.builtin.uri:
+            url: "{{ ak_api }}/groups/?name={{ item | urlencode }}"
+            headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+          loop: "{{ ak_user.tak_kept }}"
+          register: ak_groups
+          no_log: true
+
+        - name: Groups that are gone are said, not made
+          ansible.builtin.debug:
+            msg: "Authentik has no group {{ item.item }} any more: {{ username }} is not put back in it."
+          loop: "{{ ak_groups.results | selectattr('json.results', 'equalto', []) | list }}"
+          loop_control:
+            label: "{{ item.item }}"
+
+        - name: Active, in its groups again
+          ansible.builtin.uri:
+            url: "{{ ak_api }}/users/{{ ak_user.pk }}/"
+            method: PATCH
+            headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+            body_format: json
+            body:
+              is_active: true
+              groups: "{{ (ak_user.groups + (ak_groups.results | map(attribute='json.results') | flatten | map(attribute='pk') | list)) | unique }}"
+              attributes: "{{ ak_user.attributes | dict2items | rejectattr('key', 'equalto', 'infratak_tak_groups') | items2dict }}"
+          when: not ak_user.is_active or ak_user.tak_kept | length > 0
+          changed_when: true
+          no_log: true
+
+    - name: Authentik's LDAP forgets the user's sign-ins
+      ansible.builtin.include_tasks: tasks/authentik_ldap_flush.yml
+      when: user_action in ['disable', 'enable']
+
+- name: The user's connections, after
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Its connections, and any its devices made since
+      ansible.builtin.command: >-
+        tak-ca-tool user-connections {{ username | quote }}
+        --clients {{ (user_before.stdout | from_json).clients | join(',') | quote }}
+      register: user_after
+      changed_when: false
+      when: user_action != 'enable'
+
+    - name: All of them
+      ansible.builtin.set_fact:
+        user_sources: "{{ ((user_before.stdout | from_json).sources + (user_after.stdout | from_json).sources) | unique }}"
+      when: user_action != 'enable'
+
+# A member holds a connection on 8089 (or another TLS input) from the source TAK reports: the
+# load balancer's address and port, or the device's. Closing it there ends it for the device too.
+- name: Close the user's connections
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    user_sources: "{{ hostvars[groups['tak_primary'][0]].user_sources | default([]) }}"
+  tasks:
+    - name: Closed
+      ansible.builtin.command: >-
+        ss -K -tnH state established dst {{ item.rsplit(':', 1)[0] }} and dport = {{ item.rsplit(':', 1)[1] }}
+      loop: "{{ user_sources }}"
+      register: closed
+      changed_when: closed.stdout | trim | length > 0
+      when: user_action != 'enable'
+
+- name: The user is as asked
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  tasks:
+    # TAK lists a closed connection for a while yet. A disabled device comes back under a new
+    # source, with no groups; a removed one is refused.
+    - name: None of its old connections is left
+      ansible.builtin.command: tak-ca-tool still-listed {{ user_sources | map('quote') | join(' ') }}
+      register: user_left
+      changed_when: false
+      when: user_action != 'enable' and user_sources | default([]) | length > 0
+      retries: 24
+      delay: 5
+      until: user_left.rc == 0 and user_left.stdout | from_json | length == 0
+
+- name: Remove - the user leaves Authentik
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Deleted
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/core/users/{{ ak_user.pk }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        status_code: 204
+      when: user_action == 'remove'
+      changed_when: true
+      no_log: true
+
+    - name: Authentik's LDAP forgets the user's sign-ins
+      ansible.builtin.include_tasks: tasks/authentik_ldap_flush.yml
+      when: user_action == 'remove'
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: >-
+          {{ username }}:
+          {% if user_action == 'disable' %}disabled - no password sign-in, no TAK groups (kept for
+          enable: {{ (ak_user.tak_now or ak_user.tak_kept) | join(', ') or 'none' }}){% elif user_action == 'enable'
+          %}enabled - in {{ (ak_user.tak_kept or ak_user.tak_now) | join(', ') or 'no TAK group' }}; devices get the
+          groups when they next connect{% else %}removed - {{ (tak.user_revoked.stdout | from_json).ids | length
+          }} certificate(s) revoked, deleted from Authentik{% endif %}{% if user_action != 'enable'
+          %}; {{ closed_count }} connection(s) closed{% endif %}.
+      vars:
+        tak: "{{ hostvars[groups['tak_primary'][0]] }}"
+        closed_count: >-
+          {{ groups['tak_hosts'] | map('extract', hostvars, 'closed') | map(attribute='results', default=[])
+             | flatten | selectattr('changed', 'defined') | selectattr('changed') | list | length }}

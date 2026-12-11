@@ -6,7 +6,8 @@
 #   ... -e cluster_user_store=file                                         # back to the user files
 #
 # Run it once Authentik is deployed, and after changing cluster_user_store (with cluster-ops.yml,
-# which offers the user operations on the console only with 'file').
+# which offers the file's user operations with 'file' and cluster-directory-user.yml's with
+# 'directory').
 #
 # On one server infra-TAK points TAK at Authentik's LDAP outpost ("Connect TAK Server to LDAP",
 # _apply_coreconfig_ldap_auth_et): TAK users are Authentik's users (TAK Portal makes them),

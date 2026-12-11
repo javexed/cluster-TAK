@@ -1,0 +1,6 @@
+---
+# Cluster operation 4, disable a user of Authentik's: see cluster-directory-user.yml.
+- name: Authentik user, disable
+  ansible.builtin.import_playbook: cluster-directory-user.yml
+  vars:
+    user_action: disable
