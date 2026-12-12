@@ -167,7 +167,7 @@ With `cluster_user_store: directory` (`cluster-ldap.yml`), `cluster-directory-us
 | Operation | Values | What it does |
 |---|---|---|
 | `user-disable` | username | no password sign-in or enrolment; out of its `tak_` groups (their names kept on the user, attribute `infratak_tak_groups`); its connections closed |
-| `user-enable` | username | active again, in the groups it had |
+| `user-enable` | username | active again, in the groups it had; its connections closed once Authentik's LDAP lists those groups, so its devices reconnect with them |
 | `user-remove` | username | every certificate TAK issued it revoked, its connections closed, the user deleted from Authentik |
 
 - **Deactivating in Authentik is not enough.** It stops the password, not a certificate the user
@@ -178,6 +178,17 @@ With `cluster_user_store: directory` (`cluster-ldap.yml`), `cluster-directory-us
   client's connection (`subscriptions/delete` removes static subscriptions only), so each member
   closes the user's connections (`ss -K`) by the source TAK reports for them; the device
   reconnects with no groups (disable) or is refused (remove).
+- **So does a re-enabled one.** A device that reconnected with no groups keeps none after the
+  user is enabled, and ATAK, still connected, does not reconnect (a phone: still none 3 minutes
+  later). Enable waits until Authentik's LDAP lists the user in its groups again (the outpost
+  answers from a copy it refreshes), then closes the connections the same way: the phone was back
+  in its group the moment the run ended. A second enable changes nothing and closes nothing.
+  Enable finds them by device only (TAK blanks a disabled user's name), and a device can connect
+  under another uid than it enrolled from, so disable keeps the devices it saw connected on the
+  user (`infratak_tak_clients`, next to `infratak_tak_groups`); enable looks for those too. A
+  device that first connected while the user was disabled, under a uid it did not enrol from, is
+  not found: TAK shows it with no name and no certificate subject. It gets the groups when it next
+  reconnects.
 - **TAK lists connections late,** up to a minute in the lab, and blanks a connection's username
   once its user is disabled. So `tak-ca-tool user-connections` looks for 75 seconds before the
   change, by the username and the user's devices (the clients its certificates were enrolled
