@@ -89,8 +89,11 @@ ansible-playbook workstation.yml --ask-vault-pass -K                            
 ansible-playbook workstation.yml --ask-vault-pass -K -e workstation_state=absent  # take out
 ```
 
-It needs sudo on that computer (`-K`) and covers Linux only: Arch, Debian/Ubuntu and
-Fedora/RHEL trust stores, found by what is installed. Phones and other computers need the
+It needs sudo on that computer (`-K`), so run it in a terminal that can ask for the password,
+and covers Linux only: Arch, Debian/Ubuntu and Fedora/RHEL trust stores, found by what is
+installed. It writes the names the console serves when it runs: **run it again after deploying
+a module that adds a page** (TAK Portal, a map or video server), or its name stays unknown
+("server not found"). Phones and other computers need the
 names in your network's DNS, and the root installed from the console's Caddy page.
 
 The VMs need the names as well: infra-TAK checks that Authentik's resolves before deploying it,
