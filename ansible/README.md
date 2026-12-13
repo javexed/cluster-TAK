@@ -89,9 +89,32 @@ ansible-playbook workstation.yml --ask-vault-pass -K                            
 ansible-playbook workstation.yml --ask-vault-pass -K -e workstation_state=absent  # take out
 ```
 
-It needs sudo on that computer (`-K`) and covers Linux only: Arch, Debian/Ubuntu and
-Fedora/RHEL trust stores, found by what is installed. Phones and other computers need the
-names in your network's DNS, and the root installed from the console's Caddy page.
+It needs sudo on that computer (`-K`). It works on:
+
+- **Linux**: the Arch, Debian/Ubuntu and Fedora/RHEL trust stores, found by what is installed.
+  Elsewhere it stops before changing anything; use the folder below, or install the root by hand.
+- **macOS**: `/etc/hosts`, and the root in the System keychain, trusted for TLS (macOS may ask
+  for your password in a window as well). Safari, Chrome and Firefox 120 or later use the keychain.
+  A copy of the root in `/Library/Application Support/infra-TAK` says which one it added, so a
+  rebuilt cluster's new root replaces it, and `workstation_state=absent` takes it out.
+- **Windows**: Ansible does not run there, and under WSL it would change WSL's own hosts file
+  and trust store, not the ones Windows' browsers use (it refuses there). Instead it writes the
+  names, the root and `workstation.ps1` to a folder, with no sudo, and you run the script in an
+  administrator PowerShell. It edits the hosts file, and puts the root in the computer's Trusted
+  Root store, for Edge, Chrome and Firefox 120 or later:
+
+```bash
+ansible-playbook workstation.yml --ask-vault-pass -e workstation_bundle=/mnt/c/Users/me/infra-tak
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\me\infra-tak\workstation.ps1           # add
+powershell -ExecutionPolicy Bypass -File C:\Users\me\infra-tak\workstation.ps1 -Remove   # take out
+```
+
+The same folder serves a Windows computer that is not the one running Ansible: copy it there.
+Phones and other computers need the names in your network's DNS, and the root installed from
+the console's Caddy page.
 
 ## How the unattended install works, and why it is built this way
 
