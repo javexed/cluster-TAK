@@ -128,6 +128,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | 10 | Add / remove a member | by hand, not from the console (a VM comes or goes); see [below](#operation-10-add-or-remove-a-member) | lab `add-members.sh`, now `roles/tak_cluster` |
 | 11 | Guard Dog / infra-TAK on members | keep members on the cluster-aware versions | lab `guarddog-cluster.yml` |
 | 12 | CA and server certificate | signer switch, intermediate rotation and revoke, root rotation; see [below](#operation-12-ca-and-server-certificate) | infra-TAK's own, made cluster-wide |
+| 13 | Web certificate (8446) | the management console's Let's Encrypt or uploaded certificate on every member's 8446; see [below](#operation-13-web-certificate-8446) | infra-TAK's own, made cluster-wide |
 
 ## Operation 4: users and groups
 
@@ -344,6 +345,67 @@ rotation keeps only `admin` and `user`; the operations do as infra-TAK does.
 4. `ca-rotate-root`: every member serves the new chain; certificates from the new CA connect,
    the old ones are refused.
 5. After each, `site.yml --tags cluster` changes nothing (the role keeps the signer and the CA).
+
+## Operation 13: web certificate (8446)
+
+8446 is where devices enrol and where WebTAK is served, so it needs a certificate devices
+already trust. On one server infra-TAK puts Caddy's Let's Encrypt certificate, or an uploaded
+one, on 8446 itself (`install_le_cert_on_8446`: `takserver-le.jks` and its own 8446 connector)
+and keeps it renewed. A cluster member's console stands down (infra-TAK review PR 12): the
+members share one name behind the load balancers, so they need one certificate. The management
+VM's console holds it, on its Caddy page, and `web-cert` copies it to every member.
+
+- **Source.** The management console's `ssl_mode`: `custom` is the uploaded pair; `fqdn` is
+  Caddy's newest certificate for the cluster's name (`tak_cluster_name`). Either must name the
+  cluster, match its key and have a day left. `self-signed` and `internal` (the console's own
+  CA) are refused: 8446 keeps TAK Server's own certificate, and the CA's certificates live hours,
+  too short for TAK's keystore.
+- **On each member.** `tak-ca-tool web-keystore` builds `takserver-le.jks` (tak, 0640) the way
+  infra-TAK does, unless it already holds that certificate; `web-connector` sets infra-TAK's
+  connector in every CoreConfig copy, with TAK stopped.
+- **Restart.** A connector change is a CoreConfig change: the whole cluster restarts with its
+  Ignite servers, once. A renewal changes only the keystore: the members restart one at a time,
+  the primary last. Nothing restarts when every member already serves it. A member that does
+  not answer on 8446 counts as a connector change, so a run that stopped half way is finished
+  by running it again.
+- **`revert`** puts 8446 back on TAK Server's own certificate (a whole restart).
+- Every member must then serve the certificate on 8446. The run records what the members serve
+  in `/var/lib/infratak-ops/web-cert.json` (root's): `install` with the certificate's SHA-256,
+  or `revert`.
+
+The console's side (infra-TAK, cluster-ops.json `web_cert`: the name, the load balancers' 8446,
+the operation):
+
+- Its Caddy serves a site for the cluster's name, proxied to the load balancers' 8446, so Caddy
+  obtains and renews that name's certificate on the management VM. The load balancers send the
+  name's ports 80 and 443 to it (`tak_lb_web_backend`): Let's Encrypt validates there, and
+  WebTAK is at `https://<name>/`, as on one server.
+- When the record says `install` and the console then holds another certificate for the name
+  (Caddy renewed it, or one was uploaded), the console starts `web-cert install` itself, hourly
+  and after an upload: a rolling restart. Never the first install, which restarts the whole
+  cluster: the build or the operator starts that one.
+
+### Lab test (4 members, test CA)
+
+1. Upload a certificate for `tak.lab` on the management console, `web-cert install`: a whole
+   restart. Every member and the VIP serve it on 8446, `curl --cacert` with only the test CA
+   verifies, 8089 still serves the TAK CA's certificate, every member healthy.
+2. Upload a second certificate, `install` again: the members restart one at a time (about
+   6 minutes). Every member serves the new one.
+3. `install` again: nothing restarts.
+4. `revert`: a whole restart; every member back on `CN=takserver` from the TAK CA.
+5. With the console on its own CA, `install` is refused before any member is touched.
+6. With the console's side (infra-TAK #14): `https://tak.lab` through the VIP's 443 reaches the
+   management VM's Caddy and the members' WebTAK login; port 80 redirects. An upload before the
+   first install only says how to install it. The first install from the console's Cluster
+   operations page writes the record (its SHA-256 is the certificate's); uploading a second
+   certificate started the operation from the console by itself, rolling, and every member
+   serves it; `revert` records `revert`.
+
+The first run found a fault in `tasks/cluster_ignite_restart.yml`, which the CA operations
+share: it read the grid's size from the journal `--since` the start, in whole seconds, and the
+old Ignite process's last snapshots (higher versions, fewer servers) fell in the same second.
+It now reads the running process's lines only (its systemd invocation).
 
 ## Operation 7: OS patches
 

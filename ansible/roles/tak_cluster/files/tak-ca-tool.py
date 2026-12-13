@@ -319,6 +319,79 @@ def digest():
     return h.hexdigest()
 
 
+# --- 8446: the web certificate ---------------------------------------------------------------
+# infra-TAK's install_le_cert_on_8446 puts Caddy's certificate, or an uploaded one, on 8446 of
+# its own host. On a cluster member its console stands down (the certificate is the cluster's),
+# so the web-cert operation (cluster-web-cert.yml) does the same on every member with these.
+WEB_KEYSTORE = os.path.join(FILES, 'takserver-le.jks')
+# _TAK_8446_CONNECTOR_RE: the 8446 connector, with or without a namespace prefix.
+CONNECTOR_8446 = re.compile(r'<(?:[A-Za-z][\w-]*:)?connector\b[^>]*?\bport="8446"[^>]*?/\s*>')
+# What TAK Server's own CoreConfig has, and infra-TAK's when 8446 serves the web certificate.
+CONNECTOR_TAK = '<connector port="8446" clientAuth="false" _name="cert_https"/>'
+
+
+def connector_web(password):
+    return ('<connector port="8446" clientAuth="false" _name="LetsEncrypt" '
+            'keystore="JKS" keystoreFile="certs/files/takserver-le.jks" '
+            f'keystorePass="{password}" enableAdminUI="true" enableWebtak="true" '
+            'enableNonAdminUI="false"/>')
+
+
+def keystore_leaf(store, password):
+    """The PEM body of the first certificate in a keystore's key entry, or ''."""
+    if not os.path.exists(store):
+        return ''
+    r = run(['keytool', '-list', '-rfc', '-keystore', store, '-storepass:env', 'TAK_CA_TOOL_PASS'],
+            check=False)
+    return pem_body(r.stdout) if r.returncode == 0 and '-----BEGIN CERTIFICATE-----' in r.stdout else ''
+
+
+def web_keystore(cert, key, name, password):
+    """install_le_cert_on_8446 steps A and B: the PEM pair into takserver-le.jks (tak, 0640),
+    unless the keystore already holds this certificate."""
+    with open(cert) as f:
+        leaf = pem_body(f.read())
+    if leaf and leaf == keystore_leaf(WEB_KEYSTORE, password):
+        print('unchanged')
+        return
+    tmp = WEB_KEYSTORE + '.ca-tool'
+    p12 = tmp + '.p12'
+    old = os.umask(0o077)
+    try:
+        for p in (tmp, p12):
+            if os.path.exists(p):
+                os.remove(p)
+        run(['openssl', 'pkcs12', '-export', '-in', cert, '-inkey', key, '-out', p12,
+             '-name', name, '-password', 'env:TAK_CA_TOOL_PASS'])
+        run(['keytool', '-importkeystore', '-srckeystore', p12, '-srcstoretype', 'pkcs12',
+             '-srcstorepass:env', 'TAK_CA_TOOL_PASS', '-destkeystore', tmp, '-deststoretype', 'JKS',
+             '-deststorepass:env', 'TAK_CA_TOOL_PASS', '-noprompt'])
+        if keystore_leaf(tmp, password) != leaf:
+            die(f'{tmp} does not hold the certificate in {cert}')
+        shutil.chown(tmp, 'tak', 'tak')
+        os.chmod(tmp, 0o640)
+        os.replace(tmp, WEB_KEYSTORE)
+    finally:
+        os.umask(old)
+        for p in (tmp, p12):
+            if os.path.exists(p):
+                os.remove(p)
+    print('changed')
+
+
+def web_connector(path, on, password):
+    """install_le_cert_on_8446 step C: the 8446 connector at takserver-le.jks, or back to TAK
+    Server's own certificate."""
+    text = read(path)
+    if not CONNECTOR_8446.search(text):
+        die(f'{path}: no 8446 connector')
+    want = connector_web(password) if on else CONNECTOR_TAK
+    new = CONNECTOR_8446.sub(lambda m: want, text, count=1)
+    if new != text:
+        write(path, new)
+        print(f'changed {path}')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -350,8 +423,15 @@ def main():
     sub.add_parser('digest', help="the shared set's sha256")
     p = sub.add_parser('check-name', help='a new CA name infra-TAK would accept')
     p.add_argument('name')
+    p = sub.add_parser('web-keystore', help="a PEM certificate and key into 8446's takserver-le.jks")
+    p.add_argument('cert'), p.add_argument('key'), p.add_argument('name')
+    p = sub.add_parser('web-connector', help="a CoreConfig's 8446 connector: web certificate or TAK's own")
+    p.add_argument('coreconfig'), p.add_argument('use', choices=['web', 'tak'])
     a = ap.parse_args()
     password = cert_password()
+    # For keytool's -storepass:env and openssl's env: - never on a command line, which every
+    # local account can read in ps.
+    os.environ['TAK_CA_TOOL_PASS'] = password
 
     if a.cmd == 'mode':
         print(mode())
@@ -396,6 +476,10 @@ def main():
         point(a.coreconfig, a.truststore, a.signing, old, new)
     elif a.cmd == 'digest':
         print(digest())
+    elif a.cmd == 'web-keystore':
+        web_keystore(a.cert, a.key, a.name, password)
+    elif a.cmd == 'web-connector':
+        web_connector(a.coreconfig, a.use == 'web', password)
     elif a.cmd == 'check-name':
         if not CA_NAME.match(a.name):
             die(f'{a.name}: letters, digits, dots and dashes, 1-64, starting with a letter or digit')

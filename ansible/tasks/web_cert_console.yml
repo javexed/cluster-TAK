@@ -1,0 +1,206 @@
+---
+# A cluster's web certificate (web_cert_mode, configure.sh asks), on the management VM: its
+# infra-TAK console takes the mode through its own API, as an operator would on the Caddy page;
+# then the members' 8446 takes the console's certificate (operation 13, run through the console
+# so it shows in Cluster operations) when the mode is Let's Encrypt or your own files, or goes
+# back to TAK Server's own when it no longer is. Once the members serve one, the console sends
+# renewals and new uploads to them by itself. Included from cluster-ops.yml.
+
+- name: A mode infra-TAK knows, with a base domain
+  ansible.builtin.assert:
+    that:
+      - web_cert_mode in ['self-signed', 'internal', 'custom', 'fqdn']
+      - web_cert_mode == 'self-signed' or web_domain is match('^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$')
+      - web_cert_mode != 'custom' or (web_cert_file | length > 0 and web_key_file | length > 0)
+    fail_msg: >-
+      web_cert_mode '{{ web_cert_mode }}' needs web_domain (a domain name){{
+      ', web_cert_file and web_key_file' if web_cert_mode == 'custom' else '' }}. configure.sh asks.
+    quiet: true
+
+- name: Your own files, from this machine
+  ansible.builtin.set_fact:
+    web_src_crt: "{{ lookup('ansible.builtin.file', web_cert_file) }}"
+    web_src_key: "{{ lookup('ansible.builtin.file', web_key_file) }}"
+  no_log: true
+  when: web_cert_mode == 'custom'
+
+- name: Where the console lives
+  ansible.builtin.include_tasks: infratak_console_dir.yml
+
+- name: The console's settings
+  ansible.builtin.slurp:
+    src: "{{ infratak_console_dir }}/.config/settings.json"
+  register: web_settings_raw
+
+- name: Is Caddy running
+  ansible.builtin.command: systemctl is-active caddy
+  register: web_caddy_active
+  changed_when: false
+  failed_when: false
+
+- name: The console's uploaded certificate now
+  ansible.builtin.slurp:
+    src: "{{ infratak_console_dir }}/.config/ssl/custom-fullchain.pem"
+  register: web_custom_now
+  failed_when: false
+  when: web_cert_mode == 'custom'
+
+- name: Does the console need the mode
+  vars:
+    settings: "{{ web_settings_raw.content | b64decode | from_json }}"
+    leaf: '-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----'
+  ansible.builtin.set_fact:
+    web_console_change: >-
+      {{ web_cert_mode != 'self-signed' and (
+           web_caddy_active.stdout != 'active'
+           or settings.fqdn | default('') != web_domain
+           or settings.ssl_mode | default('') != web_cert_mode
+           or (web_cert_mode == 'custom'
+               and ((web_custom_now.content | default('') | b64decode) | regex_search(leaf))
+                   != (web_src_crt | regex_search(leaf)))) }}
+
+- name: Sign in to the console
+  ansible.builtin.include_tasks: console_login.yml
+
+- name: Caddy in that mode
+  when: web_console_change | bool
+  block:
+    - name: Deploy it (the Caddy page's Deploy)
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/caddy/deploy"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body: {domain: "{{ web_domain }}", ssl_mode: "{{ web_cert_mode }}"}
+        validate_certs: false
+        status_code: [200, 400, 409]
+      changed_when: true
+      register: web_deploy
+      when: web_cert_mode != 'custom'
+
+    # A file upload, as the page sends it: the route takes a custom certificate only that way.
+    - name: Deploy it with your own files
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/caddy/deploy"
+        method: POST
+        headers: "{{ console_headers | dict2items | rejectattr('key', 'eq', 'Content-Type') | items2dict }}"
+        body_format: form-multipart
+        body:
+          domain: "{{ web_domain }}"
+          ssl_mode: custom
+          cert_file: {content: "{{ web_src_crt }}", filename: fullchain.pem, mime_type: application/x-pem-file}
+          key_file: {content: "{{ web_src_key }}", filename: key.pem, mime_type: application/x-pem-file}
+        validate_certs: false
+        status_code: [200, 400, 409]
+      changed_when: true
+      register: web_deploy_custom
+      no_log: true
+      when: web_cert_mode == 'custom'
+
+    - name: The console took it
+      vars:
+        answer: "{{ (web_deploy_custom if web_cert_mode == 'custom' else web_deploy).json | default({}) }}"
+      ansible.builtin.assert:
+        that: answer.success | default(false)
+        fail_msg: "The console refused the Caddy deploy: {{ answer.error | default('no answer') }}"
+        quiet: true
+
+    - name: Caddy deployed
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/caddy/log"
+        headers: "{{ console_headers }}"
+        validate_certs: false
+      register: web_deploy_log
+      until: not (web_deploy_log.json.running | default(true))
+      retries: 90
+      delay: 10
+
+    - name: Without an error
+      ansible.builtin.assert:
+        that: web_deploy_log.json.complete | default(false)
+        fail_msg: "{{ web_deploy_log.json.entries[-12:] | default([]) | join('\n') }}"
+        quiet: true
+
+# --- the members' 8446 ---------------------------------------------------------------------
+- name: What the members serve
+  ansible.builtin.slurp:
+    src: /var/lib/infratak-ops/web-cert.json
+  register: web_record_raw
+  failed_when: false
+
+- name: The certificate for the cluster's name
+  when: web_cert_mode in ['custom', 'fqdn']
+  block:
+    # Let's Encrypt answers within a minute or two once the names resolve and 80/443 reach Caddy.
+    - name: Caddy has one from Let's Encrypt
+      ansible.builtin.shell: |
+        set -o pipefail
+        ls -t /var/lib/caddy/.local/share/caddy/certificates/*/{{ tak_cluster_name | quote }}/{{ tak_cluster_name | quote }}.crt 2>/dev/null | head -1
+      args:
+        executable: /bin/bash
+      register: web_caddy_crt
+      until: web_caddy_crt.stdout != ''
+      retries: 60
+      delay: 10
+      changed_when: false
+      when: web_cert_mode == 'fqdn'
+
+    - name: Read it
+      ansible.builtin.slurp:
+        src: "{{ web_caddy_crt.stdout }}"
+      register: web_caddy_pem
+      when: web_cert_mode == 'fqdn'
+
+    - name: Its SHA-256
+      ansible.builtin.shell: |
+        set -o pipefail
+        openssl x509 -outform DER | sha256sum | cut -d' ' -f1
+      args:
+        executable: /bin/bash
+        stdin: "{{ web_src_crt if web_cert_mode == 'custom' else web_caddy_pem.content | b64decode }}"
+      register: web_sha
+      changed_when: false
+
+- name: What the members need
+  vars:
+    record: "{{ (web_record_raw.content | b64decode | from_json) if web_record_raw.content is defined else {} }}"
+  ansible.builtin.set_fact:
+    web_members_action: >-
+      {{ 'install' if web_cert_mode in ['custom', 'fqdn']
+                      and (record.action | default('') != 'install' or record.sha256 | default('') != web_sha.stdout)
+         else 'revert' if web_cert_mode in ['self-signed', 'internal'] and record.action | default('') == 'install'
+         else '' }}
+
+- name: The members' 8446 (Cluster operations, web-cert)
+  when: web_members_action | length > 0
+  block:
+    - name: Start web-cert {{ web_members_action }}
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/cluster-ops/web-cert/run"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body: {password: "{{ console_admin_password }}", vars: {web_cert_action: "{{ web_members_action }}"}}
+        validate_certs: false
+      changed_when: true
+      register: web_run
+      no_log: true
+
+    # The first install restarts the whole cluster with its Ignite servers (about 3 minutes).
+    - name: Until it ends
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/cluster-ops/runs/{{ web_run.json.run }}"
+        headers: "{{ console_headers }}"
+        validate_certs: false
+      register: web_run_status
+      until: web_run_status.json.state | default('running') != 'running'
+      retries: 240
+      delay: 15
+
+    - name: It worked
+      ansible.builtin.assert:
+        that: web_run_status.json.state == 'ok'
+        fail_msg: >-
+          web-cert {{ web_members_action }} (run {{ web_run.json.run }}) failed: {{
+          web_run_status.json.result }}. Its log is on the console's Cluster operations page.
+        quiet: true

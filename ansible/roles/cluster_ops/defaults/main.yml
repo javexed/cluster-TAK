@@ -108,6 +108,20 @@ cluster_ops_operations:
       certificates are made again (the run lists the others). The whole cluster restarts with
       its Ignite servers, and from then on every device is refused until it re-enrols: plan it as an outage for users.
 
+# The web certificate on 8446 (operation 13): the one the management console holds.
+  - id: web-cert
+    label: Web certificate (8446)
+    playbook: cluster-web-cert.yml
+    vars:
+      web_cert_action: {type: enum, values: [install, revert]}
+    confirm: >-
+      install: the management console's certificate (Caddy page: Let's Encrypt, or an uploaded
+      one) goes on every member's 8446, for enrolment and WebTAK. The first time, the whole
+      cluster restarts with its Ignite servers (clients reconnect once, about 3 minutes); after
+      that, a new certificate restarts the members one at a time. revert: 8446 goes back to
+      TAK Server's own certificate, with a whole restart. Nothing restarts when every member
+      already has it.
+
 # Users and groups: only where the members' user files hold them (cluster_user_store: file).
 # A password is never asked for: add and password make one, and the run offers it as a file.
 cluster_ops_user_operations:
@@ -175,6 +189,16 @@ cluster_ops_files:
   - cluster-ca-rotate.yml
   - cluster-ca-revoke-old.yml
   - cluster-ca-rotate-root.yml
+  - cluster-web-cert.yml
+  - tasks/infratak_console_dir.yml
+# The cluster's web certificate (operation 13), for the infra-TAK console: its Caddy serves the
+# name devices connect to, proxied to the load balancers' 8446, and when that certificate changes
+# (a renewal, an upload) it starts web-cert, once the members already serve one. Only with load
+# balancers in front of the members.
+cluster_ops_web_cert: >-
+  {{ {'name': tak_cluster_name, 'upstream': hostvars[groups['tak_lb'][0]].tak_lb_vip ~ ':8446',
+      'operation': 'web-cert'} if groups['tak_lb'] | default([]) | length > 0 else none }}
+
 # The roles those playbooks include.
 cluster_ops_roles:
   - tak_cluster

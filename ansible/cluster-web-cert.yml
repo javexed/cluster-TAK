@@ -1,0 +1,326 @@
+---
+# Cluster operation 13: the web certificate on every member's 8446 (enrolment, WebTAK).
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-web-cert.yml -e web_cert_action=install
+#
+# On one server infra-TAK puts Caddy's Let's Encrypt certificate, or an uploaded one, on 8446
+# itself (install_le_cert_on_8446). A cluster member's console stands down: the members share
+# one name, so they need one certificate. The management VM's console holds it (Caddy page:
+# Let's Encrypt for the cluster's name, or Custom Certificate), and this copies it to every
+# member as takserver-le.jks, with infra-TAK's own 8446 connector.
+#
+# web_cert_action:
+#   install  the management console's certificate on every member. The first time, CoreConfig's
+#            8446 connector changes: the whole cluster restarts with its Ignite servers (the
+#            cluster keeps its configuration in Ignite: a member that starts while another still
+#            runs takes the old connector from it). After that, a renewal only changes the
+#            keystore: the members restart one at a time, the primary last.
+#   revert   8446 back on TAK Server's own certificate (the TAK CA): a whole restart.
+# Nothing changes, and nothing restarts, when every member already serves what is asked. A run
+# that stopped half way is finished by running it again.
+- name: The management console's certificate
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: install or revert
+      ansible.builtin.assert:
+        that: web_cert_action | default('') in ['install', 'revert']
+        fail_msg: Give -e web_cert_action=install or -e web_cert_action=revert.
+        quiet: true
+
+    - name: The certificate's source
+      when: web_cert_action == 'install'
+      block:
+        - name: Where the console lives
+          ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
+
+        - name: Read the console's settings
+          ansible.builtin.slurp:
+            src: "{{ infratak_console_dir }}/.config/settings.json"
+          register: web_cert_settings
+
+        - name: Which certificate the console serves
+          ansible.builtin.set_fact:
+            web_cert_mode: "{{ (web_cert_settings.content | b64decode | from_json).ssl_mode | default('self-signed') }}"
+            # The runner's inventory gives the name to the TAK hosts only.
+            web_cert_name: "{{ hostvars[groups['tak_primary'][0]].tak_cluster_name }}"
+
+        # self-signed and the console's own CA: 8446 keeps the TAK CA's certificate. Caddy's
+        # local CA issues for hours, too short for TAK's keystore.
+        - name: A certificate the members can serve
+          ansible.builtin.assert:
+            that: web_cert_mode in ['fqdn', 'custom']
+            fail_msg: >-
+              The management console's Caddy is in '{{ web_cert_mode }}' mode. Only a Let's
+              Encrypt certificate (fqdn) or an uploaded one (custom) goes on the members' 8446;
+              otherwise 8446 keeps TAK Server's own certificate.
+            quiet: true
+
+        - name: The uploaded certificate
+          ansible.builtin.set_fact:
+            web_cert_crt: "{{ infratak_console_dir }}/.config/ssl/custom-fullchain.pem"
+            web_cert_key: "{{ infratak_console_dir }}/.config/ssl/custom-key.pem"
+          when: web_cert_mode == 'custom'
+
+        # Caddy files a certificate under its issuer's directory (Let's Encrypt, or ZeroSSL when
+        # it fell back): the newest copy for the name.
+        - name: Caddy's certificate for {{ web_cert_name }}
+          ansible.builtin.shell: |
+            set -o pipefail
+            ls -t /var/lib/caddy/.local/share/caddy/certificates/*/{{ web_cert_name | quote }}/{{ web_cert_name | quote }}.crt 2>/dev/null | head -1
+          args:
+            executable: /bin/bash
+          register: caddy_crt
+          changed_when: false
+          failed_when: caddy_crt.stdout == ''
+          when: web_cert_mode == 'fqdn'
+
+        - name: Caddy's certificate and key
+          ansible.builtin.set_fact:
+            web_cert_crt: "{{ caddy_crt.stdout }}"
+            web_cert_key: "{{ caddy_crt.stdout | regex_replace('\\.crt$', '.key') }}"
+          when: web_cert_mode == 'fqdn'
+
+        # One name for every member: the cluster's, which devices connect to.
+        - name: It names the cluster, has time left, and matches its key
+          ansible.builtin.shell: |
+            set -o pipefail
+            openssl x509 -in {{ web_cert_crt | quote }} -noout -checkhost {{ web_cert_name | quote }} | grep -q 'does match'
+            openssl x509 -in {{ web_cert_crt | quote }} -noout -checkend 86400
+            [ "$(openssl x509 -in {{ web_cert_crt | quote }} -noout -pubkey | sha256sum)" = \
+              "$(openssl pkey -in {{ web_cert_key | quote }} -pubout | sha256sum)" ]
+          args:
+            executable: /bin/bash
+          changed_when: false
+          register: web_cert_ok
+          failed_when: false
+
+        - name: Refuse a certificate the members could not serve
+          ansible.builtin.assert:
+            that: web_cert_ok.rc == 0
+            fail_msg: >-
+              {{ web_cert_crt }} does not name {{ web_cert_name }}, expires within a day, or does
+              not match its key. Every member serves it for {{ web_cert_name }}.
+            quiet: true
+
+        - name: Read the certificate
+          ansible.builtin.slurp:
+            src: "{{ web_cert_crt }}"
+          register: web_cert_pem
+
+        - name: Read the key
+          ansible.builtin.slurp:
+            src: "{{ web_cert_key }}"
+          register: web_key_pem
+          no_log: true
+
+- name: Every member takes it
+  hosts: tak_hosts
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars:
+    mgmt: "{{ groups['management'][0] }}"
+    web_connector_want: "{{ 'web' if web_cert_action == 'install' else 'tak' }}"
+  tasks:
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool
+
+    - name: The keystore
+      when: web_cert_action == 'install'
+      block:
+        - name: A folder only root reads
+          ansible.builtin.tempfile:
+            state: directory
+            suffix: .web-cert
+          register: web_cert_tmp
+          changed_when: false   # working copies: only the keystore is a change to the member
+
+        - name: The certificate
+          ansible.builtin.copy:
+            content: "{{ hostvars[mgmt].web_cert_pem.content | b64decode }}"
+            dest: "{{ web_cert_tmp.path }}/cert.pem"
+            mode: '0600'
+          changed_when: false
+
+        - name: The key
+          ansible.builtin.copy:
+            content: "{{ hostvars[mgmt].web_key_pem.content | b64decode }}"
+            dest: "{{ web_cert_tmp.path }}/key.pem"
+            mode: '0600'
+          changed_when: false
+          no_log: true
+
+        - name: Into takserver-le.jks
+          ansible.builtin.command: >-
+            tak-ca-tool web-keystore {{ web_cert_tmp.path }}/cert.pem {{ web_cert_tmp.path }}/key.pem
+            {{ hostvars[mgmt].web_cert_name }}
+          register: web_keystore
+          changed_when: web_keystore.stdout == 'changed'
+      always:
+        - name: The copies go
+          ansible.builtin.file:
+            path: "{{ web_cert_tmp.path }}"
+            state: absent
+          changed_when: false
+          when: web_cert_tmp.path is defined
+
+    # Read here, changed only with TAK stopped (below): TAK writes its configuration back.
+    - name: The 8446 connector now
+      ansible.builtin.command: grep -c 'keystoreFile="certs/files/takserver-le.jks"' /opt/tak/CoreConfig.xml
+      register: web_connector_now
+      changed_when: false
+      failed_when: false
+
+    # A member that does not answer is started by the whole restart: a run that stopped half
+    # way (the whole cluster stopped, every connector already changed) is finished by running it
+    # again.
+    - name: Does 8446 answer
+      ansible.builtin.command: timeout 5 bash -c '</dev/tcp/127.0.0.1/8446'
+      register: web_8446_up
+      changed_when: false
+      failed_when: false
+
+    # run_once: set on every member, for the plays below.
+    - name: How the cluster restarts
+      ansible.builtin.set_fact:
+        web_cert_restart: >-
+          {{ 'whole' if groups['tak_hosts'] | map('extract', hostvars, 'web_connector_now')
+                        | selectattr('stdout', 'ne', '0' if web_connector_want == 'tak' else '1') | list | length > 0
+                     or groups['tak_hosts'] | map('extract', hostvars, 'web_8446_up')
+                        | selectattr('rc', 'ne', 0) | list | length > 0
+             else 'rolling' if groups['tak_hosts'] | map('extract', hostvars, 'web_keystore')
+                        | selectattr('changed') | list | length > 0
+             else 'none' }}
+      run_once: true
+
+    - name: What happens
+      ansible.builtin.debug:
+        msg: >-
+          {{ {'whole': 'The 8446 connector changes, or a member is not serving: the whole cluster restarts with its Ignite servers.',
+              'rolling': 'A new certificate: the members restart one at a time, the primary last.',
+              'none': 'Every member already serves it: nothing restarts.'}[web_cert_restart] }}
+      run_once: true
+
+- name: Rolling - the secondaries restart, one at a time
+  hosts: tak_secondary
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  tasks: &rolling
+    - name: One member at a time
+      when: web_cert_restart == 'rolling'
+      block:
+        - name: Check the member
+          ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+        - name: Restart it while the others serve
+          ansible.builtin.include_tasks: tasks/cluster_member_restart.yml
+          vars:
+            cluster_restart_reason: web certificate
+
+- name: Rolling - then the primary
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  tasks: *rolling
+
+- name: Whole - every member stopped, the connector changed, then started in order
+  hosts: tak_hosts
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The whole cluster
+      when: web_cert_restart == 'whole'
+      block:
+        - name: Check the members
+          ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+        - name: Stop every member
+          ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+        # Every copy: TAK 5.8 runs from conf/CoreConfig.xml (roles/tak_cluster convert.yml).
+        - name: The 8446 connector
+          ansible.builtin.command: >-
+            tak-ca-tool web-connector {{ item }} {{ 'web' if web_cert_action == 'install' else 'tak' }}
+          loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+          register: web_connector
+          changed_when: web_connector.stdout is search('^changed ', multiline=true)
+          failed_when: web_connector.rc != 0 and web_connector.stderr is not search('No such file')
+
+        - name: The Ignite servers, together
+          ansible.builtin.include_tasks: tasks/cluster_ignite_restart.yml
+
+        - name: Start them in order
+          ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: Every member serves it on 8446
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    mgmt: "{{ groups['management'][0] }}"
+  tasks:
+    # The leaf: the first certificate in the file.
+    - name: The certificate it should serve
+      ansible.builtin.command: openssl x509 -noout -fingerprint -sha256
+      args:
+        stdin: "{{ hostvars[mgmt].web_cert_pem.content | b64decode }}"
+      register: wanted_cert
+      changed_when: false
+      when: web_cert_action == 'install'
+
+    - name: TAK Server's own certificate
+      ansible.builtin.command: openssl x509 -in /opt/tak/certs/files/takserver.pem -noout -fingerprint -sha256
+      register: own_cert
+      changed_when: false
+      when: web_cert_action == 'revert'
+
+    - name: Is the one it serves
+      ansible.builtin.shell: |
+        set -o pipefail
+        openssl s_client -connect 127.0.0.1:8446 -servername {{ tak_cluster_name | quote }} </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+      args:
+        executable: /bin/bash
+      register: served_cert
+      until: served_cert.stdout == (wanted_cert if web_cert_action == 'install' else own_cert).stdout
+      retries: 30
+      delay: 10
+      changed_when: false
+
+# The infra-TAK console reads this (cluster-ops.json "web_cert"): it sends a renewed or uploaded
+# certificate to the members by itself only once they serve one.
+- name: What the members serve, for the management console
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The certificate's SHA-256
+      ansible.builtin.shell: |
+        set -o pipefail
+        openssl x509 -outform DER | sha256sum | cut -d' ' -f1
+      args:
+        executable: /bin/bash
+        stdin: "{{ web_cert_pem.content | b64decode }}"
+      register: web_cert_sha
+      changed_when: false
+      when: web_cert_action == 'install'
+
+    - name: The record
+      ansible.builtin.copy:
+        content: >-
+          {{ {'action': web_cert_action,
+              'sha256': web_cert_sha.stdout | default('') if web_cert_action == 'install' else '',
+              'at': now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ')} | to_json }}
+        dest: /var/lib/infratak-ops/web-cert.json
+        owner: root
+        group: root
+        mode: '0644'

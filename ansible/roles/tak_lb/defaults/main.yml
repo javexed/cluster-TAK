@@ -9,6 +9,13 @@ tak_lb_ports:
   - {name: cot, port: 8089, balance: leastconn}
   - {name: https, port: 8443, balance: source}
   - {name: enroll, port: 8446, balance: source}
+# The cluster's name on 80 and 443 goes to the management VM (operation 13): its infra-TAK
+# console's Caddy obtains the name's certificate there (ACME HTTP-01, TLS-ALPN) and serves WebTAK
+# through the members' 8446. Empty (no management VM): not forwarded.
+tak_lb_web_backend: >-
+  {{ hostvars[groups['management'][0]].ansible_host
+     if groups['management'] | default([]) | length > 0 else '' }}
+tak_lb_web_ports: [80, 443]
 # Per-backend state on http://<lb>:8404/, from the load balancer's own address only.
 tak_lb_stats: true
 # Members not yet in the cluster (site.yml: tak_joining) are listed but disabled: between

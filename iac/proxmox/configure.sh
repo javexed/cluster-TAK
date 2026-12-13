@@ -218,6 +218,8 @@ if [[ "$(site_var cluster_mode)" == true ]]; then
   note ""
   ask_server_cert_signer
   note ""
+  ask_web_cert
+  note ""
   note "Observability is Grafana over every cluster VM's metrics and logs, and TAK's and"
   note "PostgreSQL's, in one place, kept for weeks (VictoriaMetrics, VictoriaLogs, Tempo). It"
   note "needs a VM of its own: 2 vCPU, 4 GB of memory and a 60 GB disk."
@@ -230,6 +232,7 @@ if [[ "$(site_var cluster_mode)" == true ]]; then
 else
   MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
   SERVER_CERT_SIGNER=""
+  WEB_CERT_MODE=""; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""
 fi
 
 say "3. Access"
@@ -310,6 +313,10 @@ PG_VIP='$PG_VIP'
 PG_FAILSAFE='${PG_FAILSAFE:-true}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
 SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
+WEB_CERT_MODE='${WEB_CERT_MODE:-}'
+WEB_DOMAIN='${WEB_DOMAIN:-}'
+WEB_CERT_FILE='${WEB_CERT_FILE:-}'
+WEB_KEY_FILE='${WEB_KEY_FILE:-}'
 MGMT_IP='$MGMT_IP'
 MGMT_VMID='$MGMT_VMID'
 MGMT_NODE='$MGMT_NODE'
@@ -429,6 +436,12 @@ fi
 set_site_var tak_db_mode "$DB_MODE"
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 [[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
+if [[ -n "${WEB_CERT_MODE:-}" ]]; then
+  set_site_var web_cert_mode "$WEB_CERT_MODE"
+  set_site_var web_domain "\"${WEB_DOMAIN:-}\""
+  set_site_var web_cert_file "\"${WEB_CERT_FILE:-}\""
+  set_site_var web_key_file "\"${WEB_KEY_FILE:-}\""
+fi
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then
   set_site_var patroni_vip_manager true

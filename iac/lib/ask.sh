@@ -252,6 +252,79 @@ ask_server_cert_signer() {
   SERVER_CERT_SIGNER="${choice%% *}"
 }
 
+# ask_web_cert
+#
+# The certificate a cluster's web pages and enrolment port (8446) present. The management VM's
+# infra-TAK console holds it (its Caddy), and the web-cert cluster operation puts Let's Encrypt or
+# an uploaded one on every member's 8446. Sets WEB_CERT_MODE (self-signed, internal, custom, fqdn),
+# WEB_DOMAIN, WEB_CERT_FILE and WEB_KEY_FILE for the caller to save and to write with set_site_var.
+web_cert_help() {
+  note "Phones enrol on 8446, and browsers open the console and WebTAK. What they are shown:"
+  note ""
+  note "self-signed    - infra-TAK's default. Nothing to set up. Browsers warn, and phones must"
+  note "                 accept TAK Server's own certificate when they enrol."
+  note "lab CA         - the console makes its own CA, and Caddy issues and renews every web"
+  note "                 certificate from it. Install its root once on each computer and phone"
+  note "                 (download it on the console's Caddy page). Nothing is asked of the"
+  note "                 internet. 8446 keeps TAK Server's own certificate. A lab, a closed network."
+  note "your own files - a certificate and key you already have (your PKI, or bought), naming the"
+  note "                 base domain's pages and the cluster's name (a wildcard can do both). It goes"
+  note "                 on every member's 8446 too. Before it expires, upload the next one on the"
+  note "                 Caddy page: the members follow by themselves."
+  note "Let's Encrypt  - free, trusted everywhere, renewed by itself. The names must resolve in"
+  note "                 public DNS: infratak.<base domain> to the management VM, the cluster's"
+  note "                 name to the load balancers, and both must be reachable from the internet"
+  note "                 on 80 and 443 (the load balancers pass them on to the management VM)."
+  note ""
+  note "8089 (CoT) is never affected: it uses the TAK CA. Let's Encrypt for names only your own"
+  note "DNS knows (a DNS challenge) is not offered yet."
+}
+ask_web_cert() {
+  local choice
+  local w_self="self-signed - infra-TAK's default"
+  local w_lab="lab CA - the console's own CA; devices install its root"
+  local w_own="your own files - a certificate and key you have"
+  local w_le="Let's Encrypt - public names, 80 and 443 reachable"
+  case "${WEB_CERT_MODE:-}" in
+    internal) choice="$w_lab" ;;
+    custom)   choice="$w_own" ;;
+    fqdn)     choice="$w_le" ;;
+    *)        choice="$w_self" ;;
+  esac
+  ask_explained choice "Certificate for the web pages and enrolment (8446)?" web_cert_help \
+    "$w_self" "$w_lab" "$w_own" "$w_le"
+  case "$choice" in
+    "$w_lab") WEB_CERT_MODE=internal ;;
+    "$w_own") WEB_CERT_MODE=custom ;;
+    "$w_le")  WEB_CERT_MODE=fqdn ;;
+    *)        WEB_CERT_MODE=self-signed; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; return ;;
+  esac
+  note "The console's pages are named under a base domain: infratak.<base domain> and the like."
+  while true; do
+    ask WEB_DOMAIN "Base domain for the console's pages" "${WEB_DOMAIN:-}"
+    WEB_DOMAIN="${WEB_DOMAIN,,}"
+    [[ "$WEB_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] && break
+    note "A domain name, such as tak.example.com or lab.home.arpa."
+  done
+  if [[ "$WEB_CERT_MODE" != custom ]]; then
+    WEB_CERT_FILE=""; WEB_KEY_FILE=""
+    return
+  fi
+  while true; do
+    ask WEB_CERT_FILE "The certificate, full chain (PEM), on this machine" "${WEB_CERT_FILE:-}"
+    openssl x509 -in "$WEB_CERT_FILE" -noout 2>/dev/null && break
+    note "Not a PEM certificate: $WEB_CERT_FILE"
+  done
+  while true; do
+    ask WEB_KEY_FILE "Its private key (PEM), on this machine" "${WEB_KEY_FILE:-}"
+    if [[ "$(openssl x509 -in "$WEB_CERT_FILE" -noout -pubkey 2>/dev/null)" == \
+          "$(openssl pkey -in "$WEB_KEY_FILE" -pubout 2>/dev/null)" ]]; then
+      break
+    fi
+    note "Not the key of that certificate: $WEB_KEY_FILE"
+  done
+}
+
 # ask_console_access DEFAULT_CIDR
 #
 # A cluster's management VM runs the infra-TAK console with its Cluster operations page

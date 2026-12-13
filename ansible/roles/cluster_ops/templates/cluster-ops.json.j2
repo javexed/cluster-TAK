@@ -6,4 +6,5 @@
   'operations': cluster_ops_operations
                 + (cluster_ops_user_operations if cluster_user_store | default('file') == 'file' else []),
   'monitoring': cluster_ops_monitoring,
+  'web_cert': cluster_ops_web_cert,
 } | to_nice_json(indent=2) }}

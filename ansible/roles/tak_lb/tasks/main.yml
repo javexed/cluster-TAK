@@ -49,6 +49,15 @@
   loop_control:
     label: "{{ item.port }}"
 
+- name: Firewall - the cluster's name on 80 and 443, to the management VM
+  community.general.ufw:
+    rule: allow
+    port: "{{ item | string }}"
+    proto: tcp
+    comment: "tak-lb (Ansible): web {{ item }} to the management VM"
+  loop: "{{ tak_lb_web_ports }}"
+  when: tak_lb_web_backend | length > 0
+
 - name: Firewall - PostgreSQL from the TAK members
   community.general.ufw:
     rule: allow
