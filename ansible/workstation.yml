@@ -1,0 +1,363 @@
+---
+# Your own computer, for a cluster on private names (web_cert_mode internal or custom): the
+# names the management VM's console serves, in the hosts file, and with the console's own CA
+# (internal) its root in the system's trust store, so browsers trust the pages without a
+# warning. Run it on the computer you browse from, the one running Ansible; it needs sudo there:
+#
+#   ansible-playbook -i inventory/hosts.yml workstation.yml -K
+#   ansible-playbook -i inventory/hosts.yml workstation.yml -K -e workstation_state=absent
+#
+# The names come from the console's Caddyfile: each of its pages to the management VM, the
+# cluster's name to the load balancers' address. Phones and other computers are not covered:
+# give them the names in your network's DNS, and install the root from the console's Caddy page.
+#
+# Linux: Arch, Debian and Ubuntu, Fedora and RHEL trust stores, and Firefox's own (each
+# profile, also the snap's and the flatpak's), which does not read the system's.
+# macOS: /etc/hosts and the System keychain (Firefox 120 and later read the keychain).
+# Windows: Ansible does not run there (and under WSL it would change WSL's files, not
+# Windows'), so the playbook writes the names and the root to a folder, with workstation.ps1,
+# and you run that on Windows as an administrator:
+#
+#   ansible-playbook -i inventory/hosts.yml workstation.yml -e workstation_bundle=/mnt/c/Users/me/infra-tak
+#   (then, in an administrator PowerShell)  powershell -ExecutionPolicy Bypass -File C:\Users\me\infra-tak\workstation.ps1
+#   ... -Remove                              takes them out again
+- name: The management console's names and root
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: A mode with private names
+      ansible.builtin.assert:
+        that: web_cert_mode in ['internal', 'custom']
+        fail_msg: >-
+          web_cert_mode is '{{ web_cert_mode }}': {{ 'nothing to add (no names, no CA)'
+          if web_cert_mode == 'self-signed' else "Let's Encrypt names are in public DNS, and its
+          root is already trusted" }}.
+        quiet: true
+      when: workstation_state | default('present') == 'present'
+
+    - name: The console's Caddyfile
+      ansible.builtin.slurp:
+        src: /etc/caddy/Caddyfile
+      register: ws_caddyfile
+
+    # A site's address line: a bare name opening a block at column 0 (not a comment, a snippet,
+    # the global block or an http:// site).
+    - name: The names it serves
+      ansible.builtin.set_fact:
+        ws_names: >-
+          {{ ws_caddyfile.content | b64decode
+             | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*[a-z0-9]) \{$') | unique }}
+
+    - name: The console's own CA root
+      ansible.builtin.slurp:
+        src: /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+      register: ws_root
+      when: web_cert_mode == 'internal'
+
+- name: This computer
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: "{{ workstation_become | default(workstation_bundle is not defined) }}"
+  vars:
+    mgmt: "{{ groups['management'][0] }}"
+    vip: "{{ hostvars[groups['tak_lb'][0]].tak_lb_vip if groups['tak_lb'] | default([]) | length > 0 else '' }}"
+    state: "{{ workstation_state | default('present') }}"
+    # The names, as hosts-file lines: each page to the management VM, the cluster's name to the VIP.
+    lines: >-
+      {%- set out = [] -%}
+      {%- for n in hostvars[mgmt].ws_names -%}
+      {%- set _ = out.append({'address': vip if (n == tak_cluster_name and vip) else hostvars[mgmt].ansible_host, 'name': n}) -%}
+      {%- endfor -%}
+      {{ out }}
+    internal: "{{ web_cert_mode == 'internal' }}"
+    # Where this computer keeps them; the tests point them elsewhere.
+    hosts_file: "{{ workstation_hosts_file | default('/private/etc/hosts' if ws_system == 'Darwin' else '/etc/hosts') }}"
+    anchor_name: "infra-tak-{{ web_domain | default('lab', true) }}.crt"
+    firefox_nick: "infra-TAK {{ web_domain | default('lab', true) }}"
+    home: "{{ lookup('ansible.builtin.env', 'HOME') }}"
+    # Firefox on macOS reads the keychain (120 and later), so only Linux's profiles.
+    firefox_dirs: >-
+      {{ workstation_firefox_dirs | default([home ~ '/.mozilla/firefox',
+                                            home ~ '/snap/firefox/common/.mozilla/firefox',
+                                            home ~ '/.var/app/org.mozilla.firefox/.mozilla/firefox']
+                                            if ws_system == 'Linux' else []) }}
+    keychain: /Library/Keychains/System.keychain
+  tasks:
+    - name: present or absent
+      ansible.builtin.assert:
+        that: state in ['present', 'absent']
+        fail_msg: workstation_state is present or absent.
+        quiet: true
+
+    - name: Which system this is
+      ansible.builtin.setup:
+        gather_subset: ['!all']
+      become: false
+
+    - name: Linux, macOS, or a folder for Windows
+      vars:
+        wsl: "{{ ansible_system == 'Linux' and 'microsoft' in ansible_kernel | lower }}"
+      ansible.builtin.set_fact:
+        ws_system: "{{ workstation_system | default(ansible_system) }}"
+        ws_wsl: "{{ workstation_system is not defined and wsl | bool }}"
+
+    - name: A system this playbook knows
+      ansible.builtin.assert:
+        that: workstation_bundle is defined or (ws_system in ['Linux', 'Darwin'] and not ws_wsl)
+        fail_msg: >-
+          {{ "This is WSL: its hosts file and trust store are not the ones Windows' browsers use.
+          Write the files for Windows with -e workstation_bundle=/mnt/c/Users/<you>/infra-tak (no -K),
+          then run workstation.ps1 from that folder in an administrator PowerShell."
+          if ws_wsl else ws_system ~ ' is not Linux or macOS: write the files with
+          -e workstation_bundle=<folder> and use them there (workstation.ps1 on Windows).' }}
+        quiet: true
+
+    # ---- A folder for Windows: the names, the root and workstation.ps1, nothing changed here.
+    - name: The files for Windows
+      when: workstation_bundle is defined
+      block:
+        - name: The folder
+          ansible.builtin.file:
+            path: "{{ workstation_bundle }}"
+            state: directory
+            mode: '0755'
+
+        - name: The names
+          ansible.builtin.copy:
+            dest: "{{ workstation_bundle }}/infra-tak.json"
+            content: "{{ {'domain': web_domain | default('lab', true), 'names': lines} | to_nice_json }}\n"
+            mode: '0644'
+
+        - name: The console's root
+          ansible.builtin.copy:
+            dest: "{{ workstation_bundle }}/root.crt"
+            content: "{{ hostvars[mgmt].ws_root.content | b64decode }}"
+            mode: '0644'
+          when: internal
+
+        - name: No root with a CA the browsers already trust
+          ansible.builtin.file:
+            path: "{{ workstation_bundle }}/root.crt"
+            state: absent
+          when: not internal
+
+        - name: The script
+          ansible.builtin.copy:
+            src: workstation.ps1
+            dest: "{{ workstation_bundle }}/workstation.ps1"
+            mode: '0644'
+
+        - name: Its Windows path
+          ansible.builtin.command: wslpath -w {{ workstation_bundle | quote }}
+          register: ws_winpath
+          changed_when: false
+          failed_when: false
+          when: ws_wsl
+
+        - name: What to run
+          ansible.builtin.debug:
+            msg: >-
+              In an administrator PowerShell on Windows:
+              powershell -ExecutionPolicy Bypass -File
+              "{{ ws_winpath.stdout | default('', true) or workstation_bundle }}{{ '\\' if ws_wsl and ws_winpath.rc | default(1) == 0 else '/' }}workstation.ps1"
+              (add -Remove to take them out). Then:
+              {{ hostvars[mgmt].ws_names | map('regex_replace', '^', 'https://') | join('  ') }}
+
+        - name: Done here
+          ansible.builtin.meta: end_play
+
+    # ---- This computer: Linux or macOS.
+    # Which trust store: by what is installed, not by the distribution's name (Arch's
+    # derivatives call themselves something else).
+    - name: This computer's trust store
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop: [/etc/ca-certificates/trust-source/anchors, /usr/local/share/ca-certificates, /etc/pki/ca-trust/source/anchors]
+      register: ws_stores
+      when: workstation_anchor_dir is not defined and ws_system == 'Linux'
+
+    - name: The anchors folder and how to refresh it
+      vars:
+        found: "{{ ws_stores.results | default([]) | selectattr('stat.isdir', 'defined') | selectattr('stat.isdir') | map(attribute='item') | list }}"
+      ansible.builtin.set_fact:
+        # macOS: the keychain holds it; this folder keeps a copy, so it can be found to take out.
+        ws_anchor_dir: >-
+          {{ workstation_anchor_dir | default('/Library/Application Support/infra-TAK'
+             if ws_system == 'Darwin' else found[0] | default('')) }}
+        ws_refresh: >-
+          {{ workstation_refresh | default(
+             'update-ca-certificates --fresh' if (found[0] | default('')) == '/usr/local/share/ca-certificates'
+             else 'update-ca-trust') }}
+
+    # Before anything changes, so an unknown system is left as it was.
+    - name: A trust store this playbook knows
+      ansible.builtin.assert:
+        that: ws_anchor_dir | length > 0
+        fail_msg: >-
+          No trust store found (Arch, Debian/Ubuntu or Fedora/RHEL layouts). Install the root
+          by hand: download it from the console's Caddy page, which has the steps for each system.
+          Or write the names and the root to a folder with -e workstation_bundle=<folder>.
+        quiet: true
+      when: internal or state == 'absent'
+
+    - name: The names, in {{ hosts_file }}
+      ansible.builtin.blockinfile:
+        path: "{{ hosts_file }}"
+        marker: "# {mark} infra-TAK {{ web_domain }} (infra-TAK-deploy workstation.yml)"
+        block: |
+          {% for e in lines %}
+          {{ e.address }}  {{ e.name }}
+          {% endfor %}
+        state: "{{ state }}"
+      register: ws_hosts
+
+    - name: macOS forgets the names it had looked up
+      ansible.builtin.shell: dscacheutil -flushcache; killall -HUP mDNSResponder || true
+      changed_when: true
+      when: ws_system == 'Darwin' and ws_hosts is changed and workstation_hosts_file is not defined
+
+    # Linux: a file in the anchors folder, then the store refreshed.
+    - name: The console's root, trusted
+      ansible.builtin.copy:
+        content: "{{ hostvars[mgmt].ws_root.content | b64decode }}"
+        dest: "{{ ws_anchor_dir }}/{{ anchor_name }}"
+        mode: '0644'
+      register: ws_anchor_added
+      when: ws_system == 'Linux' and state == 'present' and internal
+
+    - name: Not any more
+      ansible.builtin.file:
+        path: "{{ ws_anchor_dir }}/{{ anchor_name }}"
+        state: absent
+      register: ws_anchor_removed
+      when: ws_system == 'Linux' and (state == 'absent' or not internal)
+
+    - name: The trust store takes it
+      ansible.builtin.command: "{{ ws_refresh }}"
+      changed_when: true
+      when: ws_system == 'Linux' and (ws_anchor_added is changed or ws_anchor_removed is changed)
+
+    # macOS: the System keychain, trusted as a root; the copy in the folder says which one we
+    # added, so a new root (the lab rebuilt) replaces the old one, and absent finds it.
+    - name: The console's root, in the System keychain
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          mkdir -p "$(dirname "$ANCHOR")"
+          new=$(mktemp); trap 'rm -f "$new"' EXIT; cat > "$new"
+          sha1() { openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g'; }
+          inkc() { security find-certificate -a -Z "$KC" | grep -qi "SHA-1 hash: $1"; }
+          out=same
+          if [ -f "$ANCHOR" ] && [ "$(sha1 "$ANCHOR")" != "$(sha1 "$new")" ]; then
+            old=$(sha1 "$ANCHOR")
+            if inkc "$old"; then
+              security remove-trusted-cert -d "$ANCHOR" 2>/dev/null || true
+              security delete-certificate -Z "$old" "$KC" > /dev/null
+            fi
+            out=added
+          fi
+          cp "$new" "$ANCHOR"; chmod 644 "$ANCHOR"
+          if ! inkc "$(sha1 "$ANCHOR")" || ! security verify-cert -c "$ANCHOR" > /dev/null 2>&1; then
+            security add-trusted-cert -d -r trustRoot -k "$KC" "$ANCHOR"
+            out=added
+          fi
+          echo $out
+        stdin: "{{ hostvars[mgmt].ws_root.content | b64decode }}"
+      environment:
+        ANCHOR: "{{ ws_anchor_dir }}/{{ anchor_name }}"
+        KC: "{{ keychain }}"
+      register: ws_keychain_added
+      changed_when: ws_keychain_added.stdout == 'added'
+      when: ws_system == 'Darwin' and state == 'present' and internal
+
+    - name: Not any more
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          [ -f "$ANCHOR" ] || exit 0
+          sha1=$(openssl x509 -in "$ANCHOR" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          if security find-certificate -a -Z "$KC" | grep -qi "SHA-1 hash: $sha1"; then
+            security remove-trusted-cert -d "$ANCHOR" 2>/dev/null || true
+            security delete-certificate -Z "$sha1" "$KC" > /dev/null
+          fi
+          rm -f "$ANCHOR"
+          echo removed
+      environment:
+        ANCHOR: "{{ ws_anchor_dir }}/{{ anchor_name }}"
+        KC: "{{ keychain }}"
+      register: ws_keychain_removed
+      changed_when: ws_keychain_removed.stdout == 'removed'
+      when: ws_system == 'Darwin' and (state == 'absent' or not internal)
+
+    # Firefox keeps its own certificates, in each profile (cert9.db), as you, not root.
+    - name: Firefox's profiles
+      ansible.builtin.find:
+        paths: "{{ firefox_dirs }}"
+        patterns: cert9.db
+        recurse: true
+        depth: 2
+      register: ws_firefox
+      become: false
+      when: firefox_dirs | length > 0
+
+    - name: certutil, which writes to them
+      ansible.builtin.command: sh -c 'command -v certutil'
+      register: ws_certutil
+      changed_when: false
+      failed_when: false
+      become: false
+      when: ws_firefox.files | default([]) | length > 0
+
+    - name: The console's root, trusted by Firefox
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          pem=$(cat)
+          want=$(printf '%s\n' "$pem" | openssl x509 -noout -fingerprint -sha256)
+          have=$(certutil -L -d "sql:$DIR" -n "$NICK" -a 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true)
+          [ "$have" = "$want" ] && { echo same; exit 0; }
+          certutil -D -d "sql:$DIR" -n "$NICK" 2>/dev/null || true
+          f=$(mktemp); trap 'rm -f "$f"' EXIT
+          printf '%s\n' "$pem" > "$f"
+          certutil -A -a -d "sql:$DIR" -n "$NICK" -t C,, -i "$f"
+          echo added
+        stdin: "{{ hostvars[mgmt].ws_root.content | b64decode }}"
+      environment:
+        DIR: "{{ item.path | dirname }}"
+        NICK: "{{ firefox_nick }}"
+      loop: "{{ ws_firefox.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | dirname }}"
+      register: ws_firefox_added
+      changed_when: ws_firefox_added.stdout == 'added'
+      become: false
+      when: state == 'present' and web_cert_mode == 'internal' and ws_certutil.rc | default(1) == 0
+
+    - name: Not any more
+      ansible.builtin.shell:
+        cmd: |
+          if certutil -L -d "sql:$DIR" -n "$NICK" > /dev/null 2>&1; then
+            certutil -D -d "sql:$DIR" -n "$NICK"; echo removed
+          fi
+      environment:
+        DIR: "{{ item.path | dirname }}"
+        NICK: "{{ firefox_nick }}"
+      loop: "{{ ws_firefox.files | default([]) }}"
+      loop_control:
+        label: "{{ item.path | dirname }}"
+      register: ws_firefox_removed
+      changed_when: ws_firefox_removed.stdout == 'removed'
+      become: false
+      when: (state == 'absent' or web_cert_mode != 'internal') and ws_certutil.rc | default(1) == 0
+
+    - name: What to open
+      ansible.builtin.debug:
+        msg: >-
+          {{ hostvars[mgmt].ws_names | map('regex_replace', '^', 'https://') | join('  ') }}
+          {{- '  (restart the browser once, for the new root)' if ws_anchor_added is changed or ws_keychain_added is changed else '' }}
+          {{- '  (restart Firefox, for the new root)' if ws_firefox_added is changed else '' }}
+          {{- '  Firefox has its own certificates, and certutil (package nss or libnss3-tools) is not installed: import the root in Firefox by hand.'
+              if ws_firefox.files | default([]) | length > 0 and ws_certutil.rc | default(0) != 0 else '' }}
+      when: state == 'present'
