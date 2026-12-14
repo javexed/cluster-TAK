@@ -277,6 +277,26 @@ ask_cluster_user_store() {
   USER_STORE="$([[ "$USER_FROM_AK" == yes ]] && echo directory || echo file)"
 }
 
+# ask_authentik_sso
+#
+# Sign-in through Authentik across the cluster's tools (cluster-sso.yml, once Authentik is
+# deployed from the console): TAK Server's login page, Grafana and Nuthatch. Off by default, as
+# upstream; recommended. Needs the console's names (WEB_CERT_MODE other than self-signed): the
+# browser goes to authentik.<domain> and back. Sets AUTHENTIK_SSO (yes/no).
+ask_authentik_sso() {
+  if [[ -z "${WEB_CERT_MODE:-}" || "$WEB_CERT_MODE" == self-signed ]]; then
+    AUTHENTIK_SSO=no
+    return
+  fi
+  note "Recommended: sign in through Authentik to TAK Server's web pages, Grafana and Nuthatch,"
+  note "as the console and TAK Portal already do. One account per person instead of shared admin"
+  note "passwords; a user disabled in Authentik is out of all of them at once; Authentik's groups"
+  note "decide who is an admin where. Off by default because it adds a dependency: deploy"
+  note "Authentik from the console, then run cluster-sso.yml. Each tool keeps its own admin login"
+  note "for when Authentik is down. TAK Server's part needs TAK users from Authentik too."
+  ask_yn AUTHENTIK_SSO "Sign in through Authentik across the tools? (recommended)" "${AUTHENTIK_SSO:-no}"
+}
+
 # ask_cluster_plugins
 #
 # TAK Server plugins in a cluster: TAK's plugin manager on the primary (tak_cluster_plugins).

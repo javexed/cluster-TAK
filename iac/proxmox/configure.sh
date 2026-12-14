@@ -298,6 +298,8 @@ if [[ "$CLUSTER" == yes ]]; then
   note ""
   ask_cluster_user_store
   note ""
+  ask_authentik_sso
+  note ""
   note "Observability is Grafana over every cluster VM's metrics and logs, and TAK's and"
   note "PostgreSQL's, in one place, kept for weeks (VictoriaMetrics, VictoriaLogs, Tempo). It"
   note "needs a VM of its own: 2 vCPU, 4 GB of memory and a 60 GB disk."
@@ -309,7 +311,7 @@ if [[ "$CLUSTER" == yes ]]; then
   fi
 else
   MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
-  SERVER_CERT_SIGNER=""; TAK_PLUGINS=no; USER_STORE='file'
+  SERVER_CERT_SIGNER=""; TAK_PLUGINS=no; USER_STORE='file'; AUTHENTIK_SSO=no
   WEB_CERT_MODE=""; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; LAB_DNS=""
 fi
 
@@ -398,6 +400,7 @@ WEB_DOMAIN='${WEB_DOMAIN:-}'
 WEB_CERT_FILE='${WEB_CERT_FILE:-}'
 WEB_KEY_FILE='${WEB_KEY_FILE:-}'
 LAB_DNS='${LAB_DNS:-}'
+AUTHENTIK_SSO='${AUTHENTIK_SSO:-no}'
 MGMT_IP='$MGMT_IP'
 MGMT_VMID='$MGMT_VMID'
 MGMT_NODE='$MGMT_NODE'
@@ -569,6 +572,7 @@ if [[ -n "${WEB_CERT_MODE:-}" ]]; then
   set_site_var web_key_file "\"${WEB_KEY_FILE:-}\""
   set_site_var lab_dns "$([[ "${LAB_DNS:-}" == yes ]] && echo true || echo false)"
 fi
+if [[ "${AUTHENTIK_SSO:-no}" == yes ]]; then set_site_var authentik_sso true; else unset_site_var authentik_sso; fi
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then
   set_site_var patroni_vip_manager true

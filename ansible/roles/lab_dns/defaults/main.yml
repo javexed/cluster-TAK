@@ -10,8 +10,11 @@
 lab_dns_upstream: "{{ ansible_default_ipv4.gateway | default('') }}"
 
 # Who asks it: the management VM (Authentik's containers among them) and the observability VM
-# (Grafana's server, for a sign-in provider under web_domain).
-lab_dns_clients: "{{ groups['management'] | default([]) + groups['observability'] | default([]) }}"
+# (Grafana's server, for a sign-in provider under web_domain); with authentik_sso the TAK
+# members too (TAK Server reads Authentik's OpenID configuration, cluster-sso.yml).
+lab_dns_clients: >-
+  {{ groups['management'] | default([]) + groups['observability'] | default([])
+     + (groups['tak_hosts'] | default([]) if authentik_sso | default(false) | bool else []) }}
 
 lab_dns_server: "{{ hostvars[groups['management'][0]].ansible_host }}"
 # The cluster's name: the load balancers' address, else the first TAK host.

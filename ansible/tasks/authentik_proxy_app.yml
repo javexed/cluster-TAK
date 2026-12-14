@@ -1,0 +1,181 @@
+---
+# A forward-auth application in Authentik on the management VM, for a site of the console's
+# Caddy that asks Authentik who the user is (forward_auth), as infra-TAK makes its own
+# (_AUTHENTIK_PROXY_CHAIN_SERVICES): a proxy provider in forward_single mode for the site, the
+# application on it, the provider on the embedded outpost, and who may use it: the group in
+# ak_app_groups (a list, each one required: policy_engine_mode all, as authentik_oauth_app.yml).
+#
+# In:  ak_token (the bootstrap token, registered), ak_app_slug, ak_app_name, ak_app_site (the
+#      site's host name), ak_app_groups (names), ak_app_state present | absent.
+- name: "{{ ak_app_name }}: what Authentik has"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:9090/api/v3/{{ item }}"
+    headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+  loop:
+    - "core/applications/?slug={{ ak_app_slug }}&superuser_full_list=true"
+    - "providers/proxy/?page_size=100&name={{ (ak_app_name ~ ' (infra-TAK-deploy)') | urlencode }}"
+    - "outposts/instances/?managed__iexact=goauthentik.io/outposts/embedded"
+  register: ak_px_now
+  no_log: true
+
+- name: "{{ ak_app_name }}: found"
+  ansible.builtin.set_fact:
+    ak_px_app: "{{ ak_px_now.results[0].json.results | selectattr('slug', 'equalto', ak_app_slug) | list | first | default({}) }}"
+    ak_px_prov: "{{ ak_px_now.results[1].json.results | selectattr('name', 'equalto', ak_app_name ~ ' (infra-TAK-deploy)') | list | first | default({}) }}"
+    ak_px_outpost: "{{ ak_px_now.results[2].json.results | first | default({}) }}"
+
+- name: "{{ ak_app_name }}: taken out of Authentik"
+  when: ak_app_state == 'absent'
+  block:
+    - name: The application
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/core/applications/{{ ak_app_slug }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        status_code: [204]
+      when: ak_px_app | length > 0
+      changed_when: true
+
+    # Deleting it takes it off the outpost too.
+    - name: Its provider
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/providers/proxy/{{ ak_px_prov.pk }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        status_code: [204]
+      when: ak_px_prov | length > 0
+      changed_when: true
+
+- name: "{{ ak_app_name }}: in Authentik"
+  when: ak_app_state == 'present'
+  vars:
+    ak_url: http://127.0.0.1:9090/api/v3
+    ak_h: { Authorization: "Bearer {{ ak_token.stdout }}" }
+  block:
+    - name: The embedded outpost is there
+      ansible.builtin.assert:
+        that: ak_px_outpost | length > 0
+        fail_msg: Authentik has no embedded outpost (goauthentik.io/outposts/embedded); is it fully deployed?
+        quiet: true
+
+    - name: Flows and groups
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/{{ item }}"
+        headers: "{{ ak_h }}"
+      loop:
+        - flows/instances/?designation=authorization&ordering=slug
+        - flows/instances/?designation=invalidation&ordering=slug
+        - core/groups/?page_size=100&include_users=false
+      register: ak_px_parts
+
+    - name: The provider's settings
+      vars:
+        auth_flows: "{{ ak_px_parts.results[0].json.results }}"
+        inv_flows: "{{ ak_px_parts.results[1].json.results }}"
+        implicit: "{{ auth_flows | selectattr('slug', 'search', 'implicit') | list }}"
+        inv_provider: "{{ inv_flows | selectattr('slug', 'search', 'provider') | list }}"
+      ansible.builtin.set_fact:
+        ak_px_body:
+          name: "{{ ak_app_name }} (infra-TAK-deploy)"
+          authorization_flow: "{{ (implicit + auth_flows) | map(attribute='pk') | first | default('') }}"
+          invalidation_flow: "{{ (inv_provider + inv_flows) | map(attribute='pk') | first | default('') }}"
+          mode: forward_single
+          external_host: "https://{{ ak_app_site }}"
+        ak_px_groups: "{{ ak_px_parts.results[2].json.results | selectattr('name', 'in', ak_app_groups) | map(attribute='pk') | list }}"
+
+    - name: Authentik has what the provider needs
+      ansible.builtin.assert:
+        that:
+          - ak_px_body.authorization_flow | length > 0
+          - ak_px_body.invalidation_flow | length > 0
+          - ak_px_groups | length == ak_app_groups | length
+        fail_msg: >-
+          Authentik is missing an authorization or invalidation flow, or a group of {{ ak_app_groups }}:
+          is it fully deployed (the console's Authentik page)?
+        quiet: true
+
+    - name: The provider, made
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/providers/proxy/"
+        method: POST
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: "{{ ak_px_body }}"
+        status_code: [201]
+      register: ak_px_made
+      when: ak_px_prov | length == 0
+      changed_when: true
+
+    - name: The provider, as it should be
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/providers/proxy/{{ ak_px_prov.pk }}/"
+        method: PATCH
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: "{{ ak_px_body }}"
+      when: >-
+        ak_px_prov | length > 0 and (
+        ak_px_prov.authorization_flow != ak_px_body.authorization_flow
+        or ak_px_prov.invalidation_flow != ak_px_body.invalidation_flow
+        or ak_px_prov.mode != ak_px_body.mode or ak_px_prov.external_host != ak_px_body.external_host)
+      changed_when: true
+
+    - name: The provider's number
+      ansible.builtin.set_fact:
+        ak_px_pk: "{{ ak_px_prov.pk | default(ak_px_made.json.pk) }}"
+
+    - name: The application
+      vars:
+        body:
+          name: "{{ ak_app_name }}"
+          slug: "{{ ak_app_slug }}"
+          provider: "{{ ak_px_pk | int }}"
+          meta_launch_url: "https://{{ ak_app_site }}/"
+          policy_engine_mode: all
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/core/applications/{{ '' if ak_px_app | length == 0 else ak_app_slug ~ '/' }}"
+        method: "{{ 'POST' if ak_px_app | length == 0 else 'PATCH' }}"
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: "{{ body }}"
+        status_code: [200, 201]
+      register: ak_px_app_made
+      when: >-
+        ak_px_app | length == 0
+        or ak_px_app.provider | string != ak_px_pk | string or ak_px_app.name != ak_app_name
+        or ak_px_app.meta_launch_url != 'https://' ~ ak_app_site ~ '/' or ak_px_app.policy_engine_mode != 'all'
+      changed_when: true
+
+    - name: Who may use it now
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/policies/bindings/?target={{ ak_px_app_made.json.pk | default(ak_px_app.pk) }}&page_size=100"
+        headers: "{{ ak_h }}"
+      register: ak_px_bindings
+
+    - name: The groups that may
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/policies/bindings/"
+        method: POST
+        headers: "{{ ak_h }}"
+        body_format: json
+        body:
+          target: "{{ ak_px_app_made.json.pk | default(ak_px_app.pk) }}"
+          group: "{{ item }}"
+          order: 0
+          enabled: true
+          negate: false
+          timeout: 30
+        status_code: [201]
+      loop: "{{ ak_px_groups | reject('in', ak_px_bindings.json.results | map(attribute='group') | select | list) | list }}"
+      changed_when: true
+
+    # Added to what the outpost serves, never replacing it (infra-TAK adds its own the same way).
+    - name: On the embedded outpost
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/outposts/instances/{{ ak_px_outpost.pk }}/"
+        method: PATCH
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: { providers: "{{ ak_px_outpost.providers + [ak_px_pk | int] }}" }
+      when: ak_px_pk | int not in ak_px_outpost.providers
+      changed_when: true

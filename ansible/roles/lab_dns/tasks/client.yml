@@ -4,21 +4,21 @@
     path: /etc/systemd/resolved.conf.d
     state: directory
     mode: '0755'
-  when: lab_dns | bool
+  when: lab_dns_here | bool
 
 - name: systemd-resolved asks it for them
   ansible.builtin.template:
     src: resolved.conf.j2
     dest: "{{ lab_dns_resolved_conf }}"
     mode: '0644'
-  when: lab_dns | bool
+  when: lab_dns_here | bool
   notify: Restart systemd-resolved
 
 - name: Or no longer
   ansible.builtin.file:
     path: "{{ lab_dns_resolved_conf }}"
     state: absent
-  when: not lab_dns | bool
+  when: not lab_dns_here | bool
   notify: Restart systemd-resolved
 
 - name: Now, before what follows looks a name up

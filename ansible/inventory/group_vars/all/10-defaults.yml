@@ -17,6 +17,15 @@ cluster_mode: false
 # Authentik on the management VM (cluster-ldap.yml, once Authentik is deployed; configure.sh
 # asks): the files then keep only certificate roles (admin, the cluster operations' certificate).
 cluster_user_store: file
+# cluster_mode only: sign in through Authentik across the cluster's tools (cluster-sso.yml, once
+# Authentik is deployed; configure.sh asks, off by default, recommended): one account per person
+# instead of shared admin passwords, and a user disabled in Authentik is out of all of them.
+# Each tool keeps its own admin login for when Authentik is down.
+authentik_sso: false
+# Who may use the admin tools (Grafana, Nuthatch) through it: an Authentik group.
+authentik_sso_admin_group: authentik Admins
+# Authentik's name, as the console's Caddy serves it.
+authentik_site: "authentik.{{ web_domain }}"
 # cluster_mode only: the VM that runs cluster operations (cluster-ops.yml, roles/cluster_ops):
 # the management VM (mgmt_ip in tofu; the coordinator on Azure).
 cluster_ops_host_group: management

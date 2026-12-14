@@ -246,6 +246,8 @@ cluster_ops_monitoring: >-
         'status': 'http://' ~ checkd_http ~ '/metrics',
         'site': {'name': nuthatch_site, 'upstream': 'http://127.0.0.1:' ~ (nuthatch_port | default(7780)),
                  'allowed_from': nuthatch_allowed_from | default([])}
+                | combine({'authentik': {'secret_header': 'X-Nuthatch-Proxy-Auth'}}
+                          if authentik_sso | default(false) | bool else {})
                 if monitoring_behind_caddy | default(false) | bool else none}]
       if cluster_monitoring | default(true) | bool else [])
      + ([{'id': 'grafana', 'label': 'Grafana',
