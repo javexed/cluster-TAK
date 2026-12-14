@@ -522,6 +522,9 @@ while [[ "$DNS_DOMAIN" != *.* ]]; do
 done
 FQDN="${FQDN:-${PROJECT,,}-${ENV_CODE,,}.${DNS_DOMAIN}}"
 ask FQDN "Service name devices connect to (also the certificate SAN)" "$FQDN"
+say "5b. TAK CA"
+ask_ca_subject
+
 # --- database -------------------------------------------------------------------
 
 say "6. Database"
@@ -773,8 +776,15 @@ if [[ "$CLUSTER_MODE" == true ]]; then
   ask_console_access "10.0.0.0/8"
   note ""
   ask_server_cert_signer
+  note ""
+  ask_cluster_plugins
+  note ""
+  ask_cluster_user_store
+  note ""
+  ask_infratak_source
 else
-  SERVER_CERT_SIGNER=""
+  SERVER_CERT_SIGNER=""; TAK_PLUGINS=no; USER_STORE='file'
+  INFRATAK_REPO=""; INFRATAK_REF=""; INFRATAK_VERSION_STR=""
 fi
 
 say "7. Host"
@@ -963,7 +973,19 @@ DOCKER_POOL='$DOCKER_POOL'
 EGRESS_CHOICE='${EGRESS_CHOICE:-}'
 ONPREM_NEXTHOP='${ONPREM_NEXTHOP:-}'
 CONSOLE_ALLOW='${CONSOLE_ALLOW:-}'
+INFRATAK_REPO='${INFRATAK_REPO:-}'
+INFRATAK_REF='${INFRATAK_REF:-}'
+INFRATAK_VERSION_STR='${INFRATAK_VERSION_STR:-}'
 SERVER_CERT_SIGNER='${SERVER_CERT_SIGNER:-}'
+TAK_PLUGINS='${TAK_PLUGINS:-no}'
+USER_STORE='${USER_STORE:-file}'
+CA_COUNTRY='${CA_COUNTRY:-}'
+CA_STATE='${CA_STATE:-}'
+CA_CITY='${CA_CITY:-}'
+CA_ORG='${CA_ORG:-}'
+CA_OU='${CA_OU:-}'
+CA_ROOT_NAME='${CA_ROOT_NAME:-}'
+CA_INT_NAME='${CA_INT_NAME:-}'
 STATEEOF
 chmod 600 "$STATE"
 
@@ -1090,8 +1112,22 @@ chmod 600 "$STATE"
 } > "$OUT"
 
 say "Wrote $OUT"
+# The Bicep's clusterMode and Ansible's cluster_mode must agree, and the name devices use is
+# the certificate's.
+set_site_var cluster_mode "$CLUSTER_MODE"
+set_site_var tak_service_fqdn "\"$FQDN\""
+write_ca_subject
+if [[ "$CLUSTER_MODE" == true ]]; then
+  set_site_var infratak_repo "\"$INFRATAK_REPO\""
+  set_site_var infratak_version "\"$INFRATAK_REF\""
+  set_site_var infratak_version_str "\"$INFRATAK_VERSION_STR\""
+else
+  unset_site_var infratak_repo; unset_site_var infratak_version; unset_site_var infratak_version_str
+fi
 [[ -n "$CONSOLE_ALLOW_YAML" ]] && set_site_var cluster_ops_console_allow_from "$CONSOLE_ALLOW_YAML"
 [[ -n "${SERVER_CERT_SIGNER:-}" ]] && set_site_var tak_server_cert_signer "$SERVER_CERT_SIGNER"
+if [[ "${TAK_PLUGINS:-no}" == yes ]]; then set_site_var tak_cluster_plugins true; else unset_site_var tak_cluster_plugins; fi
+if [[ "${USER_STORE:-file}" == directory ]]; then set_site_var cluster_user_store directory; else unset_site_var cluster_user_store; fi
 # Whatever preflight found: a standalone binary, or az's own managed copy.
 read -r -a BICEP_CMD <<<"$(bicep_cmd)" || true
 if (( ${#BICEP_CMD[@]} )); then

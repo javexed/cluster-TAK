@@ -9,9 +9,22 @@ web_root = "{{ nuthatch_dir }}/web/dist"
 store = "/var/lib/nuthatch/nuthatch.sqlite"
 htpasswd = "/etc/nuthatch/htpasswd"
 
+{% if nuthatch_proxy_login | bool %}
+# Signed in through Authentik: Caddy names the user, with the secret only it and nuthatch hold.
+[proxy_login]
+name = "Authentik"
+user_header = "X-Authentik-Username"
+secret_header = "{{ nuthatch_proxy_secret_header }}"
+secret_file = "{{ nuthatch_proxy_secret_file }}"
+
+{% endif %}
+{% if nuthatch_proxy_login | bool %}
+# Everyone signed in: the admin login, and whoever Authentik lets through (its group
+# authentik_sso_admin_group only).
+{% endif %}
 [roles]
 {% for r in ['all_hosts', 'all_services', 'all_host_commands', 'all_service_commands', 'system_commands', 'system_information', 'configuration_information', 'config_edit'] %}
-authorized_for_{{ r }} = ["{{ nuthatch_admin_user }}"]
+authorized_for_{{ r }} = ["{{ '*' if nuthatch_proxy_login | bool else nuthatch_admin_user }}"]
 {% endfor %}
 
 [[backend]]

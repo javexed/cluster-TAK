@@ -26,7 +26,8 @@
       {{ is_primary or (tak_second_config | bool
          and inventory_hostname in (groups['tak_secondary'] | reject('in', tak_cluster_leaving | default([])) | list)[:1]) }}
     tak_cluster_member: >-
-      {{ ({'role': 'primary', 'components': ['config', 'messaging', 'api', 'retention']}
+      {{ ({'role': 'primary', 'components': ['config', 'messaging', 'api', 'retention']
+                                    + (['plugins'] if tak_cluster_plugins | bool else [])}
           if is_primary else
           {'role': 'secondary', 'components': (['config'] if runs_config | bool else []) + ['messaging', 'api'],
            'primary': hostvars[groups['tak_primary'][0]].ansible_host})

@@ -1,0 +1,66 @@
+---
+# Make Authentik's LDAP outpost forget the sign-ins it keeps, as infra-TAK's console does
+# (_ak_flush_ldap_bind_cache): the outpost (bind_mode cached) keeps every bind result per name and
+# password, so a user disabled or deleted in Authentik still signs in to TAK until the entry ends
+# (lab, 2026-12-11: a removed user's password still worked through every member a minute later;
+# infra-TAK flushes for a disabled user, ops #1640, not for a deleted one). Saving the provider
+# with bind_mode direct and then cached makes the outpost build a new, empty cache: no restart,
+# so TAK's pooled LDAP connection stays. Runs on the management VM; needs ak_token.
+- name: When the flush starts
+  ansible.builtin.command: date +%s
+  register: ak_flush_t0
+  changed_when: false
+
+- name: The LDAP providers that keep a cache
+  ansible.builtin.uri:
+    url: http://127.0.0.1:9090/api/v3/providers/ldap/?page_size=100
+    headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+  register: ak_providers
+  no_log: true
+
+- name: Flush
+  when: ak_cached | length > 0
+  vars:
+    ak_cached: "{{ ak_providers.json.results | selectattr('bind_mode', 'equalto', 'cached') | map(attribute='pk') | list }}"
+    # The outpost logs this when it builds a direct binder, and again when it builds a cache on one.
+    ak_built: >-
+      docker logs --since {{ ak_flush_t0.stdout | int - 1 }} authentik-ldap-1 2>&1
+      | grep -c '"initialized direct binder"' || true
+  block:
+    - name: Direct binds for a moment
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/providers/ldap/{{ item }}/"
+        method: PATCH
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        body_format: json
+        body: { bind_mode: direct }
+      loop: "{{ ak_cached }}"
+      changed_when: true
+      no_log: true
+
+    - name: The outpost binds directly
+      ansible.builtin.shell: "{{ ak_built }}"
+      register: ak_direct
+      changed_when: false
+      retries: 30
+      delay: 1
+      until: ak_direct.stdout | int >= ak_cached | length
+  always:
+    - name: Cached again
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/providers/ldap/{{ item }}/"
+        method: PATCH
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        body_format: json
+        body: { bind_mode: cached }
+      loop: "{{ ak_cached }}"
+      changed_when: true
+      no_log: true
+
+    - name: The outpost built a new cache
+      ansible.builtin.shell: "{{ ak_built }}"
+      register: ak_new_cache
+      changed_when: false
+      retries: 30
+      delay: 1
+      until: ak_new_cache.stdout | int >= 2 * ak_cached | length

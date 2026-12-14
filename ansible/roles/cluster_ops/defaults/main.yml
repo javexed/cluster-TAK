@@ -157,6 +157,32 @@ cluster_ops_user_operations:
       username: *username
     confirm: Deletes the user on every member.
 
+# Users and groups where they are Authentik's (cluster_user_store: directory): made and grouped in
+# Authentik (or TAK Portal); these stop and end them on TAK too (cluster-directory-user.yml).
+cluster_ops_directory_user_operations:
+  - id: user-disable
+    label: Disable a TAK user (Authentik)
+    playbook: cluster-directory-user-disable.yml
+    vars:
+      username: *username
+    confirm: >-
+      The user can no longer sign in or enrol, and leaves their TAK groups (remembered for
+      Enable). Their connected devices are disconnected and come back seeing nobody.
+  - id: user-enable
+    label: Enable a TAK user (Authentik)
+    playbook: cluster-directory-user-enable.yml
+    vars:
+      username: *username
+    confirm: Undoes Disable - the user signs in again, in the TAK groups they had.
+  - id: user-remove
+    label: Remove a TAK user for good (Authentik)
+    playbook: cluster-directory-user-remove.yml
+    vars:
+      username: *username
+    confirm: >-
+      Revokes every certificate TAK issued the user, disconnects their devices and deletes the
+      user from Authentik. This cannot be undone.
+
 # The playbooks and the task files they include.
 cluster_ops_files:
   - cluster-restart.yml
@@ -184,6 +210,11 @@ cluster_ops_files:
   - cluster-user-groups.yml
   - cluster-user-password.yml
   - cluster-user-delete.yml
+  - cluster-directory-user.yml
+  - cluster-directory-user-disable.yml
+  - cluster-directory-user-enable.yml
+  - cluster-directory-user-remove.yml
+  - tasks/authentik_ldap_flush.yml
   - cluster-ca-apply.yml
   - cluster-ca-signer.yml
   - cluster-ca-rotate.yml
@@ -215,6 +246,8 @@ cluster_ops_monitoring: >-
         'status': 'http://' ~ checkd_http ~ '/metrics',
         'site': {'name': nuthatch_site, 'upstream': 'http://127.0.0.1:' ~ (nuthatch_port | default(7780)),
                  'allowed_from': nuthatch_allowed_from | default([])}
+                | combine({'authentik': {'secret_header': 'X-Nuthatch-Proxy-Auth'}}
+                          if authentik_sso | default(false) | bool else {})
                 if monitoring_behind_caddy | default(false) | bool else none}]
       if cluster_monitoring | default(true) | bool else [])
      + ([{'id': 'grafana', 'label': 'Grafana',

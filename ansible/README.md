@@ -15,9 +15,9 @@ and automating it before Phase 0 tests T2 and T4 have answered would be automati
 ```
 ansible/
   site.yml                    build
-  verify.yml                  drift check for the basic build, safe any time
-  verify.cluster.yml          drift check for the (dormant) cluster build
-  chaos.yml                   cluster failure drills - cluster only
+  verify.yml                  health and drift check for a single server build, safe any time
+  verify.cluster.yml          the same for a cluster build: runs verify.yml, then the members,
+                              the grid and the load balancers
   cluster-restart.yml         cluster operation: ordered restart of every member
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
@@ -89,7 +89,10 @@ ansible-playbook workstation.yml --ask-vault-pass -K                            
 ansible-playbook workstation.yml --ask-vault-pass -K -e workstation_state=absent  # take out
 ```
 
-It needs sudo on that computer (`-K`). It works on:
+It needs sudo on that computer (`-K`), so run it in a terminal that can ask for the password.
+It writes the names the console serves when it runs: **run it again after deploying a module
+that adds a page** (TAK Portal, a map or video server), or its name stays unknown ("server not
+found"). It works on:
 
 - **Linux**: the Arch, Debian/Ubuntu and Fedora/RHEL trust stores, found by what is installed.
   Elsewhere it stops before changing anything; use the folder below, or install the root by hand.
@@ -113,6 +116,7 @@ powershell -ExecutionPolicy Bypass -File C:\Users\me\infra-tak\workstation.ps1 -
 ```
 
 The same folder serves a Windows computer that is not the one running Ansible: copy it there.
+Write it again, and run the script again, after deploying a module that adds a page.
 Phones and other computers need the names in your network's DNS, and the root installed from
 the console's Caddy page.
 
@@ -209,6 +213,39 @@ members. Every host is pinged from the witness: the role puts checkd's group ins
 
 Automatic OS upgrades are off (`roles/os_updates`), so these two warnings are how a patch
 run comes due. A check whose agent is down shows UNKNOWN.
+
+## Sign-in through Authentik (`authentik_sso`)
+
+Off by default, as upstream; `configure.sh` asks, and recommends it. Recommended because it
+gives one account per person instead of shared admin passwords, a user disabled in Authentik
+is out of every tool at once, and Authentik's groups say who is an admin where. Off by default
+because each tool then depends on Authentik for its usual sign-in, and Authentik is deployed
+later, from the console.
+
+Needs a cluster with the console's names (`web_cert_mode` other than `self-signed`, and
+`lab_dns` when your DNS lacks them). Deploy Authentik from the console, then:
+
+```bash
+ansible-playbook cluster-ldap.yml      # with cluster_user_store: directory
+ansible-playbook cluster-sso.yml
+```
+
+| Tool | How | Who |
+| --- | --- | --- |
+| Grafana | OpenID Connect (`GF_AUTH_GENERIC_OAUTH_*`, a systemd drop-in on the observability VM) | `authentik_sso_admin_group` (default `authentik Admins`), as Grafana Admin |
+| Nuthatch | the console's Caddy asks Authentik first (`forward_auth`), then hands Nuthatch the username and a shared secret (Nuthatch's `[proxy_login]`) | `authentik_sso_admin_group` |
+| TAK Server's web pages and WebTAK | infra-TAK's own "Single sign-on for TAK Server" (`modules/takserver_sso.py`): the application `tak-server-sso` and the `<oauth>` block on every member; TAK's login page offers "Authentik" | every Authentik user; the `tak_` groups decide what each may do, `tak_ROLE_ADMIN` the admin pages |
+| infra-TAK's console, TAK Portal, CloudTAK | already Authentik's (infra-TAK) | as infra-TAK sets them |
+
+- **Each tool keeps its own login**, for when Authentik is down: Grafana's admin user, Nuthatch's
+  admin user on its own address, TAK's form and certificates.
+- **TAK Server's part restarts the whole cluster** with its Ignite servers, as `cluster-ldap.yml`
+  does; a run where every member already has it restarts nothing. It needs `cluster_user_store:
+  directory` (Authentik's users); without it the TAK part is skipped. The members read
+  Authentik's OpenID configuration themselves, so with `lab_dns` they ask the management VM for
+  names, and with `internal` they trust the console's CA.
+- **Turning it off**: `authentik_sso: false`, then `cluster-sso.yml` again. It takes out the
+  applications, the drop-in, the `<oauth>` blocks and the Caddy check.
 
 ## Application Insights
 

@@ -53,3 +53,10 @@ tak_ignite_sha512s:
 # primary is down (lab: config-failover-test.sh). false: config on the primary only.
 tak_second_config: true
 
+# TAK Server plugins: the plugin manager (takserver-plugins) on the primary, started by Guard
+# Dog after retention. TAK's plugin manager looks for Ignite at 127.0.0.1:47500 only (5.8 and
+# 5.9); a systemd-socket-proxyd relay hands that to the primary's Ignite on the overlay, and
+# TAK's localcluster profile puts it in cluster mode. Plugin jars go in /opt/tak/lib on the
+# primary. Lab: ~/the lab tools/plugin-pingpong.
+tak_cluster_plugins: false
+

@@ -65,12 +65,14 @@
   loop_control:
     label: "{{ item.item }}"
 
+# 0600, as ssh writes it: the runner's ssh rewrites the file when it learns a host's other
+# key types (UpdateHostKeys), and any other mode would be put back on every run.
 - name: Runner owns its known_hosts
   ansible.builtin.file:
     path: "{{ cluster_ops_home }}/.ssh/known_hosts"
     owner: "{{ cluster_ops_user }}"
     group: "{{ cluster_ops_user }}"
-    mode: '0644'
+    mode: '0600'
 
 - name: Directories for the playbooks
   ansible.builtin.file:
@@ -133,14 +135,8 @@
     mode: '0755'
   loop: [/etc/infratak, /usr/local/libexec]
 
-- name: The list of operations (root-owned; the console reads it)
-  ansible.builtin.template:
-    src: cluster-ops.json.j2
-    dest: /etc/infratak/cluster-ops.json
-    owner: root
-    group: "{{ cluster_ops_requester_group }}"
-    mode: '0640'
-  register: cluster_ops_json
+- name: The list of operations
+  ansible.builtin.include_tasks: ops_json.yml
 
 - name: The runner
   ansible.builtin.copy:

@@ -22,5 +22,8 @@
 - name: Guard Dog's cluster.json
   ansible.builtin.include_tasks: guarddog.yml
 
+- name: TAK Server plugins
+  ansible.builtin.include_tasks: plugins.yml
+
 - name: Firewall
   ansible.builtin.include_tasks: firewall.yml

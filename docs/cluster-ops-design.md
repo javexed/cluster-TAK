@@ -132,8 +132,9 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 
 ## Operation 4: users and groups
 
-Only with `cluster_user_store: file` (the members' `UserAuthenticationFile.xml`); with a
-directory the users are the directory's, and the four operations are not offered.
+With `cluster_user_store: file` (the members' `UserAuthenticationFile.xml`) the four below. With
+a directory the users are Authentik's, made and grouped there (or by TAK Portal); the console
+offers [three others](#users-of-authentiks) instead.
 
 | Operation | Values | What it does |
 |---|---|---|
@@ -158,6 +159,50 @@ directory the users are the directory's, and the four operations are not offered
   that works everywhere.
 - `admin` and `webadmin` are refused (`cluster_users_protected`): infra-TAK sets `webadmin`'s
   password itself.
+
+### Users of Authentik's
+
+With `cluster_user_store: directory` (`cluster-ldap.yml`), `cluster-directory-user.yml`:
+
+| Operation | Values | What it does |
+|---|---|---|
+| `user-disable` | username | no password sign-in or enrolment; out of its `tak_` groups (their names kept on the user, attribute `infratak_tak_groups`); its connections closed |
+| `user-enable` | username | active again, in the groups it had; its connections closed once Authentik's LDAP lists those groups, so its devices reconnect with them |
+| `user-remove` | username | every certificate TAK issued it revoked, its connections closed, the user deleted from Authentik |
+
+- **Deactivating in Authentik is not enough.** It stops the password, not a certificate the user
+  already has: the LDAP outpost still returns an inactive user with their groups, and TAK does not
+  check (lab, 2026-12-11, a phone). So disable also takes the groups away.
+- **A connected device keeps its groups.** TAK reads them when a device connects; a held
+  connection still saw its group 3 minutes after the user lost it. TAK has no call that ends a
+  client's connection (`subscriptions/delete` removes static subscriptions only), so each member
+  closes the user's connections (`ss -K`) by the source TAK reports for them; the device
+  reconnects with no groups (disable) or is refused (remove).
+- **So does a re-enabled one.** A device that reconnected with no groups keeps none after the
+  user is enabled, and ATAK, still connected, does not reconnect (a phone: still none 3 minutes
+  later). Enable waits until Authentik's LDAP lists the user in its groups again (the outpost
+  answers from a copy it refreshes), then closes the connections the same way: the phone was back
+  in its group the moment the run ended. A second enable changes nothing and closes nothing.
+  Enable finds them by device only (TAK blanks a disabled user's name), and a device can connect
+  under another uid than it enrolled from, so disable keeps the devices it saw connected on the
+  user (`infratak_tak_clients`, next to `infratak_tak_groups`); enable looks for those too. A
+  device that first connected while the user was disabled, under a uid it did not enrol from, is
+  not found: TAK shows it with no name and no certificate subject. It gets the groups when it next
+  reconnects.
+- **TAK lists connections late,** up to a minute in the lab, and blanks a connection's username
+  once its user is disabled. So `tak-ca-tool user-connections` looks for 75 seconds before the
+  change, by the username and the user's devices (the clients its certificates were enrolled
+  from), and once more by those devices after it. A run takes about two minutes.
+- **Remove revokes what TAK enrolled.** `certadmin` lists every certificate TAK issued through
+  8446; the members check revocation (infra-TAK's `x509checkRevocation`), and the lab's revoked
+  certificate was refused on every member at once. A certificate made by `client-cert` (a file on
+  the CA) is not in that list.
+- **Authentik's LDAP outpost keeps sign-ins.** It answers a name and password it has seen from a
+  cache, so a removed user's password still worked through every member a minute later. After
+  each change the operation flushes it as infra-TAK's console does (the provider saved with
+  `bind_mode` direct, then cached; no restart). infra-TAK flushes for a disabled user, not a
+  deleted one.
+- `webadmin` and Authentik's service accounts are refused. Nothing restarts.
 
 ## Operation 8: database maintenance
 
@@ -669,8 +714,9 @@ trusting only the CA it should have, and 8446 through the VIP compared by finger
    edits the members' files only for a cluster without a directory.
 4. **Earlier high-availability work:** this continues it. The archived control-plane code
    (coordinator bootstrap, `tak-heal`; Docker-era) is not available, so the operations are built
-   from the lab's native-cluster playbooks, which are the tested code. `ansible/chaos.yml` is
-   already in this repo.
+   from the lab's native-cluster playbooks, which are the tested code. The Docker-era
+   `ansible/chaos.yml` is gone: the lab's failover tests break the cluster and watch it recover,
+   and `ansible/verify.cluster.yml` checks it read-only.
 5. **OS patches (decided, 2026-12-06):** no automatic upgrades on cluster VMs. Patches are
    started from infra-TAK as operation 7, and Nuthatch alerts when patches or a reboot are
    waiting. With config on two members (above) the primary is patched like any member, without
