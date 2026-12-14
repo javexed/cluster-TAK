@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Shared prompt helpers for the configure scripts. Sourced, not executed.
 #
 # Every ask* function takes a VARIABLE NAME, not a value, and writes the answer back into
