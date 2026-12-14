@@ -1,0 +1,26 @@
+# For ci/check.sh's syntax check only: every group a playbook's hosts: names, with a host each, so
+# patterns such as "{{ groups['tak_hosts'] | first }}" resolve. Nothing connects to these.
+all:
+  children:
+    tak_hosts:
+      children:
+        tak_primary:
+          hosts: {ci-tak-1: {}}
+        tak_secondary:
+          hosts: {ci-tak-2: {}, ci-tak-3: {}}
+    tak_db:
+      hosts: {ci-db-1: {}}
+    db_leader:
+      hosts: {ci-db-1: {}}
+    pg_witness:
+      hosts: {ci-witness: {}}
+    management:
+      hosts: {ci-mgmt: {}}
+    observability:
+      hosts: {ci-obs: {}}
+    tak_lb:
+      hosts: {ci-lb-1: {}}
+    tak_joined:
+      hosts: {ci-tak-1: {}}
+    tak_joining:
+      hosts: {ci-tak-2: {}}

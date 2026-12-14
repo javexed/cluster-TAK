@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Azure tooling checks. Sourced by configure.sh and deploy.sh, not executed.
 #
 # Both callers source lib/ask.sh first; do it here too so this file stands on its own.

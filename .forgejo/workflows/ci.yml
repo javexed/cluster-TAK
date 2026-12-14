@@ -1,0 +1,38 @@
+# The checks that need no lab (ci/check.sh): unit tests, every playbook parses, the shell scripts,
+# OpenTofu and Bicep. The lab tests stay by hand: they need the Proxmox VMs, one at a time.
+#
+# The checkout is a plain anonymous fetch: this the review forge refuses the job's own token (401 on git
+# and the API alike), and the repository can be read without one. If the repository is made
+# private, this step needs a token.
+on: [push]
+jobs:
+  check:
+    runs-on: docker
+    container: python:3.12-bookworm
+    timeout-minutes: 20
+    env:
+      TOFU_VERSION: 1.13.10   # as on the workstation
+      BICEP_VERSION: v0.39.26
+    steps:
+      - name: Fetch the commit
+        run: |
+          git init -q .
+          git fetch -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: The tools
+        run: |
+          set -e
+          apt-get update -qq && apt-get install -y -qq shellcheck unzip >/dev/null
+          pip install -q ansible-core
+          ansible-galaxy collection install -r ansible/requirements.yml >/dev/null
+          curl -fsSL -o /tmp/tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
+          unzip -q -o /tmp/tofu.zip tofu -d /usr/local/bin
+          curl -fsSL -o /usr/local/bin/bicep "https://github.com/Azure/bicep/releases/download/${BICEP_VERSION}/bicep-linux-x64"
+          chmod +x /usr/local/bin/bicep
+      # Tests that use infra-TAK's own modules (TAK Server's sign-in, tak-ca-tool) read them from a
+      # checkout: the the review forge mirror's main. Without one they skip.
+      - name: infra-TAK, for the tests that use its modules
+        run: git clone -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY_OWNER/infra-TAK.git" /tmp/infra-TAK
+      - run: ci/check.sh
+        env:
+          TAK_CA_TOOL_INFRATAK: /tmp/infra-TAK
