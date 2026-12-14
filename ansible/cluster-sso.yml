@@ -39,6 +39,11 @@
   hosts: management
   gather_facts: false
   become: true
+  # Authentik on a small management VM can take a minute over a write (outposts rebuilt after a
+  # change): 30 s, uri's default, failed the lab's provider once.
+  module_defaults:
+    ansible.builtin.uri:
+      timeout: 120
   vars:
     sso_on: "{{ authentik_sso | default(false) | bool }}"
     grafana_here: "{{ groups['observability'] | default([]) | length > 0 }}"
@@ -262,6 +267,7 @@
     sso_mgmt: "{{ hostvars[groups['management'][0]] }}"
     tak_sso_on: "{{ authentik_sso | default(false) | bool and cluster_user_store | default('file') == 'directory' }}"
     sso_anchor: /usr/local/share/ca-certificates/infratak-{{ web_domain | default('lab', true) }}-console.crt
+    sso_java_alias: infratak-console-{{ web_domain | default('lab', true) }}
   tasks:
     - name: Check the members
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
@@ -271,7 +277,7 @@
         name: tak_cluster
         tasks_from: ca_tool.yml
 
-    - name: The console's CA, trusted (Java's store follows the system's)
+    - name: The console's CA, trusted by the system
       ansible.builtin.copy:
         content: "{{ sso_mgmt.sso_caddy_root_tak.content | b64decode }}"
         dest: "{{ sso_anchor }}"
@@ -286,10 +292,39 @@
       register: sso_anchor_removed
       when: not (tak_sso_on | bool and web_cert_mode == 'internal')
 
-    - name: The trust stores take it
+    - name: The system's store takes it
       ansible.builtin.command: update-ca-certificates
       changed_when: true
       when: sso_anchor_added is changed or sso_anchor_removed is changed
+
+    # And TAK's: Java's store, here by name, not through ca-certificates-java's hook, which in the
+    # lab left one member without the CA after an off and on (and kept it on the others after the
+    # off). Aliases of an earlier console CA (ours, or the hook's debian:...-console.crt) go.
+    - name: The console's CA, trusted by TAK's Java
+      ansible.builtin.shell:
+        cmd: |
+          set -euo pipefail
+          ks=/etc/ssl/certs/java/cacerts; pass=changeit; alias={{ sso_java_alias }}
+          want=""
+          if [ -f {{ sso_anchor }} ] && {{ 'true' if tak_sso_on | bool and web_cert_mode == 'internal' else 'false' }}; then
+            want=$(openssl x509 -in {{ sso_anchor }} -noout -fingerprint -sha256 | cut -d= -f2)
+          fi
+          now=$(mktemp); trap 'rm -f "$now"' EXIT
+          keytool -list -keystore $ks -storepass $pass 2>/dev/null \
+            | awk '/trustedCertEntry/ {a=$1; sub(/,$/, "", a)} /SHA-256/ {print a, $NF}' > "$now" || true
+          while read -r a fp; do
+            case "$a" in "$alias"|debian:infratak-*-console.crt) ;; *) continue ;; esac
+            if [ "$fp" != "$want" ]; then
+              keytool -delete -keystore $ks -storepass $pass -alias "$a" >/dev/null; echo "removed $a"
+            fi
+          done < "$now"
+          if [ -n "$want" ] && ! grep -q "^$alias $want$" "$now"; then
+            keytool -importcert -noprompt -keystore $ks -storepass $pass -alias $alias -file {{ sso_anchor }} >/dev/null
+            echo "added $alias"
+          fi
+        executable: /bin/bash
+      register: sso_java
+      changed_when: sso_java.stdout | length > 0
 
     - name: Authentik answers this member by name
       ansible.builtin.uri:
@@ -317,7 +352,8 @@
       ansible.builtin.set_fact:
         sso_restart: >-
           {{ groups['tak_hosts'] | map('extract', hostvars, 'sso_differs') | map(attribute='stdout')
-             | select | list | length > 0 }}
+             | select | list | length > 0
+             or groups['tak_hosts'] | map('extract', hostvars, 'sso_java') | selectattr('changed') | list | length > 0 }}
       run_once: true
 
     - name: What happens

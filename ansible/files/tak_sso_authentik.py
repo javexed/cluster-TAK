@@ -17,23 +17,26 @@ console that later looks at it sees its own:
 The API token comes on stdin. Prints the client's secret: the caller keeps it out of its log.
 """
 import json
+import os
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
-sys.path.insert(0, '/opt/infratak')
+# infra-TAK's checkout (TAK_SSO_INFRATAK: the tests').
+sys.path.insert(0, os.environ.get('TAK_SSO_INFRATAK', '/opt/infratak'))
 from modules import takserver_sso as sso  # noqa: E402
 
 AK = 'http://127.0.0.1:9090/api/v3/'
-TOKEN = sys.stdin.read().strip()
+TOKEN = ''
 changed = False
 
 
 def api(method, path, body=None):
     req = urllib.request.Request(AK + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={'Authorization': f'Bearer {TOKEN}', 'Content-Type': 'application/json'})
-    raw = urllib.request.urlopen(req, timeout=30).read()
+    # A small management VM can take a minute over a write: 120 s, not 30.
+    raw = urllib.request.urlopen(req, timeout=120).read()
     return json.loads(raw) if raw else {}
 
 
@@ -114,8 +117,15 @@ def present(tak_host, ak_host):
     return {'client_id': detail['client_id'], 'client_secret': detail['client_secret'], 'changed': changed}
 
 
-try:
-    out = present(sys.argv[2], sys.argv[3]) if sys.argv[1] == 'present' else absent()
-except urllib.error.HTTPError as e:
-    raise SystemExit(f'Authentik answered {e.code} for {e.url}: {e.read()[:300].decode(errors="replace")}')
-print(json.dumps(out))
+def main():
+    global TOKEN
+    TOKEN = sys.stdin.read().strip()
+    try:
+        out = present(sys.argv[2], sys.argv[3]) if sys.argv[1] == 'present' else absent()
+    except urllib.error.HTTPError as e:
+        raise SystemExit(f'Authentik answered {e.code} for {e.url}: {e.read()[:300].decode(errors="replace")}')
+    print(json.dumps(out))
+
+
+if __name__ == '__main__':
+    main()
