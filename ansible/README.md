@@ -116,6 +116,13 @@ The same folder serves a Windows computer that is not the one running Ansible: c
 Phones and other computers need the names in your network's DNS, and the root installed from
 the console's Caddy page.
 
+The VMs need the names as well: infra-TAK checks that Authentik's resolves before deploying it,
+and Authentik's containers reach it by name. When your network's DNS should not have them (a
+lab), `lab_dns: true` (configure.sh asks) runs dnsmasq on the management VM for every name under
+`web_domain` and the cluster's name, and points only the management and observability VMs at it,
+for those names only. Everything else, and the rest of your network, keeps its own DNS.
+`lab_dns: false` takes it out again (`site.yml --tags lab_dns`).
+
 ## How the unattended install works, and why it is built this way
 
 `start.sh` is interactive in exactly one place — it prompts for the console admin

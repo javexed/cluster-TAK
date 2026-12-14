@@ -612,6 +612,12 @@ asked, and get none of this):
   (`monitoring[].site`); infra-TAK writes them into its Caddyfile, and `cluster-ops.yml` redeploys
   Caddy when the Caddyfile lacks one. The step Caddy to Grafana is plain HTTP between the two VMs.
   The witness's Nuthatch is unchanged.
+- **Names only the lab knows** (`lab_dns`, `roles/lab_dns`): dnsmasq on the management VM answers
+  for everything under `web_domain` (the management VM) and the cluster's name (the load
+  balancers' address), on the management VM's address only, and passes other names on to its
+  gateway. systemd-resolved on the management and observability VMs asks it for those two domains
+  only (`Domains=~<web_domain> ~<cluster name>`). Authentik's containers on the management VM ask
+  it through Docker's networks (ufw: those, and the two VMs). Off, it is taken out.
 
 **Lab test** (2026-12-09; `~/the lab tools/web-cert-test.sh`, four TAK hosts behind two load
 balancers): internal → custom (a test CA) → `nuthatch_allowed_from` elsewhere → internal →

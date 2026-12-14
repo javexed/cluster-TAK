@@ -1,0 +1,75 @@
+---
+# Before the package: installed, dnsmasq starts at once, on every address unless told otherwise,
+# and port 53 on loopback is systemd-resolved's.
+- name: dnsmasq's configuration
+  when: lab_dns | bool
+  block:
+    - name: Its folder
+      ansible.builtin.file:
+        path: /etc/dnsmasq.d
+        state: directory
+        mode: '0755'
+
+    - name: The lab's names
+      ansible.builtin.template:
+        src: dnsmasq.conf.j2
+        dest: "{{ lab_dns_conf }}"
+        mode: '0644'
+      notify: Restart dnsmasq
+
+    - name: dnsmasq
+      ansible.builtin.apt:
+        name: dnsmasq
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: dnsmasq running
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        enabled: true
+        state: started
+
+    - name: Firewall - the clients and the management VM's containers ask it
+      community.general.ufw:
+        rule: allow
+        port: '53'
+        src: "{{ item }}"
+        comment: "lab_dns (Ansible)"
+      loop: "{{ lab_dns_clients | map('extract', hostvars, 'ansible_host') | list + lab_dns_docker_networks }}"
+
+- name: Taken out
+  when: not lab_dns | bool
+  block:
+    - name: Was it here
+      ansible.builtin.stat:
+        path: "{{ lab_dns_conf }}"
+      register: lab_dns_was
+
+    - name: dnsmasq stopped
+      ansible.builtin.systemd_service:
+        name: dnsmasq
+        enabled: false
+        state: stopped
+      when: lab_dns_was.stat.exists
+
+    - name: Its configuration gone
+      ansible.builtin.file:
+        path: "{{ lab_dns_conf }}"
+        state: absent
+
+    - name: The firewall's rules now
+      ansible.builtin.command: ufw status
+      register: lab_dns_ufw
+      changed_when: false
+      when: lab_dns_was.stat.exists
+
+    - name: Its firewall rules gone
+      community.general.ufw:
+        rule: allow
+        port: '53'
+        src: "{{ item }}"
+        delete: true
+      loop: >-
+        {{ lab_dns_ufw.stdout_lines | default([]) | select('search', '# lab_dns [(]Ansible[)]')
+           | reject('search', '[(]v6[)]') | map('split') | map(attribute=2) | unique | list }}

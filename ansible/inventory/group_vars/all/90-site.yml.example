@@ -32,6 +32,8 @@ tak_service_fqdn: "tak-dev.example.com"
 # web_domain: "tak.example.com"
 # web_cert_file: ""
 # web_key_file: ""
+# Your DNS does not know web_domain: the management VM answers for it (roles/lab_dns).
+# lab_dns: true
 
 # --- certificate subject ----------------------------------------------------
 # The TAK CA infra-TAK generates for client certificates (8089 mTLS), not the
