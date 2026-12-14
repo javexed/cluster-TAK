@@ -1,0 +1,510 @@
+---
+# Cluster operation: sign in through Authentik across the cluster's tools (authentik_sso;
+# configure.sh asks, off by default, recommended). Authentik runs on the management VM, deployed
+# from its console; the console itself and TAK Portal already sign in through it (infra-TAK).
+#
+#   ansible-playbook -i inventory/hosts.yml cluster-sso.yml                         # as 90-site.yml says
+#   ansible-playbook -i inventory/hosts.yml cluster-sso.yml -e authentik_sso=false  # each tool's own login only
+#
+# What it sets up, for what is installed:
+#   Grafana (observability VM)  OpenID Connect: a "Sign in with Authentik" button beside Grafana's
+#                               own login, which stays for when Authentik is down. Only the
+#                               group authentik_sso_admin_group may use it, as Grafana
+#                               Admins: Grafana shows the whole cluster's logs and traces.
+#   Nuthatch (management VM)    the console's Caddy asks Authentik who the user is
+#                               (forward_auth, infra-TAK's site for it) and hands Nuthatch the
+#                               name with a secret only the two hold ([proxy_login], Nuthatch
+#                               0.3.0 or later). The same group only; Nuthatch's own login
+#                               stays, and is what the site offers until Authentik has the app.
+#
+#   TAK Server (the members)    with Authentik's users (cluster_user_store: directory,
+#                               cluster-ldap.yml): infra-TAK's "Single sign-on for TAK Server",
+#                               which the console does for one server: the Authentik application
+#                               tak-server-sso and the <oauth> block in CoreConfig, both made by
+#                               infra-TAK's own module (modules/takserver_sso.py). TAK's login page
+#                               then offers "Authentik" beside its own form, for the admin pages and
+#                               WebTAK at https://<tak_cluster_name>/ (the console's Caddy, through
+#                               the load balancers). Every Authentik user may sign in; the tak_
+#                               groups decide what each may do, tak_ROLE_ADMIN the admin pages. A
+#                               change restarts the whole cluster with its Ignite servers (as
+#                               cluster-ldap.yml); nothing restarts when every member has it.
+#
+# TAK Server already takes Authentik's users through LDAP (cluster-ldap.yml), and its admin role
+# from the group tak_ROLE_ADMIN. CloudTAK signs in through TAK Server, so with Authentik's users.
+#
+# Needs a web_domain with the console's names (web_cert_mode internal, custom or fqdn): the
+# browser goes to Authentik at authentik.<web_domain>, and back to grafana.<web_domain>. With
+# internal the observability VM trusts the console's CA for that one connection, nothing else.
+- name: Authentik on the management VM
+  hosts: management
+  gather_facts: false
+  become: true
+  vars:
+    sso_on: "{{ authentik_sso | default(false) | bool }}"
+    grafana_here: "{{ groups['observability'] | default([]) | length > 0 }}"
+    nuthatch_here: "{{ cluster_monitoring | default(true) | bool and monitoring_behind_caddy | bool }}"
+    tak_sso_on: "{{ sso_on | bool and cluster_user_store | default('file') == 'directory' }}"
+    # The console is on the VM's own address (as cluster-ops.yml).
+    overlay_self_ip: "{{ ansible_host }}"
+  tasks:
+    - name: A domain the browser can use
+      ansible.builtin.assert:
+        that: monitoring_behind_caddy | bool
+        fail_msg: >-
+          Sign-in through Authentik needs the console's names (web_cert_mode internal, custom or
+          fqdn, and web_domain): the browser goes to authentik.<web_domain> and back.
+        quiet: true
+      when: sso_on
+
+    - name: Where the console lives
+      ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
+
+    - name: The console user's home
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ infratak_console_user }}"
+
+    - name: Authentik's API token
+      ansible.builtin.command: >-
+        sed -n 's/^AUTHENTIK_BOOTSTRAP_TOKEN=//p' {{ getent_passwd[infratak_console_user][4] }}/authentik/.env
+      register: ak_token
+      changed_when: false
+      failed_when: false
+      no_log: true
+
+    - name: Authentik is deployed
+      ansible.builtin.assert:
+        that: ak_token.rc == 0 and ak_token.stdout | length > 0
+        fail_msg: >-
+          No Authentik on {{ inventory_hostname }}: deploy it from the console's Authentik page
+          first, then run this again.
+        quiet: true
+      when: sso_on
+
+    - name: The console serves Authentik under the domain
+      ansible.builtin.command: grep -qE '^{{ authentik_site | regex_escape }} \{$' /etc/caddy/Caddyfile
+      changed_when: false
+      when: sso_on
+
+    - name: Grafana's application
+      ansible.builtin.include_tasks: tasks/authentik_oauth_app.yml
+      vars:
+        ak_app_slug: grafana
+        ak_app_name: Grafana
+        ak_app_redirect: "https://{{ grafana_site }}/login/generic_oauth"
+        ak_app_launch: "https://{{ grafana_site }}/"
+        ak_app_groups: ["{{ authentik_sso_admin_group }}"]
+        ak_app_state: "{{ 'present' if sso_on and grafana_here else 'absent' }}"
+      # Off and never deployed: nothing to take out.
+      when: ak_token.stdout | default('') | length > 0
+
+    # --- Nuthatch -----------------------------------------------------------------------------
+    - name: Nuthatch's secret and its [proxy_login]
+      ansible.builtin.include_role:
+        name: monitoring
+        tasks_from: nuthatch_config.yml
+      when: nuthatch_here | bool
+
+    - name: Nuthatch restarted if that changed
+      ansible.builtin.meta: flush_handlers
+
+    - name: Nuthatch's application
+      ansible.builtin.include_tasks: tasks/authentik_proxy_app.yml
+      vars:
+        ak_app_slug: nuthatch
+        ak_app_name: Nuthatch
+        ak_app_site: "{{ nuthatch_site }}"
+        ak_app_groups: ["{{ authentik_sso_admin_group }}"]
+        ak_app_state: "{{ 'present' if sso_on and nuthatch_here else 'absent' }}"
+      when: ak_token.stdout | default('') | length > 0
+
+    - name: Caddy's account
+      ansible.builtin.getent:
+        database: passwd
+        key: caddy
+        fail_key: false
+
+    - name: Caddy's copy of Nuthatch's secret
+      vars:
+        caddy_home: "{{ (getent_passwd.caddy | default([]))[4] | default('/var/lib/caddy') }}"
+      block:
+        - name: Nuthatch's
+          ansible.builtin.slurp:
+            src: "{{ nuthatch_proxy_secret_file | default('/etc/nuthatch/proxy-secret') }}"
+          register: sso_nuthatch_secret
+          when: sso_on and nuthatch_here
+
+        # Where infra-TAK's site for Nuthatch reads it ({file.<path>}), as its own console's.
+        - name: Caddy's, read by Caddy only
+          ansible.builtin.copy:
+            content: "{{ sso_nuthatch_secret.content | b64decode | trim }}"
+            dest: "{{ caddy_home }}/infratak-proxy-auth-nuthatch"
+            owner: caddy
+            group: caddy
+            mode: '0400'
+          no_log: true
+          when: sso_on and nuthatch_here
+
+        - name: None without the sign-in
+          ansible.builtin.file:
+            path: "{{ caddy_home }}/infratak-proxy-auth-nuthatch"
+            state: absent
+          when: not (sso_on and nuthatch_here)
+      when: getent_passwd.caddy | default(none) is not none
+
+    # cluster-ops.json says the site wants Authentik (site.authentik); infra-TAK's Caddyfile then
+    # puts the check in front once Authentik has the application. Its map of those is at most five
+    # minutes old, so the reload is asked again until the site has the check (or, off, has not).
+    - name: cluster-ops.json
+      ansible.builtin.include_role:
+        name: cluster_ops
+        tasks_from: ops_json.yml
+      vars:
+        cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
+      when: nuthatch_here | bool
+
+    - name: Caddy's site for Nuthatch
+      when: nuthatch_here | bool and cluster_ops_console | default(true) | bool
+      vars:
+        site_has_check: >-
+          {{ (sso_caddyfile.content | b64decode)
+             | regex_search('(?ms)^' ~ (nuthatch_site | regex_escape) ~ ' \{\n.*?^\}') | default('', true)
+             | regex_search('forward_auth') is not none }}
+      block:
+        - name: The Caddyfile now
+          ansible.builtin.slurp:
+            src: /etc/caddy/Caddyfile
+          register: sso_caddyfile
+
+        - name: Rebuilt by the console until it is right
+          when: site_has_check | bool != (sso_on | bool)
+          block:
+            - name: Sign in to the console
+              ansible.builtin.include_tasks: tasks/console_login.yml
+
+            - name: Reload (the Caddy page's Reload), and look
+              ansible.builtin.shell: |
+                set -o pipefail
+                curl -sk -X POST -H "Cookie: $COOKIE" -H 'Content-Type: application/json' \
+                  -H "Origin: {{ console_origin }}" -d '{"action":"reload"}' {{ console_url }}/api/caddy/control > /dev/null
+                sleep 10
+                awk -v site='{{ nuthatch_site }} {' '$0 == site {on=1} on && /forward_auth/ {f=1} on && /^}/ {exit} END {print f ? "check" : "none"}' /etc/caddy/Caddyfile
+              args:
+                executable: /bin/bash
+              environment:
+                COOKIE: "{{ console_cookie }}"
+              register: sso_reload
+              changed_when: true
+              until: sso_reload.stdout == ('check' if sso_on | bool else 'none')
+              retries: 8
+              delay: 50
+              no_log: true
+
+    # --- TAK Server ---------------------------------------------------------------------------
+    - name: The script that makes it
+      ansible.builtin.copy:
+        src: files/tak_sso_authentik.py
+        dest: /usr/local/libexec/infratak-tak-sso-authentik
+        mode: '0700'
+      when: ak_token.stdout | default('') | length > 0
+
+    - name: TAK Server's application (infra-TAK's)
+      ansible.builtin.command:
+        cmd: >-
+          python3 /usr/local/libexec/infratak-tak-sso-authentik {{ 'present ' ~ (tak_cluster_name | quote) ~ ' '
+          ~ (authentik_site | quote) if tak_sso_on | bool else 'absent' }}
+        stdin: "{{ ak_token.stdout }}"
+      register: sso_tak_app
+      changed_when: (sso_tak_app.stdout | from_json).changed
+      no_log: true
+      when: ak_token.stdout | default('') | length > 0
+
+    - name: TAK Server's client
+      ansible.builtin.set_fact:
+        sso_tak_spec: >-
+          {{ ((sso_tak_app.stdout | from_json) | combine({'tak_host': tak_cluster_name, 'authentik_host': authentik_site}))
+             if tak_sso_on | bool else {} }}
+      no_log: true
+      when: sso_tak_app is not skipped
+
+    - name: The console serves the cluster's name (the sign-in comes back there)
+      ansible.builtin.command: grep -qE '^{{ tak_cluster_name | regex_escape }} \{$' /etc/caddy/Caddyfile
+      changed_when: false
+      when: tak_sso_on | bool
+
+    - name: The console's CA, for the observability VM
+      ansible.builtin.slurp:
+        src: /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt
+      register: sso_caddy_root
+      when: sso_on and web_cert_mode == 'internal'
+
+    - name: And for the members
+      ansible.builtin.set_fact:
+        sso_caddy_root_tak: "{{ sso_caddy_root }}"
+      when: tak_sso_on | bool and web_cert_mode == 'internal'
+
+# The members read Authentik's OpenID configuration at https://<authentik_site>/: its name from
+# lab_dns when the network's DNS does not have it, and with internal the console's CA in their
+# trust store (TAK Server refuses an address it cannot trust).
+- name: The lab's names, for the members too
+  hosts: management:tak_hosts
+  gather_facts: true
+  become: true
+  roles:
+    - role: lab_dns
+      when: lab_dns | default(false) | bool
+
+- name: TAK Server - every member's sign-in
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    sso_mgmt: "{{ hostvars[groups['management'][0]] }}"
+    tak_sso_on: "{{ authentik_sso | default(false) | bool and cluster_user_store | default('file') == 'directory' }}"
+    sso_anchor: /usr/local/share/ca-certificates/infratak-{{ web_domain | default('lab', true) }}-console.crt
+  tasks:
+    - name: Check the members
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool.yml
+
+    - name: The console's CA, trusted (Java's store follows the system's)
+      ansible.builtin.copy:
+        content: "{{ sso_mgmt.sso_caddy_root_tak.content | b64decode }}"
+        dest: "{{ sso_anchor }}"
+        mode: '0644'
+      register: sso_anchor_added
+      when: tak_sso_on | bool and web_cert_mode == 'internal'
+
+    - name: Not any more
+      ansible.builtin.file:
+        path: "{{ sso_anchor }}"
+        state: absent
+      register: sso_anchor_removed
+      when: not (tak_sso_on | bool and web_cert_mode == 'internal')
+
+    - name: The trust stores take it
+      ansible.builtin.command: update-ca-certificates
+      changed_when: true
+      when: sso_anchor_added is changed or sso_anchor_removed is changed
+
+    - name: Authentik answers this member by name
+      ansible.builtin.uri:
+        url: "https://{{ authentik_site }}/application/o/tak-server-sso/.well-known/openid-configuration"
+      changed_when: false
+      when: tak_sso_on | bool
+
+    # On a copy: what the member runs from (conf/CoreConfig.xml) and what it starts from.
+    - name: Would its CoreConfig change
+      ansible.builtin.shell:
+        cmd: |
+          set -e
+          t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+          for f in /opt/tak/CoreConfig.xml /opt/tak/conf/CoreConfig.xml; do
+            [ -f "$f" ] || continue
+            cp "$f" "$t/c.xml"
+            tak-ca-tool oauth-sso "$t/c.xml" {{ 'on' if tak_sso_on | bool else 'off' }} | grep -q . && echo "$f"
+          done; true
+        stdin: "{{ sso_mgmt.sso_tak_spec | default({}) | to_json }}"
+      register: sso_differs
+      changed_when: false
+      no_log: true
+
+    - name: How the cluster restarts
+      ansible.builtin.set_fact:
+        sso_restart: >-
+          {{ groups['tak_hosts'] | map('extract', hostvars, 'sso_differs') | map(attribute='stdout')
+             | select | list | length > 0 }}
+      run_once: true
+
+    - name: What happens
+      ansible.builtin.debug:
+        msg: >-
+          {{ ('TAK Server\'s sign-in through Authentik ' ~ ('on' if tak_sso_on | bool else 'off')
+              ~ ': the whole cluster restarts with its Ignite servers.') if sso_restart | bool
+             else 'Every member already signs in this way: nothing restarts.' }}
+      run_once: true
+
+- name: TAK Server - every member stopped, the sign-in changed, then started in order
+  hosts: tak_hosts
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars:
+    sso_mgmt: "{{ hostvars[groups['management'][0]] }}"
+    tak_sso_on: "{{ authentik_sso | default(false) | bool and cluster_user_store | default('file') == 'directory' }}"
+  tasks:
+    - name: The whole cluster
+      when: sso_restart | bool
+      block:
+        - name: Stop every member
+          ansible.builtin.include_tasks: tasks/cluster_stop.yml
+
+        # Every copy: TAK 5.8 runs from conf/CoreConfig.xml (roles/tak_cluster convert.yml).
+        - name: The sign-in
+          ansible.builtin.command:
+            cmd: tak-ca-tool oauth-sso {{ item }} {{ 'on' if tak_sso_on | bool else 'off' }}
+            stdin: "{{ sso_mgmt.sso_tak_spec | default({}) | to_json }}"
+            removes: "{{ item }}"
+          loop: [/opt/tak/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml, /opt/tak/conf/CoreConfig.xml.backup]
+          register: sso_written
+          changed_when: sso_written.stdout is search('^changed ', multiline=true)
+          no_log: true
+
+        - name: The Ignite servers, together
+          ansible.builtin.include_tasks: tasks/cluster_ignite_restart.yml
+
+        - name: Start them in order
+          ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: TAK Server - every member signs in as asked
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    tak_sso_on: "{{ authentik_sso | default(false) | bool and cluster_user_store | default('file') == 'directory' }}"
+    sso_want: >-
+      {{ ('https://' ~ authentik_site ~ '/application/o/tak-server-sso/.well-known/openid-configuration')
+         if tak_sso_on | bool else '' }}
+  tasks:
+    - name: The address it discovers Authentik at
+      ansible.builtin.command: tak-ca-tool oauth-url /opt/tak/conf/CoreConfig.xml
+      register: sso_now
+      changed_when: false
+
+    - name: As asked
+      ansible.builtin.assert:
+        that: sso_now.stdout == sso_want
+        fail_msg: "{{ inventory_hostname }} discovers '{{ sso_now.stdout }}', not '{{ sso_want }}'"
+        quiet: true
+
+    # infra-TAK's own check (_tak_sso_check_link): TAK's sign-in link sends the browser to
+    # Authentik. TAK answers 500 while it cannot read or trust the address.
+    - name: Its "Authentik" link sends the browser there
+      ansible.builtin.uri:
+        url: https://127.0.0.1:8446/login/auth?server=Authentik
+        validate_certs: false
+        follow_redirects: none
+        status_code: [302, 303]
+      register: sso_link
+      retries: 30
+      delay: 10
+      until: sso_link.status in [302, 303] and authentik_site in (sso_link.location | default(''))
+      when: tak_sso_on | bool
+
+- name: Grafana
+  hosts: observability
+  gather_facts: false
+  become: true
+  vars:
+    mgmt: "{{ groups['management'][0] }}"
+    sso_on: "{{ authentik_sso | default(false) | bool }}"
+    ak: "https://{{ authentik_site }}/application/o"
+    dropin: /etc/systemd/system/grafana-server.service.d/infratak-authentik.conf
+    envfile: /etc/grafana/infratak-authentik.env
+    cafile: /etc/grafana/infratak-authentik-ca.crt
+  tasks:
+    - name: Signed in through Authentik
+      when: sso_on
+      block:
+        - name: The console's CA, for Authentik's address only
+          ansible.builtin.copy:
+            content: "{{ hostvars[mgmt].sso_caddy_root.content | b64decode }}"
+            dest: "{{ cafile }}"
+            mode: '0644'
+          when: web_cert_mode == 'internal'
+          notify: Grafana restarts
+
+        - name: No CA of our own (a certificate the system trusts)
+          ansible.builtin.file:
+            path: "{{ cafile }}"
+            state: absent
+          when: web_cert_mode != 'internal'
+          notify: Grafana restarts
+
+        # Grafana reads GF_<SECTION>_<KEY> over grafana.ini: the observability role keeps its file,
+        # this keeps its own. Root only: the client's secret is in it. A user without an email
+        # (TAK Portal's may have none) gets <username>@<authentik_site>: Grafana otherwise asks
+        # GitHub's /emails of Authentik and refuses the sign-in. Grafana matches on the login.
+        # A user who has an email keeps it.
+        - name: Grafana's sign-in provider
+          ansible.builtin.copy:
+            dest: "{{ envfile }}"
+            mode: '0600'
+            content: |
+              # Managed by infra-TAK-deploy (cluster-sso.yml): Grafana signs in through Authentik.
+              GF_AUTH_GENERIC_OAUTH_ENABLED=true
+              GF_AUTH_GENERIC_OAUTH_NAME=Authentik
+              GF_AUTH_GENERIC_OAUTH_ICON=signin
+              GF_AUTH_GENERIC_OAUTH_CLIENT_ID={{ hostvars[mgmt].ak_oauth.client_id }}
+              GF_AUTH_GENERIC_OAUTH_CLIENT_SECRET={{ hostvars[mgmt].ak_oauth.client_secret }}
+              GF_AUTH_GENERIC_OAUTH_SCOPES="openid profile email"
+              GF_AUTH_GENERIC_OAUTH_AUTH_URL={{ ak }}/authorize/
+              GF_AUTH_GENERIC_OAUTH_TOKEN_URL={{ ak }}/token/
+              GF_AUTH_GENERIC_OAUTH_API_URL={{ ak }}/userinfo/
+              GF_AUTH_GENERIC_OAUTH_SIGNOUT_REDIRECT_URL={{ ak }}/grafana/end-session/
+              GF_AUTH_GENERIC_OAUTH_USE_PKCE=true
+              GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP=true
+              GF_AUTH_GENERIC_OAUTH_LOGIN_ATTRIBUTE_PATH=preferred_username
+              GF_AUTH_GENERIC_OAUTH_NAME_ATTRIBUTE_PATH=name
+              GF_AUTH_GENERIC_OAUTH_EMAIL_ATTRIBUTE_PATH="email || join('@', [preferred_username, '{{ authentik_site }}'])"
+              GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH="'Admin'"
+              GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT=true
+              {% if web_cert_mode == 'internal' %}
+              GF_AUTH_GENERIC_OAUTH_TLS_CLIENT_CA={{ cafile }}
+              {% endif %}
+          no_log: true
+          notify: Grafana restarts
+
+        - name: Grafana's service's drop-in folder
+          ansible.builtin.file:
+            path: "{{ dropin | dirname }}"
+            state: directory
+            mode: '0755'
+
+        - name: Grafana's service reads it
+          ansible.builtin.copy:
+            dest: "{{ dropin }}"
+            mode: '0644'
+            content: |
+              # Managed by infra-TAK-deploy (cluster-sso.yml).
+              [Service]
+              EnvironmentFile={{ envfile }}
+          notify: Grafana restarts
+
+    - name: Grafana's own login only
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: ["{{ dropin }}", "{{ envfile }}", "{{ cafile }}"]
+      when: not sso_on
+      notify: Grafana restarts
+
+    - name: Restarted now if anything changed
+      ansible.builtin.meta: flush_handlers
+
+    - name: Grafana answers
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ grafana_port }}/api/health"
+      register: sso_grafana_health
+      # Grafana takes a minute or more to listen after a restart.
+      retries: 30
+      delay: 5
+      until: sso_grafana_health.status == 200
+
+    - name: Its login page offers Authentik, or not
+      ansible.builtin.uri:
+        url: "http://{{ ansible_host }}:{{ grafana_port }}/login"
+        return_content: true
+      register: sso_grafana_login
+      failed_when: ('"generic_oauth":' in sso_grafana_login.content) != (sso_on | bool)
+
+  handlers:
+    - name: Grafana restarts
+      ansible.builtin.systemd:
+        name: grafana-server
+        state: restarted
+        daemon_reload: true

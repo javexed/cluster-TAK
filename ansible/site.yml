@@ -113,7 +113,7 @@
 # The lab's names from the management VM, for the VMs that need them (lab_dns). Also takes them
 # out again when lab_dns is off and they were there.
 - name: Lab DNS
-  hosts: management:observability
+  hosts: management:observability:tak_hosts
   tags: [lab_dns]
   gather_facts: true
   roles:
@@ -343,4 +343,5 @@
           - "  on the management console's Caddy page, or in 90-site.yml and run cluster-ops.yml."
           - "Not yet automated: NATS and Ignite TLS (the overlay is not encrypted either)."
           - "{{ 'TAK users are Authentik''s (cluster_user_store: directory): deploy Authentik from the management console, then run cluster-ldap.yml.' if cluster_user_store | default('file') == 'directory' else 'TAK users are the members'' user files (cluster_user_store: file): the console''s user operations manage them.' }}"
+          - "{{ 'Sign-in through Authentik (authentik_sso): once Authentik is deployed, run cluster-sso.yml (TAK Server''s web pages, Grafana, Nuthatch).' if authentik_sso | default(false) | bool else 'Each tool has its own login (authentik_sso off; recommended on: configure.sh asks).' }}"
       when: cluster_mode | bool

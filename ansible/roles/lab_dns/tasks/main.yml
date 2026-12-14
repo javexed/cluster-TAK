@@ -12,6 +12,8 @@
   ansible.builtin.include_tasks: server.yml
   when: inventory_hostname in groups['management'] | default([])
 
-- name: A client
+# A VM that is no longer a client (authentik_sso off: the TAK members) has its drop-in taken out.
+- name: A client, or not
   ansible.builtin.include_tasks: client.yml
-  when: inventory_hostname in lab_dns_clients
+  vars:
+    lab_dns_here: "{{ lab_dns | bool and inventory_hostname in lab_dns_clients }}"

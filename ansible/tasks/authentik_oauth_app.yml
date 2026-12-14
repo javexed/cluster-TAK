@@ -1,0 +1,217 @@
+---
+# An OpenID Connect application in Authentik on the management VM, made as infra-TAK makes its
+# own (_tak_sso_ensure_authentik): an OAuth2 provider written whole every run (confidential, one
+# exact redirect address, the authorization_code and refresh_token grants, the implicit-consent authorization flow, the openid/profile/email
+# scopes), the application on it, and who may use it: the group in ak_app_groups (a list, each
+# one required: policy_engine_mode all, so a policy infra-TAK binds to every application, its MFA
+# requirement, still applies). infra-TAK's own access converge binds "Allow authentik Admins" to
+# any application it does not list as open to users, which is the same rule.
+#
+# In:  ak_token (the bootstrap token, registered), ak_app_slug, ak_app_name, ak_app_redirect,
+#      ak_app_launch, ak_app_groups (names), ak_app_state present | absent.
+# Out: ak_oauth: {client_id, client_secret} with present.
+- name: "{{ ak_app_name }}: what Authentik has"
+  ansible.builtin.uri:
+    url: "{{ ak_url }}/{{ item }}"
+    headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+  loop:
+    - "core/applications/?slug={{ ak_app_slug }}&superuser_full_list=true"
+    - "providers/oauth2/?page_size=100&name={{ (ak_app_name ~ ' (infra-TAK-deploy)') | urlencode }}"
+  register: ak_app_now
+  no_log: true
+  vars:
+    ak_url: http://127.0.0.1:9090/api/v3
+
+- name: "{{ ak_app_name }}: found"
+  ansible.builtin.set_fact:
+    ak_app_found: "{{ ak_app_now.results[0].json.results | selectattr('slug', 'equalto', ak_app_slug) | list | first | default({}) }}"
+    ak_prov_found: "{{ ak_app_now.results[1].json.results | selectattr('name', 'equalto', ak_app_name ~ ' (infra-TAK-deploy)') | list | first | default({}) }}"
+  no_log: true
+
+- name: "{{ ak_app_name }}: taken out of Authentik"
+  when: ak_app_state == 'absent'
+  block:
+    - name: The application
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/core/applications/{{ ak_app_slug }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        status_code: [204]
+      when: ak_app_found | length > 0
+      changed_when: true
+
+    - name: Its provider
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v3/providers/oauth2/{{ ak_prov_found.pk }}/"
+        method: DELETE
+        headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
+        status_code: [204]
+      when: ak_prov_found | length > 0
+      changed_when: true
+
+- name: "{{ ak_app_name }}: in Authentik"
+  when: ak_app_state == 'present'
+  vars:
+    ak_url: http://127.0.0.1:9090/api/v3
+    ak_h: { Authorization: "Bearer {{ ak_token.stdout }}" }
+  block:
+    - name: Flows, scopes, signing key and groups
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/{{ item }}"
+        headers: "{{ ak_h }}"
+      loop:
+        - flows/instances/?designation=authorization&ordering=slug
+        - flows/instances/?designation=invalidation&ordering=slug
+        - propertymappings/provider/scope/?page_size=100
+        - crypto/certificatekeypairs/?page_size=100&has_key=true
+        - core/groups/?page_size=100&include_users=false
+      register: ak_parts
+      no_log: true
+
+    - name: The provider's settings
+      vars:
+        auth_flows: "{{ ak_parts.results[0].json.results }}"
+        inv_flows: "{{ ak_parts.results[1].json.results }}"
+        implicit: "{{ auth_flows | selectattr('slug', 'search', 'implicit') | list }}"
+        inv_provider: "{{ inv_flows | selectattr('slug', 'search', 'provider') | list }}"
+        scopes: >-
+          {{ ak_parts.results[2].json.results | selectattr('managed', 'string')
+             | selectattr('managed', 'match', '^goauthentik.io/providers/oauth2/scope-')
+             | selectattr('scope_name', 'in', ['openid', 'profile', 'email']) | map(attribute='pk') | list }}
+        key: "{{ ak_parts.results[3].json.results | selectattr('name', 'equalto', 'authentik Self-signed Certificate') | list }}"
+      ansible.builtin.set_fact:
+        ak_provider_body:
+          name: "{{ ak_app_name }} (infra-TAK-deploy)"
+          authorization_flow: "{{ (implicit + auth_flows) | map(attribute='pk') | first | default('') }}"
+          invalidation_flow: "{{ (inv_provider + inv_flows) | map(attribute='pk') | first | default('') }}"
+          client_type: confidential
+          redirect_uris: [{ matching_mode: strict, url: "{{ ak_app_redirect }}" }]
+          property_mappings: "{{ scopes }}"
+          signing_key: "{{ key | map(attribute='pk') | first | default(None) }}"
+          sub_mode: user_username
+          issuer_mode: per_provider
+          include_claims_in_id_token: true
+          # As infra-TAK's (takserver_sso.GRANT_TYPES): an empty list refuses every sign-in on
+          # Authentik 2024 and later.
+          grant_types: [authorization_code, refresh_token]
+        ak_group_pks: >-
+          {{ ak_parts.results[4].json.results | selectattr('name', 'in', ak_app_groups)
+             | map(attribute='pk') | list }}
+      no_log: true
+
+    - name: Authentik has what the provider needs
+      ansible.builtin.assert:
+        that:
+          - ak_provider_body.authorization_flow | length > 0
+          - ak_provider_body.invalidation_flow | length > 0
+          - ak_provider_body.property_mappings | length == 3
+          - ak_group_pks | length == ak_app_groups | length
+        fail_msg: >-
+          Authentik is missing an authorization or invalidation flow, one of the openid/profile/email
+          scopes, or a group of {{ ak_app_groups }}: is it fully deployed (the console's Authentik page)?
+        quiet: true
+
+    - name: The provider, made
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/providers/oauth2/"
+        method: POST
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: "{{ ak_provider_body }}"
+        status_code: [201]
+      register: ak_prov_made
+      when: ak_prov_found | length == 0
+      changed_when: true
+      failed_when: false
+      no_log: true
+
+    # Authentik's answer without the client's secret, when it refused.
+    - name: The provider was made
+      ansible.builtin.assert:
+        that: ak_prov_made.status | default(201) == 201
+        fail_msg: "Authentik refused the provider ({{ ak_prov_made.status | default('') }}): {{ ak_prov_made.json | default(ak_prov_made.msg | default('')) | to_json }}"
+        quiet: true
+
+    # Written whole every run, as infra-TAK does; changed only when a setting differs.
+    - name: The provider, as it should be
+      vars:
+        p: "{{ ak_prov_found }}"
+        w: "{{ ak_provider_body }}"
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/providers/oauth2/{{ ak_prov_found.pk }}/"
+        method: PATCH
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: "{{ ak_provider_body }}"
+      when: >-
+        ak_prov_found | length > 0 and (
+        p.authorization_flow != w.authorization_flow or p.invalidation_flow != w.invalidation_flow
+        or p.client_type != w.client_type or p.sub_mode != w.sub_mode
+        or p.include_claims_in_id_token != w.include_claims_in_id_token
+        or p.issuer_mode | default('') != w.issuer_mode
+        or p.grant_types | default([]) | sort != w.grant_types | sort
+        or p.redirect_uris | map(attribute='url') | list != [ak_app_redirect]
+        or p.redirect_uris | map(attribute='matching_mode') | list != ['strict']
+        or p.property_mappings | sort != w.property_mappings | sort
+        or p.signing_key != w.signing_key)
+      changed_when: true
+      no_log: true
+
+    - name: The provider's client
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/providers/oauth2/{{ ak_prov_found.pk | default(ak_prov_made.json.pk) }}/"
+        headers: "{{ ak_h }}"
+      register: ak_prov
+      no_log: true
+
+    - name: The application
+      vars:
+        body:
+          name: "{{ ak_app_name }}"
+          slug: "{{ ak_app_slug }}"
+          provider: "{{ ak_prov.json.pk }}"
+          meta_launch_url: "{{ ak_app_launch }}"
+          policy_engine_mode: all
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/core/applications/{{ '' if ak_app_found | length == 0 else ak_app_slug ~ '/' }}"
+        method: "{{ 'POST' if ak_app_found | length == 0 else 'PATCH' }}"
+        headers: "{{ ak_h }}"
+        body_format: json
+        body: "{{ body }}"
+        status_code: [200, 201]
+      register: ak_app
+      when: >-
+        ak_app_found | length == 0
+        or ak_app_found.provider != ak_prov.json.pk or ak_app_found.name != ak_app_name
+        or ak_app_found.meta_launch_url != ak_app_launch or ak_app_found.policy_engine_mode != 'all'
+      changed_when: true
+
+    - name: Who may use it now
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/policies/bindings/?target={{ ak_app.json.pk | default(ak_app_found.pk) }}&page_size=100"
+        headers: "{{ ak_h }}"
+      register: ak_bindings
+
+    - name: The groups that may
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/policies/bindings/"
+        method: POST
+        headers: "{{ ak_h }}"
+        body_format: json
+        body:
+          target: "{{ ak_app.json.pk | default(ak_app_found.pk) }}"
+          group: "{{ item }}"
+          order: 0
+          enabled: true
+          negate: false
+          timeout: 30
+        status_code: [201]
+      loop: "{{ ak_group_pks | reject('in', ak_bindings.json.results | map(attribute='group') | select | list) | list }}"
+      changed_when: true
+
+    - name: "{{ ak_app_name }}: its client"
+      ansible.builtin.set_fact:
+        ak_oauth:
+          client_id: "{{ ak_prov.json.client_id }}"
+          client_secret: "{{ ak_prov.json.client_secret }}"
+      no_log: true

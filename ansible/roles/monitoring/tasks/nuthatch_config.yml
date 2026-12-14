@@ -1,0 +1,40 @@
+---
+# nuthatch's config, and the secret its [proxy_login] checks (main.yml; cluster-sso.yml too).
+# Made once, read by nuthatch only; cluster-sso.yml gives Caddy the same value.
+- name: A nuthatch that has [proxy_login]
+  ansible.builtin.assert:
+    that: nuthatch_version not in nuthatch_without_proxy_login
+    fail_msg: >-
+      authentik_sso signs in to nuthatch through [proxy_login], which nuthatch {{ nuthatch_version }}
+      does not have: set nuthatch_version to a later release (or a commit that has it).
+    quiet: true
+  when: nuthatch_proxy_login | bool
+
+- name: The secret Caddy proves itself with
+  ansible.builtin.shell: |
+    set -o pipefail
+    umask 027
+    openssl rand -hex 32 > {{ nuthatch_proxy_secret_file }}
+    chgrp nuthatch {{ nuthatch_proxy_secret_file }}
+    chmod 0440 {{ nuthatch_proxy_secret_file }}
+  args:
+    executable: /bin/bash
+    creates: "{{ nuthatch_proxy_secret_file }}"
+  when: nuthatch_proxy_login | bool
+  notify: restart nuthatch
+
+- name: No secret without the proxy's sign-in
+  ansible.builtin.file:
+    path: "{{ nuthatch_proxy_secret_file }}"
+    state: absent
+  when: not nuthatch_proxy_login | bool
+  notify: restart nuthatch
+
+- name: nuthatch's config
+  ansible.builtin.template:
+    src: nuthatch.toml.j2
+    dest: /etc/nuthatch/nuthatch.toml
+    owner: root
+    group: nuthatch
+    mode: '0640'
+  notify: restart nuthatch

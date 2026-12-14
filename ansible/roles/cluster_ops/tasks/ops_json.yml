@@ -1,0 +1,10 @@
+---
+# /etc/infratak/cluster-ops.json (main.yml; cluster-sso.yml too, for a monitoring site's sign-in).
+- name: The list of operations (root-owned; the console reads it)
+  ansible.builtin.template:
+    src: cluster-ops.json.j2
+    dest: /etc/infratak/cluster-ops.json
+    owner: root
+    group: "{{ cluster_ops_requester_group }}"
+    mode: '0640'
+  register: cluster_ops_json
