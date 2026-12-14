@@ -479,12 +479,54 @@ def ldap_auth(path, url, password):
             ldap = '<ldap ' + ' '.join(f'{k}="{xml_attr(v)}"' for k, v in want.items()) + '/>'
             indent = re.search(r'\n([ \t]*)<', body)
             indent = indent.group(1) if indent else '        '
-            outer = re.search(r'\n([ \t]*)$', body)
-            body = body.rstrip() + f'\n{indent}{ldap}\n' + (outer.group(1) if outer else '    ')
+            oauth = re.search(r'\n[ \t]*<oauth\b', body)
+            if oauth:
+                # The schema's order is ldap, File, oauth (cluster-sso.yml's sign-in block).
+                body = body[:oauth.start()] + f'\n{indent}{ldap}' + body[oauth.start():]
+            else:
+                outer = re.search(r'\n([ \t]*)$', body)
+                body = body.rstrip() + f'\n{indent}{ldap}\n' + (outer.group(1) if outer else '    ')
     new = text[:m.start()] + tag + close + body + end + text[m.end():]
     if new != text:
         write(path, new)
         print(f'changed {path}')
+
+
+def infratak_sso():
+    """infra-TAK's modules/takserver_sso.py, from the console's checkout (TAK_CA_TOOL_INFRATAK: the tests')."""
+    sys.path.insert(0, os.environ.get('TAK_CA_TOOL_INFRATAK', '/opt/infratak'))
+    from modules import takserver_sso
+    return takserver_sso
+
+
+def oauth_sso(path, spec):
+    """CoreConfig's <oauth>: TAK Server's sign-in through Authentik (cluster-sso.yml), the block
+    infra-TAK's console writes on one server, made by infra-TAK's own module (the console's
+    checkout on this member, modules/takserver_sso.py). spec None: no block. Else spec has
+    tak_host, authentik_host, client_id and client_secret."""
+    sso = infratak_sso()
+    text = read(path)
+    if spec is None:
+        new = sso.remove_blocks(text)
+    else:
+        with open(os.environ.get('TAK_CA_TOOL_XSD', '/opt/tak/CoreConfig.xsd'), encoding='utf-8', errors='replace') as f:
+            features = sso.schema_features(f.read())
+        args = (features, spec['tak_host'], spec['authentik_host'], spec['client_id'], spec['client_secret'])
+        if sso.block_matches(text, *args):
+            return
+        try:
+            new = sso.insert_block(text, sso.build_block(*args))
+        except sso.SsoConfigError as e:
+            die(f'{path}: {e}')
+    if new != text:
+        write(path, new)
+        print(f'changed {path}')
+
+
+def oauth_name(path):
+    """The Authentik address a CoreConfig's <oauth> discovers, or nothing."""
+    block = infratak_sso().parse_block(read(path))
+    return (block or {}).get('discovery', {}).get('configurationUri', '')
 
 
 def ldap_url(path):
@@ -577,6 +619,10 @@ def main():
     p.add_argument('coreconfig'), p.add_argument('url', help="ldap://HOST:PORT, or 'off'")
     p = sub.add_parser('ldap-url', help='the LDAP URL a CoreConfig signs in through, or nothing')
     p.add_argument('coreconfig')
+    p = sub.add_parser('oauth-sso', help="a CoreConfig's sign-in through Authentik: infra-TAK's <oauth> (JSON on stdin), or 'off'")
+    p.add_argument('coreconfig'), p.add_argument('state', choices=['on', 'off'])
+    p = sub.add_parser('oauth-url', help="the Authentik address a CoreConfig's <oauth> discovers, or nothing")
+    p.add_argument('coreconfig')
     p = sub.add_parser('user-connections', help="a user's connections, as JSON sources and clients")
     p.add_argument('user'), p.add_argument('--clients', default='', help='clients known to be the user\'s')
     p.add_argument('--watch', type=int, default=0, help='seconds to keep looking: TAK lists late')
@@ -587,6 +633,12 @@ def main():
     a = ap.parse_args()
     if a.cmd == 'ldap-url':      # no certificate password needed: nothing here runs as tak
         print(ldap_url(a.coreconfig))
+        return
+    if a.cmd == 'oauth-url':
+        print(oauth_name(a.coreconfig))
+        return
+    if a.cmd == 'oauth-sso':
+        oauth_sso(a.coreconfig, json.loads(sys.stdin.read()) if a.state == 'on' else None)
         return
     if a.cmd == 'ldap-auth':
         ldap_auth(a.coreconfig, None if a.url == 'off' else a.url,

@@ -325,14 +325,8 @@
     group: nuthatch
     mode: '0750'
 
-- name: nuthatch's config
-  ansible.builtin.template:
-    src: nuthatch.toml.j2
-    dest: /etc/nuthatch/nuthatch.toml
-    owner: root
-    group: nuthatch
-    mode: '0640'
-  notify: restart nuthatch
+- name: nuthatch's secret and config
+  ansible.builtin.include_tasks: nuthatch_config.yml
 
 # Written once. To change the password: change it in the vault, delete the file, rerun.
 - name: Is the login there
