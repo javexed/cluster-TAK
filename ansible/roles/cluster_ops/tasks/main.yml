@@ -140,6 +140,7 @@
     owner: root
     group: "{{ cluster_ops_requester_group }}"
     mode: '0640'
+  register: cluster_ops_json
 
 - name: The runner
   ansible.builtin.copy:

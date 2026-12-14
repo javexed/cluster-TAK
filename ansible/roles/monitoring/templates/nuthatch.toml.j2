@@ -1,5 +1,10 @@
 # Managed by Ansible (monitoring role).
+{% if nuthatch_behind_caddy | bool %}
+listen = "127.0.0.1:{{ nuthatch_port }}"
+behind_proxy = true
+{% else %}
 listen = "0.0.0.0:{{ nuthatch_port }}"
+{% endif %}
 web_root = "{{ nuthatch_dir }}/web/dist"
 store = "/var/lib/nuthatch/nuthatch.sqlite"
 htpasswd = "/etc/nuthatch/htpasswd"
@@ -26,7 +31,9 @@ engine = "{{ ansible_host }}:{{ checkd_workers_port }}"
 ca = "{{ checkd_workers_dir }}/ca.crt"
 server_name = "{{ checkd_engine_name }}"
 
-# No proxy on the management VM: nuthatch serves HTTPS with a certificate it makes, naming this
-# machine; its SHA-256 fingerprint is in `journalctl -u nuthatch`.
+{% if not nuthatch_behind_caddy | bool %}
+# No proxy in front: nuthatch serves HTTPS with a certificate it makes, naming this machine; its
+# SHA-256 fingerprint is in `journalctl -u nuthatch`.
 [tls]
 self_signed = true
+{% endif %}

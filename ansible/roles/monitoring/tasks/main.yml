@@ -387,12 +387,14 @@
       WantedBy=multi-user.target
   register: nuthatch_unit
 
+# Behind Caddy nobody reaches the port itself: the rules go, and Caddy keeps to nuthatch_allowed_from.
 - name: Firewall - nuthatch
   community.general.ufw:
     rule: allow
     port: "{{ nuthatch_port | string }}"
     proto: tcp
     src: "{{ item }}"
+    delete: "{{ nuthatch_behind_caddy | bool }}"
   loop: "{{ nuthatch_allowed_from if nuthatch_allowed_from else ['any'] }}"
 
 - name: checkd and nuthatch running
@@ -408,7 +410,7 @@
 
 - name: nuthatch answers
   ansible.builtin.uri:
-    url: "https://127.0.0.1:{{ nuthatch_port }}/"
+    url: "{{ 'http' if nuthatch_behind_caddy | bool else 'https' }}://127.0.0.1:{{ nuthatch_port }}/"
     validate_certs: false
     status_code: [200, 302, 401]
   register: nh
@@ -421,7 +423,11 @@
   register: nh_fp
   changed_when: false
   failed_when: false
+  when: not nuthatch_behind_caddy | bool
 
 - name: Where it is
   ansible.builtin.debug:
-    msg: "nuthatch: https://{{ ansible_host }}:{{ nuthatch_port }}/ (user {{ nuthatch_admin_user }}). {{ nh_fp.stdout | default('') }}"
+    msg: >-
+      {{ 'nuthatch: https://' ~ nuthatch_site ~ '/ through the console\'s Caddy (cluster-ops.yml sets it up)'
+         if nuthatch_behind_caddy | bool else 'nuthatch: https://' ~ ansible_host ~ ':' ~ nuthatch_port ~ '/' }}
+      (user {{ nuthatch_admin_user }}). {{ nh_fp.stdout | default('') }}
