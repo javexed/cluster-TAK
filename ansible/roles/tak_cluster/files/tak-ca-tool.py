@@ -5,7 +5,9 @@ infra-TAK (app.py) rotates a TAK Server's CA on its own host: Rotate Intermediat
 CA, Rotate Root CA and the server-certificate signer switch. On a cluster member its console
 refuses them (one host of several), so the cluster operations (cluster-ca-*.yml) do the same
 steps on the primary with this tool, and roles/tak_cluster copies the result to every member.
-Each subcommand is one of infra-TAK's helpers; its name is given beside it.
+Each subcommand is one of infra-TAK's helpers; its name is given beside it. A few more serve
+the other cluster operations: the sign-in (cluster-ldap.yml) and a directory user's certificates
+and connections (cluster-directory-user.yml), through TAK's API as its admin certificate.
 
 Run as root on a TAK host. Certificates are made as the tak user, with TAK's own makeCert.sh
 and makeRootCa.sh, in /opt/tak/certs.
@@ -13,11 +15,13 @@ and makeRootCa.sh, in /opt/tak/certs.
 import argparse
 import datetime
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 CERTS = '/opt/tak/certs'
 FILES = os.path.join(CERTS, 'files')
@@ -392,6 +396,190 @@ def web_connector(path, on, password):
         print(f'changed {path}')
 
 
+# --- TAK sign-in through Authentik (cluster-ldap.yml) --------------------------------------
+# _apply_coreconfig_ldap_auth_et's attributes: TAK binds Authentik's LDAP outpost as
+# adm_ldapservice, users are cn=NAME in ou=users, TAK groups are Authentik's tak_* groups.
+LDAP_ATTRS = (
+    ('url', None),
+    ('userstring', 'cn={username},ou=users,dc=takldap'),
+    ('updateinterval', '30000'),            # TAK_LDAP_UPDATE_INTERVAL_MS: milliseconds
+    ('groupprefix', 'cn=tak_'),
+    ('groupNameExtractorRegex', 'cn=tak_(.*?)(?:,|$)'),
+    ('serviceAccountDN', 'cn=adm_ldapservice,ou=users,dc=takldap'),
+    ('serviceAccountCredential', None),
+    ('groupBaseRDN', 'ou=groups,dc=takldap'),
+    ('userBaseRDN', 'ou=users,dc=takldap'),
+    ('dnAttributeName', 'DN'),
+    ('nameAttr', 'CN'),
+    ('adminGroup', 'ROLE_ADMIN'),
+    ('enableConnectionPool', 'true'),
+)
+AUTH_ATTRS = (
+    ('default', 'ldap'),
+    ('x509groups', 'true'),
+    ('x509addAnonymous', 'false'),
+    ('x509useGroupCache', 'true'),
+    ('x509useGroupCacheDefaultActive', 'true'),
+    ('x509checkRevocation', 'true'),
+    ('x509useGroupCacheRequiresExtKeyUsage', 'false'),
+)
+AUTH = re.compile(r'(<auth\b[^>]*?)(\s*>)(.*?)(</auth>)', re.S)
+LDAP_ELEMENT = re.compile(r'\s*<ldap\b[^>]*?/>|\s*<ldap\b[^>]*?>.*?</ldap>', re.S)
+URL = re.compile(r'^ldaps?://[A-Za-z0-9.:-]+:[0-9]+$')
+
+
+def xml_attr(value):
+    return (value.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+            .replace('"', '&quot;'))
+
+
+def attrs(element):
+    """An element's attributes, unescaped."""
+    return {k: v.replace('&quot;', '"').replace('&lt;', '<').replace('&gt;', '>').replace('&amp;', '&')
+            for k, v in re.findall(r'([A-Za-z_][\w.-]*)="([^"]*)"', element)}
+
+
+def set_attr(tag, name, value):
+    """One attribute of an opening tag, replaced where it is, appended where it is not."""
+    pair = f'{name}="{xml_attr(value)}"'
+    at = re.compile(rf'\b{re.escape(name)}="[^"]*"')
+    return at.sub(lambda m: pair, tag, count=1) if at.search(tag) else f'{tag} {pair}'
+
+
+def ldap_auth(path, url, password):
+    """CoreConfig's <auth>: Authentik's LDAP as TAK's default sign-in, with infra-TAK's attributes
+    (_apply_coreconfig_ldap_auth_et). <File> stays. url None: <ldap> goes and file sign-in is
+    the default again; the x509 attributes stay (they mean the same with file sign-in)."""
+    text = read(path)
+    m = AUTH.search(text)
+    if not m:
+        die(f'{path}: no <auth> element')
+    tag, close, body, end = m.groups()
+    values = {'url': url, 'serviceAccountCredential': password}
+    want = {k: v if v is not None else values[k] for k, v in LDAP_ATTRS}
+    have = LDAP_ELEMENT.search(body)
+    # TAK rewrites conf/CoreConfig.xml at every start, in its own attribute order and with
+    # attributes of its own: an element that already says everything asked for stays.
+    if url is not None and have and all(
+            attrs(have.group(0)).get(k) == v for k, v in want.items()) and len(LDAP_ELEMENT.findall(body)) == 1:
+        keep = have.group(0)
+    else:
+        keep = None
+    body = LDAP_ELEMENT.sub('', body) if keep is None else body
+    if url is None:
+        tag = re.sub(r'\s+default="[^"]*"', '', tag)
+    else:
+        if not URL.match(url):
+            die(f'{url}: not an ldap:// or ldaps:// URL with a host and a port')
+        if not password:
+            die('no LDAP service account password on stdin')
+        for name, value in AUTH_ATTRS:
+            tag = set_attr(tag, name, value)
+        if keep is None:
+            ldap = '<ldap ' + ' '.join(f'{k}="{xml_attr(v)}"' for k, v in want.items()) + '/>'
+            indent = re.search(r'\n([ \t]*)<', body)
+            indent = indent.group(1) if indent else '        '
+            oauth = re.search(r'\n[ \t]*<oauth\b', body)
+            if oauth:
+                # The schema's order is ldap, File, oauth (cluster-sso.yml's sign-in block).
+                body = body[:oauth.start()] + f'\n{indent}{ldap}' + body[oauth.start():]
+            else:
+                outer = re.search(r'\n([ \t]*)$', body)
+                body = body.rstrip() + f'\n{indent}{ldap}\n' + (outer.group(1) if outer else '    ')
+    new = text[:m.start()] + tag + close + body + end + text[m.end():]
+    if new != text:
+        write(path, new)
+        print(f'changed {path}')
+
+
+def infratak_sso():
+    """infra-TAK's modules/takserver_sso.py, from the console's checkout (TAK_CA_TOOL_INFRATAK: the tests')."""
+    sys.path.insert(0, os.environ.get('TAK_CA_TOOL_INFRATAK', '/opt/infratak'))
+    from modules import takserver_sso
+    return takserver_sso
+
+
+def oauth_sso(path, spec):
+    """CoreConfig's <oauth>: TAK Server's sign-in through Authentik (cluster-sso.yml), the block
+    infra-TAK's console writes on one server, made by infra-TAK's own module (the console's
+    checkout on this member, modules/takserver_sso.py). spec None: no block. Else spec has
+    tak_host, authentik_host, client_id and client_secret."""
+    sso = infratak_sso()
+    text = read(path)
+    if spec is None:
+        new = sso.remove_blocks(text)
+    else:
+        with open(os.environ.get('TAK_CA_TOOL_XSD', '/opt/tak/CoreConfig.xsd'), encoding='utf-8', errors='replace') as f:
+            features = sso.schema_features(f.read())
+        args = (features, spec['tak_host'], spec['authentik_host'], spec['client_id'], spec['client_secret'])
+        if sso.block_matches(text, *args):
+            return
+        try:
+            new = sso.insert_block(text, sso.build_block(*args))
+        except sso.SsoConfigError as e:
+            die(f'{path}: {e}')
+    if new != text:
+        write(path, new)
+        print(f'changed {path}')
+
+
+def oauth_name(path):
+    """The Authentik address a CoreConfig's <oauth> discovers, or nothing."""
+    block = infratak_sso().parse_block(read(path))
+    return (block or {}).get('discovery', {}).get('configurationUri', '')
+
+
+def ldap_url(path):
+    """The LDAP URL a CoreConfig signs in through, or nothing."""
+    m = AUTH.search(read(path))
+    ldap = re.search(r'<ldap\b[^>]*?\burl="([^"]*)"', m.group(3)) if m else None
+    return ldap.group(1) if ldap and m and re.search(r'\bdefault="ldap"', m.group(1)) else ''
+
+
+# --- a user's certificates and connections (cluster-directory-user.yml) -------------------------
+API = 'https://127.0.0.1:8443/Marti/api'
+
+
+def curl_config(password):
+    """curl's settings for TAK's admin certificate, read from stdin: never on a command line."""
+    quoted = password.replace('\\', '\\\\').replace('"', '\\"')
+    return f'cert-type = "P12"\ncert = "{FILES}/admin.p12:{quoted}"\n'
+
+
+def tak_api(path, password, method='GET'):
+    """TAK's API on this member, as TAK's admin certificate."""
+    r = run(['curl', '-sfk', '-X', method, '-K', '-', API + path], stdin=curl_config(password), check=False)
+    if r.returncode != 0:
+        die(f'TAK API {method} {path}: curl exit {r.returncode}')
+    return r.stdout
+
+
+def listed(body):
+    """A TAK API answer's list: the body itself, or its data."""
+    data = json.loads(body)
+    return data.get('data', []) if isinstance(data, dict) else data
+
+
+def source(sub):
+    """Where a connection comes from, as its member sees it (address:port), or nothing."""
+    address = (sub.get('ipAddress') or '').strip()
+    return f"{address}:{sub['port']}" if address and sub.get('port') not in (None, '') else ''
+
+
+def user_connections(subs, user, clients):
+    """The sources and clients of the user's connections in subscriptions/all: those under the
+    user's name, and those of a client the user had (TAK blanks the name of a connection once the
+    directory disables its user)."""
+    mine = [s for s in subs if s.get('username') == user or (s.get('clientUid') or '') in clients - {''}]
+    return {source(s) for s in mine} - {''}, {s['clientUid'] for s in mine if s.get('clientUid')}
+
+
+def user_certs(certs, user):
+    """The ids, and enrolling clients, of the user's certificates in certadmin's list."""
+    mine = [c for c in certs if c.get('userDn') == user]
+    return [str(c['id']) for c in mine], {c['clientUid'] for c in mine if c.get('clientUid')}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -427,13 +615,60 @@ def main():
     p.add_argument('cert'), p.add_argument('key'), p.add_argument('name')
     p = sub.add_parser('web-connector', help="a CoreConfig's 8446 connector: web certificate or TAK's own")
     p.add_argument('coreconfig'), p.add_argument('use', choices=['web', 'tak'])
+    p = sub.add_parser('ldap-auth', help="a CoreConfig's sign-in: Authentik's LDAP (password on stdin) or file")
+    p.add_argument('coreconfig'), p.add_argument('url', help="ldap://HOST:PORT, or 'off'")
+    p = sub.add_parser('ldap-url', help='the LDAP URL a CoreConfig signs in through, or nothing')
+    p.add_argument('coreconfig')
+    p = sub.add_parser('oauth-sso', help="a CoreConfig's sign-in through Authentik: infra-TAK's <oauth> (JSON on stdin), or 'off'")
+    p.add_argument('coreconfig'), p.add_argument('state', choices=['on', 'off'])
+    p = sub.add_parser('oauth-url', help="the Authentik address a CoreConfig's <oauth> discovers, or nothing")
+    p.add_argument('coreconfig')
+    p = sub.add_parser('user-connections', help="a user's connections, as JSON sources and clients")
+    p.add_argument('user'), p.add_argument('--clients', default='', help='clients known to be the user\'s')
+    p.add_argument('--watch', type=int, default=0, help='seconds to keep looking: TAK lists late')
+    p = sub.add_parser('user-certs', help="the certificates TAK issued a user, as JSON; --revoke them")
+    p.add_argument('user'), p.add_argument('--revoke', action='store_true')
+    p = sub.add_parser('still-listed', help='those of the sources TAK still lists')
+    p.add_argument('sources', nargs='*')
     a = ap.parse_args()
+    if a.cmd == 'ldap-url':      # no certificate password needed: nothing here runs as tak
+        print(ldap_url(a.coreconfig))
+        return
+    if a.cmd == 'oauth-url':
+        print(oauth_name(a.coreconfig))
+        return
+    if a.cmd == 'oauth-sso':
+        oauth_sso(a.coreconfig, json.loads(sys.stdin.read()) if a.state == 'on' else None)
+        return
+    if a.cmd == 'ldap-auth':
+        ldap_auth(a.coreconfig, None if a.url == 'off' else a.url,
+                  None if a.url == 'off' else sys.stdin.read().strip())
+        return
     password = cert_password()
     # For keytool's -storepass:env and openssl's env: - never on a command line, which every
     # local account can read in ps.
     os.environ['TAK_CA_TOOL_PASS'] = password
 
-    if a.cmd == 'mode':
+    if a.cmd == 'user-connections':
+        clients = set(filter(None, a.clients.split(',')))
+        sources, end = set(), time.monotonic() + a.watch
+        while True:
+            found, seen = user_connections(listed(tak_api('/subscriptions/all', password)), a.user, clients)
+            sources |= found
+            clients |= seen
+            if time.monotonic() >= end:
+                break
+            time.sleep(5)
+        print(json.dumps({'sources': sorted(sources), 'clients': sorted(clients)}))
+    elif a.cmd == 'user-certs':
+        ids, clients = user_certs(listed(tak_api('/certadmin/cert/active', password)), a.user)
+        if a.revoke and ids:
+            tak_api('/certadmin/cert/revoke/' + ','.join(ids), password, method='DELETE')
+        print(json.dumps({'ids': ids, 'clients': sorted(clients), 'revoked': a.revoke and bool(ids)}))
+    elif a.cmd == 'still-listed':
+        now_listed = {source(s) for s in listed(tak_api('/subscriptions/all', password))}
+        print(json.dumps(sorted(set(a.sources) & now_listed)))
+    elif a.cmd == 'mode':
         print(mode())
     elif a.cmd == 'issue-server':
         issue_server(a.signer)

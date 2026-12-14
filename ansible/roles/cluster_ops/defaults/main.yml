@@ -157,6 +157,32 @@ cluster_ops_user_operations:
       username: *username
     confirm: Deletes the user on every member.
 
+# Users and groups where they are Authentik's (cluster_user_store: directory): made and grouped in
+# Authentik (or TAK Portal); these stop and end them on TAK too (cluster-directory-user.yml).
+cluster_ops_directory_user_operations:
+  - id: user-disable
+    label: Disable a TAK user (Authentik)
+    playbook: cluster-directory-user-disable.yml
+    vars:
+      username: *username
+    confirm: >-
+      The user can no longer sign in or enrol, and leaves their TAK groups (remembered for
+      Enable). Their connected devices are disconnected and come back seeing nobody.
+  - id: user-enable
+    label: Enable a TAK user (Authentik)
+    playbook: cluster-directory-user-enable.yml
+    vars:
+      username: *username
+    confirm: Undoes Disable - the user signs in again, in the TAK groups they had.
+  - id: user-remove
+    label: Remove a TAK user for good (Authentik)
+    playbook: cluster-directory-user-remove.yml
+    vars:
+      username: *username
+    confirm: >-
+      Revokes every certificate TAK issued the user, disconnects their devices and deletes the
+      user from Authentik. This cannot be undone.
+
 # The playbooks and the task files they include.
 cluster_ops_files:
   - cluster-restart.yml
@@ -184,6 +210,11 @@ cluster_ops_files:
   - cluster-user-groups.yml
   - cluster-user-password.yml
   - cluster-user-delete.yml
+  - cluster-directory-user.yml
+  - cluster-directory-user-disable.yml
+  - cluster-directory-user-enable.yml
+  - cluster-directory-user-remove.yml
+  - tasks/authentik_ldap_flush.yml
   - cluster-ca-apply.yml
   - cluster-ca-signer.yml
   - cluster-ca-rotate.yml
@@ -205,15 +236,27 @@ cluster_ops_roles:
 
 # The cluster's monitoring tools, each a menu entry in the console: Nuthatch on this VM (the
 # monitoring role, cluster_monitoring), Grafana on the observability VM. The console reads each one's
-# status URL from here, on this VM.
+# status URL from here, on this VM. With monitoring_behind_caddy the console's Caddy serves each at
+# its site (the "site" entry), limited to who could open it directly.
+cluster_ops_grafana_at: "{{ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port if observability_enabled | bool else '' }}"
 cluster_ops_monitoring: >-
   {{ ([{'id': 'nuthatch', 'label': 'Nuthatch',
-        'url': 'https://' ~ ansible_host ~ ':' ~ (nuthatch_port | default(7780)) ~ '/',
-        'status': 'http://' ~ checkd_http ~ '/metrics'}]
+        'url': ('https://' ~ nuthatch_site ~ '/') if monitoring_behind_caddy | default(false) | bool
+               else 'https://' ~ ansible_host ~ ':' ~ (nuthatch_port | default(7780)) ~ '/',
+        'status': 'http://' ~ checkd_http ~ '/metrics',
+        'site': {'name': nuthatch_site, 'upstream': 'http://127.0.0.1:' ~ (nuthatch_port | default(7780)),
+                 'allowed_from': nuthatch_allowed_from | default([])}
+                | combine({'authentik': {'secret_header': 'X-Nuthatch-Proxy-Auth'}}
+                          if authentik_sso | default(false) | bool else {})
+                if monitoring_behind_caddy | default(false) | bool else none}]
       if cluster_monitoring | default(true) | bool else [])
      + ([{'id': 'grafana', 'label': 'Grafana',
-          'url': 'http://' ~ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port ~ '/',
-          'status': 'http://' ~ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port ~ '/api/health'}]
+          'url': ('https://' ~ grafana_site ~ '/') if monitoring_behind_caddy | default(false) | bool
+                 else 'http://' ~ cluster_ops_grafana_at ~ '/',
+          'status': 'http://' ~ cluster_ops_grafana_at ~ '/api/health',
+          'site': {'name': grafana_site, 'upstream': 'http://' ~ cluster_ops_grafana_at,
+                   'allowed_from': cluster_ops_console_allow_from | default([])}
+                  if monitoring_behind_caddy | default(false) | bool else none}]
         if observability_enabled | bool else []) }}
 
 # The VMs the operations reach: the TAK members; for OS patches also the database VMs, the

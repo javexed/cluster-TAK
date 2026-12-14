@@ -215,6 +215,15 @@ set_site_var() {
   good "ansible/inventory/group_vars/all/90-site.yml: $k: $v"
 }
 
+# unset_site_var KEY - comment a key out of 90-site.yml, so 10-defaults.yml's value applies again.
+unset_site_var() {
+  local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  local k="$1" f="$root/ansible/inventory/group_vars/all/90-site.yml"
+  [[ -f "$f" ]] && grep -qE "^$k:" "$f" || return 0
+  sed -i -E "s/^$k:/# $k:/" "$f"
+  good "ansible/inventory/group_vars/all/90-site.yml: $k back to the default"
+}
+
 # site_var KEY - the value of a top-level key in 90-site.yml, or nothing.
 site_var() {
   local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -251,6 +260,93 @@ ask_server_cert_signer() {
   ask_explained choice "Which CA signs the TAK Server certificates?" server_cert_signer_help \
     "intermediate - infra-TAK's default" "root - devices stay connected through a CA rotation"
   SERVER_CERT_SIGNER="${choice%% *}"
+}
+
+# ask_cluster_user_store
+#
+# Where the cluster's TAK users are: the members' user files (infra-TAK's default without
+# Authentik), or Authentik on the management VM (cluster-ldap.yml, once Authentik is deployed
+# from the console). Sets USER_STORE (file/directory).
+ask_cluster_user_store() {
+  local USER_FROM_AK
+  note "TAK users can be Authentik's (made in TAK Portal, groups from Authentik) once you deploy"
+  note "Authentik on the management VM; then run cluster-ldap.yml. Or the members' user files,"
+  note "managed with the cluster operations. With Authentik, devices that reconnect while the"
+  note "management VM is down get no TAK groups until they reconnect after it is back."
+  USER_FROM_AK="$([[ "${USER_STORE:-file}" == directory ]] && echo yes || echo no)"
+  ask_yn USER_FROM_AK "TAK users from Authentik (on the management VM)?" "$USER_FROM_AK"
+  USER_STORE="$([[ "$USER_FROM_AK" == yes ]] && echo directory || echo file)"
+}
+
+# ask_authentik_sso
+#
+# Sign-in through Authentik across the cluster's tools (cluster-sso.yml, once Authentik is
+# deployed from the console): TAK Server's login page, Grafana and Nuthatch. Off by default, as
+# upstream; recommended. Needs the console's names (WEB_CERT_MODE other than self-signed): the
+# browser goes to authentik.<domain> and back. Sets AUTHENTIK_SSO (yes/no).
+ask_authentik_sso() {
+  if [[ -z "${WEB_CERT_MODE:-}" || "$WEB_CERT_MODE" == self-signed ]]; then
+    AUTHENTIK_SSO=no
+    return
+  fi
+  note "Recommended: sign in through Authentik to TAK Server's web pages, Grafana and Nuthatch,"
+  note "as the console and TAK Portal already do. One account per person instead of shared admin"
+  note "passwords; a user disabled in Authentik is out of all of them at once; Authentik's groups"
+  note "decide who is an admin where. Off by default because it adds a dependency: deploy"
+  note "Authentik from the console, then run cluster-sso.yml. Each tool keeps its own admin login"
+  note "for when Authentik is down. TAK Server's part needs TAK users from Authentik too."
+  ask_yn AUTHENTIK_SSO "Sign in through Authentik across the tools? (recommended)" "${AUTHENTIK_SSO:-no}"
+}
+
+# ask_cluster_plugins
+#
+# TAK Server plugins in a cluster: TAK's plugin manager on the primary (tak_cluster_plugins).
+# Off is infra-TAK's and TAK's cluster as they come. Sets TAK_PLUGINS (yes/no).
+ask_cluster_plugins() {
+  note "TAK Server plugins (jars in /opt/tak/lib) run in TAK's plugin manager. In a cluster it"
+  note "runs on the primary, started after the rest of TAK; it needs a small relay, as TAK's"
+  note "plugin manager only looks for the cluster on 127.0.0.1. No plugins: answer no."
+  ask_yn TAK_PLUGINS "Run TAK Server plugins on the cluster?" "${TAK_PLUGINS:-no}"
+}
+
+# ask_ca_subject
+#
+# The subject of the TAK CA infra-TAK makes (the one 8089 and every client certificate chain
+# to). It cannot change without re-enrolling every device, so it is asked, not left at the
+# example's ORG placeholders. Defaults: the answers saved last time, then 90-site.yml's values.
+# Sets CA_COUNTRY, CA_STATE, CA_CITY, CA_ORG, CA_OU, CA_ROOT_NAME and CA_INT_NAME for the
+# caller to save and to write with write_ca_subject.
+_ca_field() {
+  local var="$1" prompt="$2" key="$3" re="$4" hint="$5" def
+  def="${!var:-$(site_var "$key" | tr -d '"')}"
+  ask "$var" "$prompt" "$def"
+  while [[ ! "${!var}" =~ $re ]]; do note "$hint"; ask "$var" "$prompt" ""; done
+}
+ask_ca_subject() {
+  local words='^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$' name='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+  local wh="Letters, digits, spaces, '.', '_' and '-'." nh="Letters, digits, '.', '_' and '-'; no spaces."
+  note "The TAK CA signs every device's certificate. Its names are in every certificate and"
+  note "cannot change later without enrolling every device again."
+  _ca_field CA_COUNTRY "Country (two letters)" tak_cert_country '^[A-Z]{2}$' "Two capital letters, as CA or US."
+  _ca_field CA_STATE "State or province" tak_cert_state "$words" "$wh"
+  _ca_field CA_CITY "City" tak_cert_city "$words" "$wh"
+  _ca_field CA_ORG "Organisation" tak_cert_org "$words" "$wh"
+  _ca_field CA_OU "Organisational unit" tak_cert_ou "$words" "$wh"
+  # The example's names follow the organisation: offer that, not ORG-..., when it changed.
+  local up="${CA_ORG^^}"; up="${up// /-}"
+  [[ "$(site_var tak_root_ca_name)" == '"ORG-TAK-ROOT-CA-01"' && -z "${CA_ROOT_NAME:-}" ]] && CA_ROOT_NAME="$up-TAK-ROOT-CA-01"
+  [[ "$(site_var tak_int_ca_name)" == '"ORG-TAK-INT-CA-01"' && -z "${CA_INT_NAME:-}" ]] && CA_INT_NAME="$up-TAK-INT-CA-01"
+  _ca_field CA_ROOT_NAME "Root CA name" tak_root_ca_name "$name" "$nh"
+  _ca_field CA_INT_NAME "Intermediate CA name" tak_int_ca_name "$name" "$nh"
+  while [[ "$CA_INT_NAME" == "$CA_ROOT_NAME" || ! "$CA_INT_NAME" =~ $name ]]; do
+    note "Not the root's name. $nh"; ask CA_INT_NAME "Intermediate CA name" ""
+  done
+}
+write_ca_subject() {
+  set_site_var tak_cert_country "\"$CA_COUNTRY\""; set_site_var tak_cert_state "\"$CA_STATE\""
+  set_site_var tak_cert_city "\"$CA_CITY\""; set_site_var tak_cert_org "\"$CA_ORG\""
+  set_site_var tak_cert_ou "\"$CA_OU\""; set_site_var tak_root_ca_name "\"$CA_ROOT_NAME\""
+  set_site_var tak_int_ca_name "\"$CA_INT_NAME\""
 }
 
 # ask_web_cert
@@ -298,7 +394,7 @@ ask_web_cert() {
     "$w_lab") WEB_CERT_MODE=internal ;;
     "$w_own") WEB_CERT_MODE=custom ;;
     "$w_le")  WEB_CERT_MODE=fqdn ;;
-    *)        WEB_CERT_MODE=self-signed; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; return ;;
+    *)        WEB_CERT_MODE=self-signed; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; LAB_DNS=no; return ;;
   esac
   note "The console's pages are named under a base domain: infratak.<base domain> and the like."
   while true; do
@@ -307,6 +403,7 @@ ask_web_cert() {
     [[ "$WEB_DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] && break
     note "A domain name, such as tak.example.com or lab.home.arpa."
   done
+  ask_lab_dns
   if [[ "$WEB_CERT_MODE" != custom ]]; then
     WEB_CERT_FILE=""; WEB_KEY_FILE=""
     return
@@ -323,6 +420,65 @@ ask_web_cert() {
       break
     fi
     note "Not the key of that certificate: $WEB_KEY_FILE"
+  done
+}
+
+# ask_lab_dns
+#
+# Whether the network's DNS knows the names under WEB_DOMAIN and the cluster's name. If not, the
+# management VM answers for them, to itself and the observability VM only (roles/lab_dns). Let's
+# Encrypt needs them in public DNS. Sets LAB_DNS (yes or no).
+ask_lab_dns() {
+  if [[ "$WEB_CERT_MODE" == fqdn ]]; then
+    LAB_DNS=no
+    return
+  fi
+  note "The VMs look these names up too (Authentik, for one, checks its own). Your computers"
+  note "can use workstation.yml (ansible/README.md) instead of DNS."
+  ask_yn LAB_DNS "Your DNS has no records for $WEB_DOMAIN: the management VM answers for it?" "${LAB_DNS:-no}"
+}
+
+# ask_infratak_source
+#
+# Where a cluster's infra-TAK comes from. A cluster needs one with cluster support: Guard Dog
+# watching the cluster on every member, and the Cluster operations page on the management VM.
+# The release 10-defaults.yml pins has neither yet, so this asks for a repository and a branch
+# or tag, and checks them now with a shallow clone rather than halfway through the build.
+# Sets INFRATAK_REPO, INFRATAK_REF and INFRATAK_VERSION_STR for the caller to save and to
+# write with
+#   set_site_var infratak_repo "\"$INFRATAK_REPO\""   (and infratak_version, infratak_version_str)
+# A single server keeps the pinned release: the caller does not ask, and unsets the three.
+ask_infratak_source() {
+  local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
+  local defaults="$root/ansible/inventory/group_vars/all/10-defaults.yml" tmp version keep
+  local pinned_repo pinned_ref
+  pinned_repo="$(sed -nE 's/^infratak_repo:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
+  pinned_ref="$(sed -nE 's/^infratak_version:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
+  note "A cluster needs infra-TAK with cluster support: Guard Dog watching the cluster on every"
+  note "member, and the Cluster operations page. The pinned release ($pinned_ref) has neither"
+  note "yet: give a repository and branch or tag that does."
+  while true; do
+    ask INFRATAK_REPO "infra-TAK repository (git URL)" "${INFRATAK_REPO:-$pinned_repo}"
+    ask INFRATAK_REF "Branch or tag" "${INFRATAK_REF:-$pinned_ref}"
+    tmp="$(mktemp -d)"
+    if ! git clone --quiet --depth 1 --branch "$INFRATAK_REF" -- "$INFRATAK_REPO" "$tmp/infra-TAK" 2>/dev/null; then
+      rm -rf -- "$tmp"
+      bad "Could not clone $INFRATAK_REF from $INFRATAK_REPO."
+      keep=no
+      ask_yn keep "Use it anyway, unchecked? (Ansible checks it on the hosts.)" no
+      [[ "$keep" == yes ]] || continue
+      ask INFRATAK_VERSION_STR "Its version, as app.py's VERSION says (such as 10.4.13-alpha)" "${INFRATAK_VERSION_STR:-}"
+      return 0
+    fi
+    version="$(sed -nE 's/^VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$tmp/infra-TAK/app.py" | head -1)"
+    if [[ -f "$tmp/infra-TAK/scripts/guarddog/tak-cluster-watch.sh" && -f "$tmp/infra-TAK/cluster_ops.py" ]]; then
+      rm -rf -- "$tmp"
+      INFRATAK_VERSION_STR="$version"
+      good "infra-TAK ${version:-of unknown version}, with cluster support."
+      return 0
+    fi
+    rm -rf -- "$tmp"
+    bad "infra-TAK ${version:-of unknown version} at $INFRATAK_REF has no cluster support."
   done
 }
 

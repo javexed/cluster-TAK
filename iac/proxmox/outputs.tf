@@ -40,6 +40,10 @@ locals {
   ])
   witness_inventory = var.pg_witness_ip == "" ? " {}" : "\n        ${local.witness_name}:\n          ansible_host: ${var.pg_witness_ip}"
   support_inventory = { for k in ["mgmt", "observability"] : k => contains(keys(local.support_vms), k) ? "\n        ${local.support_vms[k].name}:\n          ansible_host: ${local.support_vms[k].ip}" : " {}" }
+  lb_inventory = length(var.lb_ips) == 0 ? " {}" : join("", [
+    for i, ip in var.lb_ips :
+    "\n        ${local.lb_names[i]}:\n          ansible_host: ${ip}"
+  ])
   pg_replica_inventory = join("", [
     for i, ip in var.pg_replica_ips :
     "\n        ${local.pg_replica_names[i]}:\n          ansible_host: ${ip}"
@@ -48,7 +52,11 @@ locals {
 
 output "ansible_inventory" {
   description = "Paste into ansible/inventory/hosts.yml, or redirect to a file."
-  value       = <<-EOT
+  precondition {
+    condition     = (length(var.lb_ips) == 0) == (var.tak_lb_vip == "") && !contains(var.lb_ips, var.tak_lb_vip)
+    error_message = "Load balancers need tak_lb_vip, their shared address, and it must not be one of lb_ips; without lb_ips leave it empty."
+  }
+  value = <<-EOT
     all:
       children:
         tak_hosts:
@@ -85,5 +93,11 @@ output "ansible_inventory" {
           vars:
             ansible_user: ${var.admin_username}
             ansible_become: true
+        tak_lb:
+          hosts:${local.lb_inventory}
+          vars:
+            ansible_user: ${var.admin_username}
+            ansible_become: true%{if var.tak_lb_vip != ""}
+            tak_lb_vip: ${var.tak_lb_vip}%{endif}
   EOT
 }

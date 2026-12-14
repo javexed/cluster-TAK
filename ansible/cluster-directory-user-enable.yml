@@ -1,0 +1,6 @@
+---
+# Cluster operation 4, enable a user of Authentik's: see cluster-directory-user.yml.
+- name: Authentik user, enable
+  ansible.builtin.import_playbook: cluster-directory-user.yml
+  vars:
+    user_action: enable

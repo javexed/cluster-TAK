@@ -18,18 +18,46 @@
   loop_control:
     label: "{{ item.why }} {{ item.src | default('') }}"
 
-- name: Is fail2ban installed
-  ansible.builtin.stat:
-    path: /etc/fail2ban/jail.d
-  register: fail2ban_dir
+# Every client connection reaches a member through a load balancer, so a TAK jail would see
+# a load balancer as the client: one ban there cuts off every client behind it. infra-TAK
+# writes each jail's own ignoreip, and a jail's ignoreip replaces [DEFAULT]'s, so a jail.d
+# file cannot add to it. infra-TAK's never-ban list (settings fail2ban_ignore_cidrs, "for an
+# upstream gateway/proxy/LB that does NOT share the box's attached subnet") is baked into
+# every jail it writes, now and when fail2ban is installed later. Added to, never replaced:
+# the operator's own entries stay.
+- name: fail2ban - the addresses a member must never ban
+  ansible.builtin.set_fact:
+    tak_cluster_never_ban: >-
+      {{ (tak_health_from + ([tak_cluster_address] if tak_cluster_address else [])
+          + (tak_cluster_members | map('extract', hostvars, 'ansible_host') | list)
+          + [tak_overlay_net]) | unique }}
 
-- name: fail2ban never bans the load balancers, the cluster's address, the members or the overlay
-  ansible.builtin.copy:
-    dest: /etc/fail2ban/jail.d/00-tak-cluster-ignoreip.local
-    mode: '0644'
-    content: |
-      # Managed by infra-TAK-deploy (roles/tak_cluster). Every client connection reaches a
-      # member through a load balancer: a TAK jail would otherwise ban it, and every client.
-      [DEFAULT]
-      ignoreip = 127.0.0.1/8 ::1 {{ (tak_health_from + ([tak_cluster_address] if tak_cluster_address else []) + (tak_cluster_members | map('extract', hostvars, 'ansible_host') | list)) | join(' ') }} {{ tak_overlay_net }}
-  when: fail2ban_dir.stat.isdir | default(false)
+- name: fail2ban - log in to this member's console
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+- name: fail2ban - the console's never-ban list
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/fail2ban/trusted-cidrs"
+    headers: "{{ console_headers }}"
+    validate_certs: false
+  register: never_ban_now
+
+- name: fail2ban - add the load balancers, the cluster's address, the members and the overlay
+  ansible.builtin.uri:
+    url: "{{ console_url }}/api/fail2ban/trusted-cidrs"
+    method: POST
+    headers: "{{ console_headers }}"
+    body_format: json
+    body:
+      cidrs: "{{ (never_ban_now.json.cidrs + tak_cluster_never_ban) | unique | join(' ') }}"
+    validate_certs: false
+  register: never_ban_set
+  failed_when: not (never_ban_set.json.ok | default(false))
+  changed_when: true
+  when: tak_cluster_never_ban | difference(never_ban_now.json.cidrs) | length > 0
+
+# Written by earlier versions of this role: it never took effect (see above).
+- name: fail2ban - remove the old jail.d file
+  ansible.builtin.file:
+    path: /etc/fail2ban/jail.d/00-tak-cluster-ignoreip.local
+    state: absent

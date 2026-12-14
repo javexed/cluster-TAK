@@ -132,8 +132,9 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 
 ## Operation 4: users and groups
 
-Only with `cluster_user_store: file` (the members' `UserAuthenticationFile.xml`); with a
-directory the users are the directory's, and the four operations are not offered.
+With `cluster_user_store: file` (the members' `UserAuthenticationFile.xml`) the four below. With
+a directory the users are Authentik's, made and grouped there (or by TAK Portal); the console
+offers [three others](#users-of-authentiks) instead.
 
 | Operation | Values | What it does |
 |---|---|---|
@@ -158,6 +159,50 @@ directory the users are the directory's, and the four operations are not offered
   that works everywhere.
 - `admin` and `webadmin` are refused (`cluster_users_protected`): infra-TAK sets `webadmin`'s
   password itself.
+
+### Users of Authentik's
+
+With `cluster_user_store: directory` (`cluster-ldap.yml`), `cluster-directory-user.yml`:
+
+| Operation | Values | What it does |
+|---|---|---|
+| `user-disable` | username | no password sign-in or enrolment; out of its `tak_` groups (their names kept on the user, attribute `infratak_tak_groups`); its connections closed |
+| `user-enable` | username | active again, in the groups it had; its connections closed once Authentik's LDAP lists those groups, so its devices reconnect with them |
+| `user-remove` | username | every certificate TAK issued it revoked, its connections closed, the user deleted from Authentik |
+
+- **Deactivating in Authentik is not enough.** It stops the password, not a certificate the user
+  already has: the LDAP outpost still returns an inactive user with their groups, and TAK does not
+  check (lab, 2026-12-11, a phone). So disable also takes the groups away.
+- **A connected device keeps its groups.** TAK reads them when a device connects; a held
+  connection still saw its group 3 minutes after the user lost it. TAK has no call that ends a
+  client's connection (`subscriptions/delete` removes static subscriptions only), so each member
+  closes the user's connections (`ss -K`) by the source TAK reports for them; the device
+  reconnects with no groups (disable) or is refused (remove).
+- **So does a re-enabled one.** A device that reconnected with no groups keeps none after the
+  user is enabled, and ATAK, still connected, does not reconnect (a phone: still none 3 minutes
+  later). Enable waits until Authentik's LDAP lists the user in its groups again (the outpost
+  answers from a copy it refreshes), then closes the connections the same way: the phone was back
+  in its group the moment the run ended. A second enable changes nothing and closes nothing.
+  Enable finds them by device only (TAK blanks a disabled user's name), and a device can connect
+  under another uid than it enrolled from, so disable keeps the devices it saw connected on the
+  user (`infratak_tak_clients`, next to `infratak_tak_groups`); enable looks for those too. A
+  device that first connected while the user was disabled, under a uid it did not enrol from, is
+  not found: TAK shows it with no name and no certificate subject. It gets the groups when it next
+  reconnects.
+- **TAK lists connections late,** up to a minute in the lab, and blanks a connection's username
+  once its user is disabled. So `tak-ca-tool user-connections` looks for 75 seconds before the
+  change, by the username and the user's devices (the clients its certificates were enrolled
+  from), and once more by those devices after it. A run takes about two minutes.
+- **Remove revokes what TAK enrolled.** `certadmin` lists every certificate TAK issued through
+  8446; the members check revocation (infra-TAK's `x509checkRevocation`), and the lab's revoked
+  certificate was refused on every member at once. A certificate made by `client-cert` (a file on
+  the CA) is not in that list.
+- **Authentik's LDAP outpost keeps sign-ins.** It answers a name and password it has seen from a
+  cache, so a removed user's password still worked through every member a minute later. After
+  each change the operation flushes it as infra-TAK's console does (the provider saved with
+  `bind_mode` direct, then cached; no restart). infra-TAK flushes for a disabled user, not a
+  deleted one.
+- `webadmin` and Authentik's service accounts are refused. Nothing restarts.
 
 ## Operation 8: database maintenance
 
@@ -577,7 +622,7 @@ asked, and get none of this):
 | | Nuthatch | Grafana |
 |---|---|---|
 | Answers | is every VM and service up, now | what happened, over weeks: metrics, logs and traces |
-| Where | the management VM, `https://<mgmt>:7780/` | its own VM, `http://<observability>:3000/` |
+| Where | the management VM, `https://nuthatch.<web_domain>/` (else `https://<mgmt>:7780/`) | its own VM, `https://grafana.<web_domain>/` (else `http://<observability>:3000/`) |
 | Fed by | checkd: its own checks, and checkd-agent on every other cluster VM | an OpenTelemetry Collector on every cluster VM (`roles/otel_agent`) |
 | Role | `monitoring`, `monitoring_agent` | `observability`, `otel_agent` |
 
@@ -600,7 +645,46 @@ asked, and get none of this):
   (`monitoring`), and infra-TAK shows a menu entry for each under Cluster operations. The page
   shows the tool's state (Nuthatch: hosts and services by state, from checkd's metrics; Grafana:
   its version and whether its database answers, from `/api/health`) and opens the tool, which
-  has its own login.
+  has its own login. It also says what signing in once through Authentik needs (Caddy in front of
+  the tool, and Authentik), with links to set up what is missing.
+- **Under the console's domain:** with a `web_domain` (`web_cert_mode` internal, custom or fqdn;
+  `monitoring_behind_caddy`) the console's Caddy serves both, with the certificate its own pages
+  have: `nuthatch_site` (`nuthatch.<web_domain>`) proxied to Nuthatch, which then listens on
+  loopback in plain HTTP (`behind_proxy`) and loses its firewall rule, and `grafana_site`
+  (`grafana.<web_domain>`) proxied to Grafana, which then takes connections from the management
+  VM only and has that address as its `root_url`. Caddy keeps each to who could open it directly
+  (`nuthatch_allowed_from`, the console's networks). `cluster-ops.json` names the sites
+  (`monitoring[].site`); infra-TAK writes them into its Caddyfile, and `cluster-ops.yml` redeploys
+  Caddy when the Caddyfile lacks one. The step Caddy to Grafana is plain HTTP between the two VMs.
+  The witness's Nuthatch is unchanged.
+- **Names only the lab knows** (`lab_dns`, `roles/lab_dns`): dnsmasq on the management VM answers
+  for everything under `web_domain` (the management VM) and the cluster's name (the load
+  balancers' address), on the management VM's address only, and passes other names on to its
+  gateway. systemd-resolved on the management and observability VMs asks it for those two domains
+  only (`Domains=~<web_domain> ~<cluster name>`). Authentik's containers on the management VM ask
+  it through Docker's networks (ufw: those, and the two VMs). Off, it is taken out.
+
+**Lab test** (2026-12-09; `~/the lab tools/web-cert-test.sh`, four TAK hosts behind two load
+balancers): internal → custom (a test CA) → `nuthatch_allowed_from` elsewhere → internal →
+self-signed → internal, then `workstation.yml` on copies. After each step every name was fetched
+trusting only the CA it should have, and 8446 through the VIP compared by fingerprint.
+
+- Custom: the console, Nuthatch, Grafana and WebTAK (`tak.lab` through the VIP's 443) serve the
+  test certificate, and so does every member's 8446 after a whole restart; the record says
+  `install`. Back to internal: a whole restart, the members on the TAK CA, the record `revert`.
+- `nuthatch_allowed_from` a network the workstation is not on: Nuthatch answers 403, Grafana is
+  unchanged; taken out, Nuthatch answers again (`cluster-ops.json` changed, Caddy reloaded).
+- Self-signed: Caddy's Nuthatch and Grafana sites go (the tak.lab site stays), Nuthatch is back on
+  `:7780` with its own certificate, Grafana on `:3000` with `root_url` `http://<observability>:3000/`,
+  the menu links follow, 8446 untouched. Internal again: the sites come back.
+- Every step: `:7780` and `:3000` closed from the workstation while the sites exist, every member
+  healthy, and a second `cluster-ops.yml` run changing nothing.
+- `workstation.yml`: the hosts block (the console, Nuthatch and Grafana to the management VM,
+  `tak.lab` to the VIP) and the root; a rerun changes nothing; `absent` gives the hosts file back
+  byte for byte.
+- 86 checks in two runs, all passing in the end. Two failed in the first: the hosts check started
+  from a file that already had the block (the test's mistake), and Grafana's login page once came
+  back without its address, which the rerun did not repeat; the check now prints the HTTP status.
 
 ## Security notes
 
@@ -630,8 +714,9 @@ asked, and get none of this):
    edits the members' files only for a cluster without a directory.
 4. **Earlier high-availability work:** this continues it. The archived control-plane code
    (coordinator bootstrap, `tak-heal`; Docker-era) is not available, so the operations are built
-   from the lab's native-cluster playbooks, which are the tested code. `ansible/chaos.yml` is
-   already in this repo.
+   from the lab's native-cluster playbooks, which are the tested code. The Docker-era
+   `ansible/chaos.yml` is gone: the lab's failover tests break the cluster and watch it recover,
+   and `ansible/verify.cluster.yml` checks it read-only.
 5. **OS patches (decided, 2026-12-06):** no automatic upgrades on cluster VMs. Patches are
    started from infra-TAK as operation 7, and Nuthatch alerts when patches or a reboot are
    waiting. With config on two members (above) the primary is patched like any member, without

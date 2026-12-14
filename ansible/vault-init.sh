@@ -97,6 +97,16 @@ echo "Certificate share key - Enter to leave it for later. On Azure:"
 echo "  az storage account keys list -g <rg> -n <account> --query [0].value -o tsv"
 secret CERTSTORE_KEY "Storage account key" 1 optional
 
+# The rest only a cluster or a Patroni database reads. Generated without asking: the two
+# logins among them (Nuthatch, Grafana) are read back from the vault like the console's.
+gen24() {
+  local a; a="$(generate)"
+  (( ${#a} >= 24 )) || { echo "  Password generation failed (got ${#a} characters)." >&2; exit 1; }
+  printf -v "$1" '%s' "$a"
+}
+for v in REPL_PW REWIND_PW PATRONI_PW NUTHATCH_PW GRAFANA_PW OTEL_PG_PW; do gen24 "$v"; done
+echo "  Generated the Patroni, Nuthatch, Grafana and collector passwords."
+
 umask 077
 {
   echo "---"
@@ -109,11 +119,21 @@ umask 077
   echo "tak_webadmin_password: $(q "$WEBADMIN_PW")"
   echo "authentik_db_password: ''"
   echo "appinsights_connection_string: ''"
+  echo "pg_replication_password: $(q "$REPL_PW")"
+  echo "pg_rewind_password: $(q "$REWIND_PW")"
+  echo "patroni_restapi_password: $(q "$PATRONI_PW")"
+  echo "nuthatch_admin_password: $(q "$NUTHATCH_PW")"
+  echo "grafana_admin_password: $(q "$GRAFANA_PW")"
+  echo "otel_postgres_password: $(q "$OTEL_PG_PW")"
 } > "$TMP/vault.yml"
 printf '%s' "$VAULT_PW" > "$TMP/pw"
-unset VAULT_PW PG_PW CONSOLE_PW PG_APP_PW WEBADMIN_PW CERTSTORE_KEY
+unset VAULT_PW PG_PW CONSOLE_PW PG_APP_PW WEBADMIN_PW CERTSTORE_KEY \
+  REPL_PW REWIND_PW PATRONI_PW NUTHATCH_PW GRAFANA_PW OTEL_PG_PW
 
-ansible-vault encrypt --vault-password-file "$TMP/pw" --output "$VAULT" "$TMP/vault.yml" >/dev/null
+# The password typed here, and no other: one set in the environment as well (a password file
+# kept for later runs) is a second vault ID, and ansible-vault refuses to choose between them.
+env -u ANSIBLE_VAULT_PASSWORD_FILE -u ANSIBLE_VAULT_IDENTITY_LIST \
+  ansible-vault encrypt --vault-password-file "$TMP/pw" --output "$VAULT" "$TMP/vault.yml" >/dev/null
 echo
 echo "  Wrote $VAULT, encrypted."
 echo "  To read a password back - the console login, or the database admin to set on the"

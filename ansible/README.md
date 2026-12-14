@@ -15,9 +15,9 @@ and automating it before Phase 0 tests T2 and T4 have answered would be automati
 ```
 ansible/
   site.yml                    build
-  verify.yml                  drift check for the basic build, safe any time
-  verify.cluster.yml          drift check for the (dormant) cluster build
-  chaos.yml                   cluster failure drills - cluster only
+  verify.yml                  health and drift check for a single server build, safe any time
+  verify.cluster.yml          the same for a cluster build: runs verify.yml, then the members,
+                              the grid and the load balancers
   cluster-restart.yml         cluster operation: ordered restart of every member
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
@@ -73,6 +73,59 @@ ansible-playbook site.yml --ask-vault-pass --tags preflight   # checks only
 ansible-playbook site.yml --ask-vault-pass
 ansible-playbook verify.yml --ask-vault-pass
 ```
+
+### Your own computer, for a cluster on private names
+
+With `web_cert_mode` `internal` (the management console's own CA) or `custom` on names only
+your network knows, `workstation.yml` sets up the computer you run Ansible from and browse
+on. It puts the console's names in `/etc/hosts`: each page goes to the management VM, and the
+cluster's name to the load balancers. With `internal` it also adds the console's root CA to the
+system trust store, so browsers trust the pages, and to each Firefox profile it finds (normal,
+snap or flatpak): Firefox keeps its own certificates and does not read the system's. That part
+needs `certutil` (package `nss`, or `libnss3-tools` on Debian/Ubuntu); restart Firefox after.
+
+```bash
+ansible-playbook workstation.yml --ask-vault-pass -K                              # add
+ansible-playbook workstation.yml --ask-vault-pass -K -e workstation_state=absent  # take out
+```
+
+It needs sudo on that computer (`-K`), so run it in a terminal that can ask for the password.
+It writes the names the console serves when it runs: **run it again after deploying a module
+that adds a page** (TAK Portal, a map or video server), or its name stays unknown ("server not
+found"). It works on:
+
+- **Linux**: the Arch, Debian/Ubuntu and Fedora/RHEL trust stores, found by what is installed.
+  Elsewhere it stops before changing anything; use the folder below, or install the root by hand.
+- **macOS**: `/etc/hosts`, and the root in the System keychain, trusted for TLS (macOS may ask
+  for your password in a window as well). Safari, Chrome and Firefox 120 or later use the keychain.
+  A copy of the root in `/Library/Application Support/infra-TAK` says which one it added, so a
+  rebuilt cluster's new root replaces it, and `workstation_state=absent` takes it out.
+- **Windows**: Ansible does not run there, and under WSL it would change WSL's own hosts file
+  and trust store, not the ones Windows' browsers use (it refuses there). Instead it writes the
+  names, the root and `workstation.ps1` to a folder, with no sudo, and you run the script in an
+  administrator PowerShell. It edits the hosts file, and puts the root in the computer's Trusted
+  Root store, for Edge, Chrome and Firefox 120 or later:
+
+```bash
+ansible-playbook workstation.yml --ask-vault-pass -e workstation_bundle=/mnt/c/Users/me/infra-tak
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File C:\Users\me\infra-tak\workstation.ps1           # add
+powershell -ExecutionPolicy Bypass -File C:\Users\me\infra-tak\workstation.ps1 -Remove   # take out
+```
+
+The same folder serves a Windows computer that is not the one running Ansible: copy it there.
+Write it again, and run the script again, after deploying a module that adds a page.
+Phones and other computers need the names in your network's DNS, and the root installed from
+the console's Caddy page.
+
+The VMs need the names as well: infra-TAK checks that Authentik's resolves before deploying it,
+and Authentik's containers reach it by name. When your network's DNS should not have them (a
+lab), `lab_dns: true` (configure.sh asks) runs dnsmasq on the management VM for every name under
+`web_domain` and the cluster's name, and points only the management and observability VMs at it,
+for those names only. Everything else, and the rest of your network, keeps its own DNS.
+`lab_dns: false` takes it out again (`site.yml --tags lab_dns`).
 
 ## How the unattended install works, and why it is built this way
 
@@ -160,6 +213,39 @@ members. Every host is pinged from the witness: the role puts checkd's group ins
 
 Automatic OS upgrades are off (`roles/os_updates`), so these two warnings are how a patch
 run comes due. A check whose agent is down shows UNKNOWN.
+
+## Sign-in through Authentik (`authentik_sso`)
+
+Off by default, as upstream; `configure.sh` asks, and recommends it. Recommended because it
+gives one account per person instead of shared admin passwords, a user disabled in Authentik
+is out of every tool at once, and Authentik's groups say who is an admin where. Off by default
+because each tool then depends on Authentik for its usual sign-in, and Authentik is deployed
+later, from the console.
+
+Needs a cluster with the console's names (`web_cert_mode` other than `self-signed`, and
+`lab_dns` when your DNS lacks them). Deploy Authentik from the console, then:
+
+```bash
+ansible-playbook cluster-ldap.yml      # with cluster_user_store: directory
+ansible-playbook cluster-sso.yml
+```
+
+| Tool | How | Who |
+| --- | --- | --- |
+| Grafana | OpenID Connect (`GF_AUTH_GENERIC_OAUTH_*`, a systemd drop-in on the observability VM) | `authentik_sso_admin_group` (default `authentik Admins`), as Grafana Admin |
+| Nuthatch | the console's Caddy asks Authentik first (`forward_auth`), then hands Nuthatch the username and a shared secret (Nuthatch's `[proxy_login]`) | `authentik_sso_admin_group` |
+| TAK Server's web pages and WebTAK | infra-TAK's own "Single sign-on for TAK Server" (`modules/takserver_sso.py`): the application `tak-server-sso` and the `<oauth>` block on every member; TAK's login page offers "Authentik" | every Authentik user; the `tak_` groups decide what each may do, `tak_ROLE_ADMIN` the admin pages |
+| infra-TAK's console, TAK Portal, CloudTAK | already Authentik's (infra-TAK) | as infra-TAK sets them |
+
+- **Each tool keeps its own login**, for when Authentik is down: Grafana's admin user, Nuthatch's
+  admin user on its own address, TAK's form and certificates.
+- **TAK Server's part restarts the whole cluster** with its Ignite servers, as `cluster-ldap.yml`
+  does; a run where every member already has it restarts nothing. It needs `cluster_user_store:
+  directory` (Authentik's users); without it the TAK part is skipped. The members read
+  Authentik's OpenID configuration themselves, so with `lab_dns` they ask the management VM for
+  names, and with `internal` they trust the console's CA.
+- **Turning it off**: `authentik_sso: false`, then `cluster-sso.yml` again. It takes out the
+  applications, the drop-in, the `<oauth>` blocks and the Caddy check.
 
 ## Application Insights
 

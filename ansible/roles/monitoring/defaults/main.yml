@@ -9,8 +9,9 @@
 checkd_sha256: 25729e9e4ecfec80fd2b56a1e48ebcf415483e003a0d1cabf6cb1568353f81dc
 checkd_url: "https://github.com/javexed/checkd/releases/download/v{{ checkd_version }}/checkd-{{ checkd_version }}-linux-x86_64"
 
-# 0.2.0 or later: serving HTTPS itself ([tls] self_signed) came after 0.1.0.
-nuthatch_version: v0.2.0
+# 0.2.0 or later: serving HTTPS itself ([tls] self_signed) came after 0.1.0. 0.3.0 or later for
+# authentik_sso: signing in through the console's Caddy ([proxy_login]).
+nuthatch_version: v0.3.0
 nuthatch_repo: https://github.com/javexed/nuthatch.git
 nuthatch_dir: /opt/nuthatch
 # nuthatch needs Node 22.18 or later; Ubuntu ships older.
@@ -19,6 +20,23 @@ nuthatch_port: 7780
 nuthatch_admin_user: admin
 # Who may open nuthatch. Empty: anyone who can reach the management VM.
 nuthatch_allowed_from: []
+# On the management VM with monitoring_behind_caddy (group_vars): nuthatch listens on this machine
+# only, in plain HTTP, and the console's Caddy serves it at nuthatch_site with its certificate.
+# Elsewhere (the witness) it serves HTTPS itself, as before.
+nuthatch_behind_caddy: >-
+  {{ monitoring_behind_caddy | default(false) | bool
+     and inventory_hostname in groups['management'] | default([]) }}
+
+# Signed in through Authentik (authentik_sso, group_vars), behind the console's Caddy only:
+# nuthatch takes the user Authentik names when Caddy also sends the secret only the two of them
+# hold ([proxy_login], nuthatch 0.3.0 or later). Caddy's copy of the secret, and Authentik's
+# application, come from cluster-sso.yml once Authentik is deployed; until then nuthatch keeps
+# its own login only.
+nuthatch_proxy_login: "{{ authentik_sso | default(false) | bool and nuthatch_behind_caddy | bool }}"
+nuthatch_proxy_secret_file: /etc/nuthatch/proxy-secret
+nuthatch_proxy_secret_header: X-Nuthatch-Proxy-Auth
+# Releases without [proxy_login] (authentik_sso refuses them).
+nuthatch_without_proxy_login: [v0.1.0, v0.2.0]
 
 # The VMs that run checkd-agent (monitoring_agent role): every one but this.
 # In inventory order, so the checks file stays the same from one run to the next.

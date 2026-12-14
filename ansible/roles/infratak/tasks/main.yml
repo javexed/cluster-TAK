@@ -50,6 +50,27 @@
       infratak_version_str.
   when: infratak_enforce_version | bool
 
+# A cluster needs infra-TAK's cluster support: Guard Dog watching the cluster on every member
+# (without it, the load balancers see no healthy member) and the Cluster operations page on the
+# management VM. configure.sh checks the source when it asks; this checks what was cloned.
+- name: Look for infra-TAK's cluster support
+  ansible.builtin.stat:
+    path: "{{ infratak_install_dir }}/{{ item }}"
+  loop: [scripts/guarddog/tak-cluster-watch.sh, cluster_ops.py]
+  register: cluster_support
+  when: cluster_mode | bool
+
+- name: Refuse a cluster on an infra-TAK without cluster support
+  ansible.builtin.assert:
+    that: cluster_support.results | map(attribute='stat.exists') | min
+    fail_msg: >-
+      cluster_mode is on, but infra-TAK {{ infratak_version }} from {{ infratak_repo }} has no
+      cluster support ({{ cluster_support.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}
+      missing). Set infratak_repo, infratak_version and infratak_version_str in 90-site.yml to
+      a source that has it (configure.sh asks), and remove {{ infratak_install_dir }} on this host.
+    quiet: true
+  when: cluster_mode | bool
+
 # infra-TAK picks server_ip as: cloud metadata -> api.ipify.org / ifconfig.me -> the first
 # `hostname -I` address. start.sh does it at install, and selfheal_ip.py does it again on
 # EVERY console start (ExecStartPre and an in-app thread), overwriting the pin below with

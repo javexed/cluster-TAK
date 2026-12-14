@@ -16,7 +16,10 @@ postgres_shared_buffers_mb: "{{ [2560, (ansible_memtotal_mb * 0.25) | int] | min
 # Who may reach 5432. The TAK host, and nothing else: this server has no business
 # being reachable from the rest of the network.
 # On the TAK host itself, only the loopback.
-postgres_allowed_hosts: "{{ ['127.0.0.1'] if local_database | bool else (groups['tak_hosts'] | map('extract', hostvars, 'ansible_host') | list) + postgres_extra_allowed_hosts }}"
+postgres_allowed_hosts: "{{ ['127.0.0.1'] if local_database | bool else ((groups['tak_hosts'] | map('extract', hostvars, 'ansible_host') | list) + postgres_lb_hosts + postgres_extra_allowed_hosts) | unique }}"
+# The load balancers in front of a Patroni cluster offer its leader and its standbys
+# (roles/tak_lb): HAProxy passes TCP through and checks Patroni's API, so both arrive from them.
+postgres_lb_hosts: "{{ (groups['tak_lb'] | default([]) | map('extract', hostvars, 'ansible_host') | list) if pg_ha | default('none') == 'patroni' else [] }}"
 
 # Ubuntu ships 14 on 22.04 and 16 on 24.04; TAK Server 5.8 wants 18, so the PGDG
 # repository is not optional here.

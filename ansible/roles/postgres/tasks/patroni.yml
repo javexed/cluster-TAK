@@ -25,8 +25,8 @@
     port: "{{ patroni_restapi_port | string }}"
     proto: tcp
     src: "{{ item }}"
-  loop: "{{ postgres_extra_allowed_hosts
-            + (groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list) }}"
+  loop: "{{ (postgres_lb_hosts + postgres_extra_allowed_hosts
+            + (groups['management'] | default([]) | map('extract', hostvars, 'ansible_host') | list)) | unique }}"
 
 # etcd itself is set up by etcd.yml, from its own play in site.yml, on the database
 # members and the witness together. Patroni needs it whole before it starts.
@@ -297,13 +297,6 @@
 - name: vip-manager
   when: patroni_vip_manager | bool
   block:
-    # vip-manager2, not vip-manager: the older package (1.x) reads etcd through its v2
-    # API only, and cannot see the keys Patroni writes through v3. Same unit and settings.
-    - name: Install vip-manager
-      ansible.builtin.apt:
-        name: vip-manager2
-        state: present
-
     - name: vip-manager configuration
       ansible.builtin.copy:
         dest: /etc/default/vip-manager
@@ -318,6 +311,15 @@
           VIP_TYPE="etcd"
           VIP_ENDPOINT="{{ etcd_members | map('regex_replace', '^(.*)$', 'http://\1:' ~ etcd_client_port) | join(',') }}"
       register: vip_conf
+
+    # The settings first: installing the package starts the unit, which without them exits at
+    # once, five times, and systemd then refuses the start below as too quick.
+    # vip-manager2, not vip-manager: the older package (1.x) reads etcd through its v2
+    # API only, and cannot see the keys Patroni writes through v3. Same unit and settings.
+    - name: Install vip-manager
+      ansible.builtin.apt:
+        name: vip-manager2
+        state: present
 
     - name: vip-manager running
       ansible.builtin.systemd:

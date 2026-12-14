@@ -1,0 +1,95 @@
+---
+# TAK's plugin manager on the primary (tak_cluster_plugins). It joins Ignite at 127.0.0.1:47500
+# whatever TAKIgniteConfig.xml says, so a relay listens there for the primary's Ignite on the
+# overlay; the localcluster profile makes it a cluster plugin manager (NATS, the cluster's
+# subjects). Guard Dog starts and stops takserver-plugins (cluster.json, guarddog.yml).
+- name: Plugins on this member
+  ansible.builtin.set_fact:
+    tak_runs_plugins: "{{ tak_cluster_plugins | bool and inventory_hostname in groups['tak_primary'] }}"
+
+- name: Ignite relay for the plugin manager
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    owner: root
+    group: root
+    mode: '0644'
+    content: "{{ item.content }}"
+  loop:
+    - name: tak-plugins-ignite-relay.socket
+      content: |
+        [Unit]
+        Description=TAK plugin manager's Ignite discovery (127.0.0.1:47500) relay
+        [Socket]
+        ListenStream=127.0.0.1:47500
+        [Install]
+        WantedBy=sockets.target
+    - name: tak-plugins-ignite-relay.service
+      content: |
+        [Unit]
+        Description=TAK plugin manager's Ignite discovery relay to {{ tak_overlay_ip }}:47500
+        Requires=tak-plugins-ignite-relay.socket
+        After=tak-plugins-ignite-relay.socket
+        [Service]
+        ExecStart=/usr/lib/systemd/systemd-socket-proxyd {{ tak_overlay_ip }}:47500
+        DynamicUser=yes
+        PrivateTmp=yes
+        NoNewPrivileges=yes
+  loop_control:
+    label: "{{ item.name }}"
+  when: tak_runs_plugins | bool
+  register: plugins_relay
+
+- name: takserver-plugins drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/takserver-plugins.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: tak_runs_plugins | bool
+
+- name: Plugin manager in TAK's localcluster profile
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/takserver-plugins.service.d/cluster.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # takserver-plugins.sh sets JDK_JAVA_OPTIONS itself; the JVM reads this one as well.
+      [Service]
+      Environment=JAVA_TOOL_OPTIONS=-Dspring.profiles.active=localcluster
+  when: tak_runs_plugins | bool
+  register: plugins_profile
+
+- name: Ignite relay listening
+  ansible.builtin.systemd_service:
+    name: tak-plugins-ignite-relay.socket
+    state: "{{ 'restarted' if plugins_relay is changed else 'started' }}"
+    enabled: true
+    daemon_reload: "{{ plugins_relay is changed or plugins_profile is changed }}"
+  when: tak_runs_plugins | bool
+
+- name: No plugin manager units where plugins are off
+  when: not tak_runs_plugins | bool
+  block:
+    - name: Relay stopped
+      ansible.builtin.systemd_service:
+        name: tak-plugins-ignite-relay.socket
+        state: stopped
+        enabled: false
+      failed_when: false
+
+    - name: Relay and profile removed
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/tak-plugins-ignite-relay.socket
+        - /etc/systemd/system/tak-plugins-ignite-relay.service
+        - /etc/systemd/system/takserver-plugins.service.d/cluster.conf
+      register: plugins_removed
+
+    - name: systemd reloaded
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: plugins_removed is changed
