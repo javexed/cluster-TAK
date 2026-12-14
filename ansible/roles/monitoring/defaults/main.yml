@@ -9,8 +9,9 @@
 checkd_sha256: 25729e9e4ecfec80fd2b56a1e48ebcf415483e003a0d1cabf6cb1568353f81dc
 checkd_url: "https://github.com/javexed/checkd/releases/download/v{{ checkd_version }}/checkd-{{ checkd_version }}-linux-x86_64"
 
-# 0.2.0 or later: serving HTTPS itself ([tls] self_signed) came after 0.1.0.
-nuthatch_version: v0.2.0
+# 0.2.0 or later: serving HTTPS itself ([tls] self_signed) came after 0.1.0. 0.3.0 or later for
+# authentik_sso: signing in through the console's Caddy ([proxy_login]).
+nuthatch_version: v0.3.0
 nuthatch_repo: https://github.com/javexed/nuthatch.git
 nuthatch_dir: /opt/nuthatch
 # nuthatch needs Node 22.18 or later; Ubuntu ships older.
