@@ -29,4 +29,10 @@ jobs:
           unzip -q -o /tmp/tofu.zip tofu -d /usr/local/bin
           curl -fsSL -o /usr/local/bin/bicep "https://github.com/Azure/bicep/releases/download/${BICEP_VERSION}/bicep-linux-x64"
           chmod +x /usr/local/bin/bicep
+      # Tests that use infra-TAK's own modules (TAK Server's sign-in, tak-ca-tool) read them from a
+      # checkout: the the review forge mirror's main. Without one they skip.
+      - name: infra-TAK, for the tests that use its modules
+        run: git clone -q --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY_OWNER/infra-TAK.git" /tmp/infra-TAK
       - run: ci/check.sh
+        env:
+          TAK_CA_TOOL_INFRATAK: /tmp/infra-TAK
