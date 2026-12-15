@@ -44,6 +44,14 @@ nuthatch_proxy_secret_header: X-Nuthatch-Proxy-Auth
 # Releases without [proxy_login] (authentik_sso refuses them).
 nuthatch_without_proxy_login: [v0.1.0, v0.2.0]
 
+# The "TAK cluster" diagram: a shared dashboard drawn from the inventory, a box per VM in its
+# state (nuthatch_diagram.yml). Kept up to date with the inventory until someone puts a drawing
+# of their own in its panel.
+nuthatch_diagram: true
+nuthatch_diagram_title: TAK cluster
+# Releases without diagram panels.
+nuthatch_without_diagrams: [v0.1.0, v0.2.0, v0.3.0]
+
 # The VMs that run checkd-agent (monitoring_agent role): every one but this.
 # In inventory order, so the checks file stays the same from one run to the next.
 monitoring_agent_hosts: "{{ groups['all'] | reject('in', groups['management'] | default([])) | list }}"
