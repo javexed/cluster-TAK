@@ -18,6 +18,14 @@
   changed_when: true
   when: os_patch_kind == 'tak'
 
+- name: A Nuthatch downtime for it
+  ansible.builtin.include_tasks: nuthatch_downtime.yml
+  vars:
+    nuthatch_downtime: 'on'
+    nuthatch_downtime_minutes: 60
+    nuthatch_downtime_reason: OS patches
+  when: os_patch_kind != 'management'
+
 - name: Drain this member (/health 503; the load balancers take it out)
   ansible.builtin.command: /opt/tak-guarddog/tak-cluster-start.sh drain
   changed_when: true
@@ -153,3 +161,9 @@
   delay: 5
   changed_when: false
   when: os_patch_kind == 'lb'
+
+- name: Its Nuthatch downtime ends
+  ansible.builtin.include_tasks: nuthatch_downtime.yml
+  vars:
+    nuthatch_downtime: 'off'
+  when: os_patch_kind != 'management'

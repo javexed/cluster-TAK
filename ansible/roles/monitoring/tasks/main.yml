@@ -348,6 +348,22 @@
   when: not htpasswd_file.stat.exists
   notify: restart nuthatch
 
+# The operations' own login (nuthatch_service_user), with a password made here and kept here.
+# Added once; nuthatch reads its htpasswd again when it changes. To change the password: delete
+# the line and the password file, rerun.
+- name: The cluster operations' login
+  ansible.builtin.shell: |
+    set -o pipefail
+    grep -q '^{{ nuthatch_service_user }}:' /etc/nuthatch/htpasswd && exit 0
+    umask 077
+    [ -s {{ nuthatch_service_password_file }} ] || openssl rand -base64 30 | tr -d '\n/+=' > {{ nuthatch_service_password_file }}
+    printf '%s:%s\n' "{{ nuthatch_service_user }}" "$(openssl passwd -6 -stdin < {{ nuthatch_service_password_file }})" >> /etc/nuthatch/htpasswd
+    echo added
+  args:
+    executable: /bin/bash
+  register: nuthatch_service_login
+  changed_when: "'added' in nuthatch_service_login.stdout"
+
 - name: nuthatch service
   ansible.builtin.copy:
     dest: /etc/systemd/system/nuthatch.service

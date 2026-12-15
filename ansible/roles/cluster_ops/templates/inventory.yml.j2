@@ -43,3 +43,7 @@ all:
     pg_ha: {{ pg_ha | default('none') }}
     pg_db: {{ pg_db | default('cot') }}
     patroni_restapi_port: {{ patroni_restapi_port | default(8008) }}
+    # Nuthatch on this VM, for the downtime an operation sets on a VM it takes down
+    # (tasks/nuthatch_downtime.yml, with the operations' token).
+    cluster_ops_nuthatch_url: {{ cluster_ops_nuthatch_url }}
+    cluster_ops_nuthatch_ops_token: {{ cluster_ops_nuthatch_ops_token }}

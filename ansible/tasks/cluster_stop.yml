@@ -14,6 +14,13 @@
     removes: /opt/tak-guarddog/gd-quiet.sh
   changed_when: true
 
+- name: A Nuthatch downtime for it
+  ansible.builtin.include_tasks: nuthatch_downtime.yml
+  vars:
+    nuthatch_downtime: 'on'
+    nuthatch_downtime_minutes: 30
+    nuthatch_downtime_reason: cluster ordered restart
+
 - name: Stop this member's TAK components
   # No set -e: Guard Dog's functions end && lists with commands that may fail (pkill finding
   # nothing). The check after them is what decides.

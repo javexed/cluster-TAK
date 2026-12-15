@@ -135,6 +135,10 @@
     mode: '0755'
   loop: [/etc/infratak, /usr/local/libexec]
 
+- name: Nuthatch's tokens, for the console and the operations
+  ansible.builtin.include_tasks: nuthatch_tokens.yml
+  when: cluster_ops_nuthatch_api | bool
+
 - name: The list of operations
   ansible.builtin.include_tasks: ops_json.yml
 

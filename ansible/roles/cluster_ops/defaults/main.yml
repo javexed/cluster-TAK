@@ -203,6 +203,7 @@ cluster_ops_files:
   - tasks/cluster_start.yml
   - tasks/cluster_ignite_restart.yml
   - tasks/cluster_member_restart.yml
+  - tasks/nuthatch_downtime.yml
   - cluster-backup.yml
   - cluster-restore.yml
   - cluster-user.yml
@@ -239,11 +240,24 @@ cluster_ops_roles:
 # status URL from here, on this VM. With monitoring_behind_caddy the console's Caddy serves each at
 # its site (the "site" entry), limited to who could open it directly.
 cluster_ops_grafana_at: "{{ hostvars[groups['observability'][0]].ansible_host ~ ':' ~ grafana_port if observability_enabled | bool else '' }}"
+# Nuthatch's API for the console (read-only: its hosts and problems) and for the operations (they
+# set a downtime on a VM they take down, tasks/nuthatch_downtime.yml). Tokens of the monitoring
+# role's nuthatch_service_user, made on this VM (tasks/nuthatch_tokens.yml); without Nuthatch here
+# there are none and nothing changes.
+cluster_ops_nuthatch_api: "{{ cluster_monitoring | default(true) | bool }}"
+cluster_ops_nuthatch_url: >-
+  {{ ('http://127.0.0.1:' if monitoring_behind_caddy | default(false) | bool else 'https://127.0.0.1:')
+     ~ (nuthatch_port | default(7780)) }}
+cluster_ops_nuthatch_console_token: /etc/infratak/nuthatch-console.token
+cluster_ops_nuthatch_ops_token: /etc/infratak/nuthatch-ops.token
+
 cluster_ops_monitoring: >-
   {{ ([{'id': 'nuthatch', 'label': 'Nuthatch',
         'url': ('https://' ~ nuthatch_site ~ '/') if monitoring_behind_caddy | default(false) | bool
                else 'https://' ~ ansible_host ~ ':' ~ (nuthatch_port | default(7780)) ~ '/',
         'status': 'http://' ~ checkd_http ~ '/metrics',
+        'api': {'url': cluster_ops_nuthatch_url, 'token_file': cluster_ops_nuthatch_console_token}
+               if cluster_ops_nuthatch_console_token_there | default(false) | bool else none,
         'site': {'name': nuthatch_site, 'upstream': 'http://127.0.0.1:' ~ (nuthatch_port | default(7780)),
                  'allowed_from': nuthatch_allowed_from | default([])}
                 | combine({'authentik': {'secret_header': 'X-Nuthatch-Proxy-Auth'}}
