@@ -1,0 +1,95 @@
+---
+# A Nuthatch downtime for this VM while an operation takes it down, so the planned stop pages no
+# one: nuthatch_downtime: on (before) or off (after). Included beside Guard Dog's hold and release
+# (tasks/cluster_member_restart.yml, cluster_stop.yml, cluster_start.yml, os_patch_vm.yml).
+#
+# Through Nuthatch's API on the management VM, with the operations' token (roles/cluster_ops,
+# tasks/nuthatch_tokens.yml): only where this runs as the cluster-operation runner there. Run
+# from anywhere else, or without Nuthatch, it does nothing. Never fails the operation: a
+# downtime that could not be set is a warning. Nuthatch takes a command's arguments as text only. A downtime is fixed: if the operation stops half
+# way and never says off, it ends by itself after nuthatch_downtime_minutes.
+#   on:  the host and all its services, from now for nuthatch_downtime_minutes (default 30).
+#   off: deletes the downtimes this operation's login set on the host.
+- name: The operations' Nuthatch token (on the runner only)
+  ansible.builtin.stat:
+    path: "{{ cluster_ops_nuthatch_ops_token | default('/etc/infratak/nuthatch-ops.token') }}"
+  delegate_to: localhost
+  become: false
+  register: nh_dt_token
+
+- name: Nuthatch downtime {{ nuthatch_downtime }}
+  when: nh_dt_token.stat.exists and nh_dt_token.stat.readable
+  delegate_to: localhost
+  become: false
+  vars:
+    nh_dt_url: "{{ cluster_ops_nuthatch_url | default('http://127.0.0.1:7780') }}"
+    nh_dt_auth: "Bearer {{ lookup('ansible.builtin.file', nh_dt_token.stat.path) | trim }}"
+    nh_dt_backend: "{{ nuthatch_backend | default('checkd') }}"
+    nh_dt_comment: "infra-TAK cluster operation: {{ nuthatch_downtime_reason | default('planned stop') }}"
+  block:
+    - name: Set it (the host, then its services)
+      ansible.builtin.uri:
+        url: "{{ nh_dt_url }}/api/v1/command"
+        method: POST
+        validate_certs: false
+        headers: {Authorization: "{{ nh_dt_auth }}"}
+        body_format: json
+        body:
+          backend: "{{ nh_dt_backend }}"
+          command: "{{ item }}"
+          args: ["{{ inventory_hostname }}", "{{ now(utc=true).strftime('%s') | int }}",
+                 "{{ now(utc=true).strftime('%s') | int + (nuthatch_downtime_minutes | default(30) | int) * 60 }}",
+                 "1", "0", "0", "cluster-ops", "{{ nh_dt_comment }}"]
+      loop: [SCHEDULE_HOST_DOWNTIME, SCHEDULE_HOST_SVC_DOWNTIME]
+      no_log: true                 # the request carries the token
+      register: nh_dt_set
+      failed_when: false
+      when: nuthatch_downtime == 'on'
+
+    - name: The downtimes this login set on the host
+      ansible.builtin.uri:
+        url: "{{ nh_dt_url }}/api/v1/query"
+        method: POST
+        validate_certs: false
+        headers: {Authorization: "{{ nh_dt_auth }}"}
+        body_format: json
+        body:
+          table: downtimes
+          columns: [id, is_service, comment]
+          headers: ["Filter: host_name = {{ inventory_hostname }}", "Filter: author = cluster-ops"]
+          backends: ["{{ nh_dt_backend }}"]
+      no_log: true
+      register: nh_dt_listed
+      failed_when: false
+      when: nuthatch_downtime == 'off'
+
+    - name: Delete them
+      ansible.builtin.uri:
+        url: "{{ nh_dt_url }}/api/v1/command"
+        method: POST
+        validate_certs: false
+        headers: {Authorization: "{{ nh_dt_auth }}"}
+        body_format: json
+        body:
+          backend: "{{ nh_dt_backend }}"
+          command: "{{ 'DEL_SVC_DOWNTIME' if item.is_service | int else 'DEL_HOST_DOWNTIME' }}"
+          args: ["{{ item.id }}"]
+      loop: "{{ (nh_dt_listed.json.rows | default([])) if nuthatch_downtime == 'off' else [] }}"
+      loop_control:
+        label: "{{ item.id }}"
+      no_log: true
+      register: nh_dt_deleted
+      failed_when: false
+      when: item.comment is match('infra-TAK cluster operation')
+
+    - name: Say so when Nuthatch did not take it
+      ansible.builtin.debug:
+        msg: >-
+          Warning: Nuthatch did not take the downtime {{ nuthatch_downtime }} for {{ inventory_hostname }}
+          ({{ (nh_dt_set.results | default([]) + [nh_dt_listed] + nh_dt_deleted.results | default([]))
+              | selectattr('status', 'defined') | rejectattr('status', 'eq', 200)
+              | map(attribute='json') | map('default', {}) | map(attribute='error', default='no answer')
+              | list | join('; ') }}); the operation goes on.
+      when: >-
+        (nh_dt_set.results | default([]) + [nh_dt_listed] + nh_dt_deleted.results | default([]))
+        | selectattr('status', 'defined') | rejectattr('status', 'eq', 200) | list | length > 0

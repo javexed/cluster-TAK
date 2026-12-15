@@ -1,5 +1,14 @@
 ---
 # /etc/infratak/cluster-ops.json (main.yml; cluster-sso.yml too, for a monitoring site's sign-in).
+- name: Has the console a Nuthatch token (tasks/nuthatch_tokens.yml)
+  ansible.builtin.stat:
+    path: "{{ cluster_ops_nuthatch_console_token }}"
+  register: cluster_ops_nuthatch_console_token_file
+
+- name: The console's Nuthatch token, for the list
+  ansible.builtin.set_fact:
+    cluster_ops_nuthatch_console_token_there: "{{ cluster_ops_nuthatch_api | bool and cluster_ops_nuthatch_console_token_file.stat.exists }}"
+
 - name: The list of operations (root-owned; the console reads it)
   ansible.builtin.template:
     src: cluster-ops.json.j2

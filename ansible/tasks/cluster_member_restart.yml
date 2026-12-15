@@ -8,6 +8,13 @@
   ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh on 20 {{ cluster_restart_reason | default('member restart') }}
   changed_when: true
 
+- name: A Nuthatch downtime for it
+  ansible.builtin.include_tasks: nuthatch_downtime.yml
+  vars:
+    nuthatch_downtime: 'on'
+    nuthatch_downtime_minutes: 30
+    nuthatch_downtime_reason: "{{ cluster_restart_reason | default('member restart') }}"
+
 - name: Drain this member (/health 503; the load balancers take it out)
   ansible.builtin.command: /opt/tak-guarddog/tak-cluster-start.sh drain
   changed_when: true
@@ -43,6 +50,11 @@
 - name: Release Guard Dog's alerts
   ansible.builtin.command: /opt/tak-guarddog/gd-quiet.sh off
   changed_when: true
+
+- name: Its Nuthatch downtime ends
+  ansible.builtin.include_tasks: nuthatch_downtime.yml
+  vars:
+    nuthatch_downtime: 'off'
 
 - name: Every member serves before the next one goes
   ansible.builtin.uri:

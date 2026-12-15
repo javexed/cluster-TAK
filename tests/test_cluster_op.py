@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -194,6 +195,20 @@ class RoleDefaults(unittest.TestCase):
         for f in files:
             with self.subTest(file=f):
                 self.assertTrue(os.path.isfile(os.path.join(ANSIBLE, f)))
+
+    def test_every_included_task_file_is_copied_too(self):
+        # The runner runs a copy of the listed files only: an include of a file not in the
+        # list fails the operation on the runner, though it works from a checkout.
+        files = self.defaults['cluster_ops_files']
+        include = re.compile(r'(?:include_tasks|import_tasks):\s*([A-Za-z0-9_./-]+\.ya?ml)\s*$', re.M)
+        for f in files:
+            with open(os.path.join(ANSIBLE, f), encoding='utf-8') as fh:
+                text = fh.read()
+            for name in include.findall(text):
+                beside = os.path.normpath(os.path.join(os.path.dirname(f), name))
+                found = beside if os.path.isfile(os.path.join(ANSIBLE, beside)) else os.path.normpath(name)
+                with self.subTest(file=f, includes=name):
+                    self.assertIn(found, files)
 
     def test_the_runner_takes_every_operation(self):
         with tempfile.TemporaryDirectory() as d:

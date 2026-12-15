@@ -18,6 +18,12 @@ nuthatch_dir: /opt/nuthatch
 nodejs_major: 22
 nuthatch_port: 7780
 nuthatch_admin_user: admin
+# A login of its own for the cluster's operations and the infra-TAK console (cluster_ops role):
+# it sees every host and service and may acknowledge and set downtimes, nothing more (no config).
+# Its password is made on the VM, root's only (nuthatch_service_password_file); the cluster_ops
+# role signs in with it to make the console's read-only token and the operations' token.
+nuthatch_service_user: cluster-ops
+nuthatch_service_password_file: /etc/nuthatch/cluster-ops.password
 # Who may open nuthatch. Empty: anyone who can reach the management VM.
 nuthatch_allowed_from: []
 # On the management VM with monitoring_behind_caddy (group_vars): nuthatch listens on this machine

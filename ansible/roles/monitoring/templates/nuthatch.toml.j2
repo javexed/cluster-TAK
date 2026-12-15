@@ -24,7 +24,8 @@ secret_file = "{{ nuthatch_proxy_secret_file }}"
 {% endif %}
 [roles]
 {% for r in ['all_hosts', 'all_services', 'all_host_commands', 'all_service_commands', 'system_commands', 'system_information', 'configuration_information', 'config_edit'] %}
-authorized_for_{{ r }} = ["{{ '*' if nuthatch_proxy_login | bool else nuthatch_admin_user }}"]
+{% set who = ['*'] if nuthatch_proxy_login | bool else [nuthatch_admin_user] + ([nuthatch_service_user] if r in ['all_hosts', 'all_services', 'all_host_commands', 'all_service_commands'] else []) %}
+authorized_for_{{ r }} = {{ who | to_json }}
 {% endfor %}
 
 [[backend]]

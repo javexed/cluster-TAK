@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Make, or keep, a Nuthatch API token in a file: nuthatch-token <url> <user> <password-file>
+<token-name> <out-file> <owner:group:mode> [--read-only]
+
+The token stays when the file has one Nuthatch still takes. Otherwise this signs in as <user>
+(its password from <password-file>), deletes that user's tokens of the same name, makes a new one
+(read-only with --read-only) and writes it to <out-file> with that owner, group and octal mode
+(root:takwerx:0640 for the console's, takops:takops:0400 for the operations').
+Prints "kept" or "made". Standard library only; the token and the password are never printed.
+"""
+import grp
+import pwd
+import http.cookies
+import json
+import os
+import ssl
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE        # nuthatch's own self-signed certificate, on this host
+
+
+def call(url, method, path, body=None, headers=None):
+    req = urllib.request.Request(url + path, method=method, headers=dict(headers or {}),
+                                 data=None if body is None else json.dumps(body).encode())
+    if body is not None:
+        req.add_header('Content-Type', 'application/json')
+    with urllib.request.urlopen(req, timeout=20, context=CTX) as r:
+        return json.loads(r.read() or b'{}'), r.headers
+
+
+def works(url, token):
+    try:
+        call(url, 'GET', '/api/v1/session', headers={'Authorization': f'Bearer {token}'})
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return False
+        raise
+
+
+def main(url, user, password_file, name, out, perms, *flags):
+    url = url.rstrip('/')
+    read_only = '--read-only' in flags
+    if os.path.isfile(out):
+        with open(out, encoding='utf-8') as f:
+            old = f.read().strip()
+        if old and works(url, old):
+            owner, group, mode = perms.split(':')
+            os.chown(out, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid)
+            os.chmod(out, int(mode, 8))
+            print('kept')
+            return
+    with open(password_file, encoding='utf-8') as f:
+        password = f.read().strip()
+    answer, headers = call(url, 'POST', '/api/v1/login', {'user': user, 'password': password})
+    jar = http.cookies.SimpleCookie()
+    for value in headers.get_all('Set-Cookie') or []:
+        jar.load(value)
+    session = {'Cookie': '; '.join(f'{k}={m.value}' for k, m in jar.items()),
+               'x-nuthatch-csrf': str(answer.get('csrf', ''))}
+    listed, _ = call(url, 'GET', '/api/v1/tokens', headers=session)
+    for t in listed if isinstance(listed, list) else []:
+        if isinstance(t, dict) and t.get('name') == name:
+            call(url, 'DELETE', f'/api/v1/tokens/{int(t["id"])}', headers=session)
+    made, _ = call(url, 'POST', '/api/v1/tokens', {'name': name, 'read_only': read_only}, headers=session)
+    try:
+        call(url, 'POST', '/api/v1/logout', {}, headers=session)
+    except urllib.error.URLError:
+        pass
+    token = str(made['token'])
+    owner, group, mode = perms.split(':')
+    uid, gid, mode = pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid, int(mode, 8)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out), prefix='.nuthatch-token-')
+    try:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(token + '\n')
+        os.replace(tmp, out)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    print('made')
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 7:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])
