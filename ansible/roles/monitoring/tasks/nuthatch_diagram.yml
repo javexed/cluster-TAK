@@ -1,0 +1,34 @@
+---
+# The "TAK cluster" diagram (templates/tak-cluster.drawio.j2): drawn from the inventory and put on
+# a shared dashboard of the operations' login, which nuthatch-diagram makes, or changes when the
+# inventory does. A drawing put in its place by hand stays. The console shows it too, through its
+# read-only token.
+- name: The TAK cluster drawing
+  ansible.builtin.template:
+    src: tak-cluster.drawio.j2
+    dest: /etc/nuthatch/tak-cluster.drawio
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: The dashboard maker
+  ansible.builtin.copy:
+    src: nuthatch-diagram
+    dest: /usr/local/libexec/nuthatch-diagram
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: The TAK cluster dashboard
+  ansible.builtin.command: >-
+    /usr/local/libexec/nuthatch-diagram
+    {{ 'http' if nuthatch_behind_caddy | bool else 'https' }}://127.0.0.1:{{ nuthatch_port }}
+    {{ nuthatch_service_user }} {{ nuthatch_service_password_file }}
+    {{ nuthatch_diagram_title | quote }} /etc/nuthatch/tak-cluster.drawio
+  register: nuthatch_diagram_made
+  changed_when: nuthatch_diagram_made.stdout in ['made', 'changed']
+
+- name: When the TAK cluster dashboard was left alone
+  ansible.builtin.debug:
+    msg: "{{ nuthatch_diagram_title }}: {{ nuthatch_diagram_made.stdout }}"
+  when: nuthatch_diagram_made.stdout.startswith('kept:')

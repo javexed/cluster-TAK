@@ -208,6 +208,16 @@ certificates do not expire, and the CA key is deleted once they are made.
 | load balancer (`tak_lb`), its agent | haproxy, keepalived | the unit is not active |
 | witness, from outside | `tak-address` (`tak_lb_vip`): CoT, API, enrolment ports | not answering |
 
+**The TAK cluster diagram.** Nuthatch also gets a shared dashboard, *TAK cluster*: a diagram
+drawn from the inventory (`roles/monitoring/templates/tak-cluster.drawio.j2`), a row per part
+(clients and the floating address, load balancers, TAK Server, database, operations) and a box
+per VM, outlined in its state, marked with how many of its services are not OK; the TAK members
+show their memory use, the lines from the load balancers each member's CoT port. A click opens
+the host on Nuthatch. The infra-TAK console's Nuthatch page shows the same diagram, through its
+read-only token. A rerun redraws it when the inventory changes; a drawing put in its place by
+hand (another file, in draw.io) stays. Needs a Nuthatch with diagram panels (0.4.0 or later);
+`nuthatch_diagram: false` leaves it out.
+
 The cluster checks need `cluster_mode: true` and infra-TAK's Guard Dog cluster watch on the
 members. Every host is pinged from the witness: the role puts checkd's group inside
 `net.ipv4.ping_group_range` (some images allow no group, and every host then shows DOWN).

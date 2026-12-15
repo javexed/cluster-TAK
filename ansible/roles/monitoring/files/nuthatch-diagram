@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Put a draw.io drawing on a shared nuthatch dashboard, or keep it there: nuthatch-diagram <url>
+<user> <password-file> <title> <drawing-file>
+
+Signs in as <user> (its password from <password-file>) and looks for that user's dashboard called
+<title>. None: makes one, shared, with a diagram panel showing the drawing. One: puts the drawing
+in its diagram panel when it differs, and leaves the rest of the dashboard as it is. A panel whose
+drawing someone replaced with their own (another file) is left alone, as is a dashboard with no
+diagram panel left. Prints "made", "changed", "kept" or "kept: <why>". Standard library only;
+the password is never printed.
+"""
+import http.cookies
+import json
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE        # nuthatch's own self-signed certificate, on this host
+
+
+def call(url, method, path, body=None, headers=None):
+    req = urllib.request.Request(url + path, method=method, headers=dict(headers or {}),
+                                 data=None if body is None else json.dumps(body).encode())
+    if body is not None:
+        req.add_header('Content-Type', 'application/json')
+    with urllib.request.urlopen(req, timeout=30, context=CTX) as r:
+        return json.loads(r.read() or b'{}'), r.headers
+
+
+def main(url, user, password_file, title, drawing_file):
+    url = url.rstrip('/')
+    name = os.path.basename(drawing_file)
+    with open(drawing_file, encoding='utf-8') as f:
+        drawing = f.read()
+    with open(password_file, encoding='utf-8') as f:
+        password = f.read().strip()
+    answer, headers = call(url, 'POST', '/api/v1/login', {'user': user, 'password': password})
+    jar = http.cookies.SimpleCookie()
+    for value in headers.get_all('Set-Cookie') or []:
+        jar.load(value)
+    session = {'Cookie': '; '.join(f'{k}={m.value}' for k, m in jar.items()),
+               'x-nuthatch-csrf': str(answer.get('csrf', ''))}
+    try:
+        listed, _ = call(url, 'GET', '/api/v1/dashboards', headers=session)
+        mine = [d for d in listed if isinstance(d, dict) and d.get('title') == title and d.get('owner') == user]
+        if not mine:
+            panel = {'type': 'diagram', 'title': title, 'drawing': drawing, 'name': name,
+                     'layout': {'x': 0, 'y': 0, 'w': 12, 'h': 10}}
+            call(url, 'POST', '/api/v1/dashboards',
+                 {'title': title, 'shared': True, 'range': '24h', 'widgets': [panel]}, headers=session)
+            return 'made'
+        board = mine[0]
+        panels = [w for w in board.get('widgets', []) if w.get('type') == 'diagram']
+        if not panels:
+            return 'kept: the dashboard has no diagram panel'
+        ours = [w for w in panels if w.get('name') == name]
+        if not ours:
+            return 'kept: its drawing was replaced by hand'
+        if all(w.get('drawing') == drawing for w in ours):
+            return 'kept'
+        for w in ours:
+            w['drawing'] = drawing
+        body = {k: board[k] for k in ('title', 'shared', 'range', 'subjects', 'widgets') if k in board}
+        call(url, 'PUT', f'/api/v1/dashboards/{int(board["id"])}', body, headers=session)
+        return 'changed'
+    finally:
+        try:
+            call(url, 'POST', '/api/v1/logout', {}, headers=session)
+        except urllib.error.URLError:
+            pass
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 6:
+        sys.exit(__doc__)
+    try:
+        print(main(*sys.argv[1:]))
+    except urllib.error.HTTPError as e:
+        sys.exit(f'nuthatch answered {e.code}: {e.read()[:300].decode("utf-8", "replace")}')
