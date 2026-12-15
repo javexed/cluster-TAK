@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover
 
 def render(groups, hostvars, agents=None):
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(os.path.join(ROLE, 'templates')),
-                             extensions=['jinja2.ext.do'])
+                             extensions=['jinja2.ext.do'], undefined=jinja2.StrictUndefined)
     env.filters['regex_replace'] = lambda s, pat, rep: re.sub(pat, rep, s)
     everyone = sorted({h for hs in groups.values() for h in hs})
     agents = agents if agents is not None else [h for h in everyone if h not in groups.get('management', [])]
@@ -60,6 +60,10 @@ class Drawing(unittest.TestCase):
         self.assertTrue(any(x.startswith('tak-address;') for x in b))
         self.assertIn('192.0.2.99', text)
         self.assertEqual(len(re.findall(r'id="lane-', text)), 5)
+        # The floating addresses are frames around what they float over, lines from them.
+        self.assertIn('id="vip"', text)
+        self.assertIn('source="vip" target="h-t2"', text)
+        self.assertIn('target="dbaddr"', text)
 
     def test_single_server(self):
         groups = {'management': ['mgmt'], 'tak_hosts': ['tak-1'], 'tak_primary': ['tak-1']}
@@ -169,6 +173,18 @@ class Installer(unittest.TestCase):
         self.assertEqual(FakeNuthatch.boards[0]['widgets'][0]['drawing'], '<mxfile>ours</mxfile>')
         FakeNuthatch.boards[0]['widgets'] = []
         self.assertEqual(self.run_it(), 'kept: the dashboard has no diagram panel')
+
+    def test_a_drawing_changed_by_hand_under_the_same_name_stays(self):
+        state = os.path.join(self.dir.name, 'state')
+        run = lambda: nd.main(self.url, 'ops', self.pw, 'TAK cluster', self.drawing, state)
+        self.assertEqual(run(), 'made')
+        self.draw('<mxfile>2</mxfile>')
+        self.assertEqual(run(), 'changed')
+        # Edited in draw.io, put back as tak-cluster.drawio.
+        FakeNuthatch.boards[0]['widgets'][0]['drawing'] = '<mxfile>mine</mxfile>'
+        self.draw('<mxfile>3</mxfile>')
+        self.assertEqual(run(), 'kept: its drawing was changed by hand')
+        self.assertEqual(FakeNuthatch.boards[0]['widgets'][0]['drawing'], '<mxfile>mine</mxfile>')
 
     def test_someone_elses_dashboard_of_that_title_is_not_touched(self):
         FakeNuthatch.boards.append({'id': 1, 'owner': 'alice', 'title': 'TAK cluster', 'shared': True, 'widgets': []})

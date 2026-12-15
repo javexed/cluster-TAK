@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Put a draw.io drawing on a shared nuthatch dashboard, or keep it there: nuthatch-diagram <url>
-<user> <password-file> <title> <drawing-file>
+<user> <password-file> <title> <drawing-file> [<state-file>]
 
 Signs in as <user> (its password from <password-file>) and looks for that user's dashboard called
 <title>. None: makes one, shared, with a diagram panel showing the drawing. One: puts the drawing
-in its diagram panel when it differs, and leaves the rest of the dashboard as it is. A panel whose
-drawing someone replaced with their own (another file) is left alone, as is a dashboard with no
-diagram panel left. Prints "made", "changed", "kept" or "kept: <why>". Standard library only;
-the password is never printed.
+in its diagram panel when it differs, and leaves the rest of the dashboard as it is.
+
+A drawing someone changed is theirs, and left alone: one put in its place (another file name), or
+the drawing itself changed in draw.io and put back under the same name. <state-file> holds the
+SHA-256 of the drawing this put there last, to tell. Prints "made", "changed", "kept" or
+"kept: <why>". Standard library only; the password is never printed.
 """
+import hashlib
 import http.cookies
 import json
 import os
@@ -31,7 +34,24 @@ def call(url, method, path, body=None, headers=None):
         return json.loads(r.read() or b'{}'), r.headers
 
 
-def main(url, user, password_file, title, drawing_file):
+def sha(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def remember(state_file, text):
+    if not state_file:
+        return
+    tmp = state_file + '.new'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(sha(text) + '\n')
+    os.replace(tmp, state_file)
+
+
+def main(url, user, password_file, title, drawing_file, state_file=''):
+    last = ''
+    if state_file and os.path.isfile(state_file):
+        with open(state_file, encoding='utf-8') as f:
+            last = f.read().strip()
     url = url.rstrip('/')
     name = os.path.basename(drawing_file)
     with open(drawing_file, encoding='utf-8') as f:
@@ -52,6 +72,7 @@ def main(url, user, password_file, title, drawing_file):
                      'layout': {'x': 0, 'y': 0, 'w': 12, 'h': 10}}
             call(url, 'POST', '/api/v1/dashboards',
                  {'title': title, 'shared': True, 'range': '24h', 'widgets': [panel]}, headers=session)
+            remember(state_file, drawing)
             return 'made'
         board = mine[0]
         panels = [w for w in board.get('widgets', []) if w.get('type') == 'diagram']
@@ -61,11 +82,15 @@ def main(url, user, password_file, title, drawing_file):
         if not ours:
             return 'kept: its drawing was replaced by hand'
         if all(w.get('drawing') == drawing for w in ours):
+            remember(state_file, drawing)
             return 'kept'
+        if last and any(sha(w.get('drawing') or '') != last for w in ours):
+            return 'kept: its drawing was changed by hand'
         for w in ours:
             w['drawing'] = drawing
         body = {k: board[k] for k in ('title', 'shared', 'range', 'subjects', 'widgets') if k in board}
         call(url, 'PUT', f'/api/v1/dashboards/{int(board["id"])}', body, headers=session)
+        remember(state_file, drawing)
         return 'changed'
     finally:
         try:
@@ -75,7 +100,7 @@ def main(url, user, password_file, title, drawing_file):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 6:
+    if len(sys.argv) not in (6, 7):
         sys.exit(__doc__)
     try:
         print(main(*sys.argv[1:]))
