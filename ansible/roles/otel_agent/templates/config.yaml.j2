@@ -1,8 +1,18 @@
 # Managed by infra-TAK-deploy (roles/otel_agent). This VM's telemetry to the observability VM.
 {% set units = otel_units[otel_role] | default([]) %}
-{% set metrics_in = ['host_metrics'] + (['postgresql'] if otel_role == 'database' else []) %}
+{% set haproxy = otel_role == 'loadbalancer' and tak_lb_stats | default(true) | bool %}
+{% set metrics_in = ['host_metrics'] + (['postgresql'] if otel_role == 'database' else []) + (['haproxy'] if haproxy else []) %}
+{% set java = otel_role == 'tak' and otel_java_agent | default(false) | bool %}
 {% set logs_in = ['journald/problems'] + (['journald/services'] if units else []) + (['filelog/tak'] if otel_role == 'tak' else []) %}
 receivers:
+{% if java %}
+  # TAK's JVMs (the OpenTelemetry Java agent, roles/otel_java): metrics and traces, from this
+  # VM only.
+  otlp:
+    protocols:
+      grpc: {endpoint: 127.0.0.1:4317}
+      http: {endpoint: 127.0.0.1:4318}
+{% endif %}
   host_metrics:
     collection_interval: {{ otel_interval }}
     scrapers:
@@ -69,6 +79,17 @@ receivers:
     tls:
       insecure_skip_verify: true
 {% endif %}
+{% if haproxy %}
+  # HAProxy's statistics (its stats page, roles/tak_lb tak_lb_stats): sessions, connection
+  # rates, errors and each member's state per frontend and backend.
+  haproxy:
+    endpoint: http://{{ ansible_host }}:8404/;csv
+    collection_interval: {{ otel_interval }}
+    metrics:
+      # Members in rotation per backend, and their failed health checks.
+      haproxy.active: {enabled: true}
+      haproxy.failed_checks: {enabled: true}
+{% endif %}
 
 processors:
   memory_limiter:
@@ -79,6 +100,16 @@ processors:
       - {key: host.name, value: "{{ inventory_hostname }}", action: upsert}
       - {key: service.name, value: "{{ otel_role }}", action: upsert}
       - {key: deployment.environment, value: "{{ name_prefix | default('tak') }}", action: upsert}
+{% if java %}
+  # The agent names each JVM itself (tak-messaging, tak-api, ...): keep that service.name.
+  resource/java:
+    attributes:
+      - {key: host.name, value: "{{ inventory_hostname }}", action: upsert}
+      - {key: deployment.environment, value: "{{ name_prefix | default('tak') }}", action: upsert}
+      # The whole java command line on every series: long, and nothing to query by.
+      - {key: process.command_args, action: delete}
+      - {key: process.command_line, action: delete}
+{% endif %}
   batch: {}
 
 exporters:
@@ -102,3 +133,13 @@ service:
       receivers: {{ logs_in | to_json }}
       processors: [memory_limiter, resource, batch]
       exporters: [otlp_grpc]
+{% if java %}
+    metrics/java:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/java, batch]
+      exporters: [otlp_grpc]
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource/java, batch]
+      exporters: [otlp_grpc]
+{% endif %}

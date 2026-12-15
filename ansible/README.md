@@ -55,6 +55,7 @@ ansible/
     monitoring_agent/         cluster only, every other VM: checkd-agent, its plugins (updates, reboot waiting)
     observability/            cluster only, the observability VM: Grafana, VictoriaMetrics, VictoriaLogs, Tempo, the OTLP gateway
     otel_agent/               cluster only, every VM: the OpenTelemetry Collector, sending to the observability VM
+    otel_java/                cluster only, TAK members: the OpenTelemetry Java agent in TAK's JVMs (otel_java_agent)
   files/                      staged binaries - see files/README.md
 ```
 
@@ -246,6 +247,30 @@ ansible-playbook cluster-sso.yml
   names, and with `internal` they trust the console's CA.
 - **Turning it off**: `authentik_sso: false`, then `cluster-sso.yml` again. It takes out the
   applications, the drop-in, the `<oauth>` blocks and the Caddy check.
+
+## OpenTelemetry Java agent (TAK's JVMs)
+
+Off by default; `configure.sh` asks when there is an observability VM. `otel_java_agent: true`
+in `90-site.yml`, then `ansible-playbook site.yml --tags monitoring` (or `--tags otel_java`
+once the collectors have it).
+
+- **What it adds in Grafana**: the **TAK JVMs** dashboard (each component's heap, garbage
+  collection, CPU, threads, HTTP requests and database pool), and on **Services** each
+  component as `tak-<component>`: requests, errors, latency, operations, database calls, the
+  service graph and its traces (Explore, Tempo; or Drilldown, Traces). CoT streaming on 8089 is
+  not HTTP, so it is not traced per message: it shows in the JVM metrics.
+- **How**: `JAVA_TOOL_OPTIONS` in a systemd drop-in per component unit
+  (`takserver-<component>.service.d/otel.conf`), so TAK's own scripts stay untouched. The agent
+  sends to the collector on the same VM (127.0.0.1:4318), which sends on with the rest.
+  `otel_java_trace_ratio` (0.1) is the share of new traces kept. TAK's log files already go
+  through the collector, so the agent sends no logs.
+- **Turning it on or off restarts the members one at a time** (`tasks/cluster_member_restart.yml`:
+  drained, stopped, started, healthy), while the others serve.
+- **The agent jar** (pinned version and sha256 in `roles/otel_java/defaults`) is fetched once to
+  `files/` on the controller; without internet there, put it there by hand.
+- **What it costs** (lab, 3 members, 150 clients streaming for 45 minutes): about 12 % more
+  TAK CPU (0.62 to 0.69 cores over the three members), p95 delivery latency 13.8 to 16.1 ms,
+  and some 100 to 150 MB more memory per JVM. No connection or message lost either way.
 
 ## Application Insights
 

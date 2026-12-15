@@ -1,0 +1,15 @@
+---
+# The OpenTelemetry Java agent in TAK's JVMs on a cluster member (otel_java_agent, group_vars).
+# Pinned: the release's opentelemetry-javaagent.jar and its sha256 (the release's digest):
+# https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases
+otel_java_version: 2.34.0
+otel_java_sha256: da44154cea128257779c8a782b9651fd7c0c6aa177cd3810f9a867ac8509555d
+otel_java_url: "https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v{{ otel_java_version }}/opentelemetry-javaagent.jar"
+# Fetched once to the controller (files/, as the App Insights agent is), then copied to the
+# members: they need no internet. Without internet on the controller, put the jar there by hand.
+otel_java_staged: "{{ playbook_dir }}/files/opentelemetry-javaagent-{{ otel_java_version }}.jar"
+otel_java_dir: /opt/otel-java
+# The components the agent goes into (those a member runs: /etc/takguard/cluster.json).
+otel_java_components: [config, messaging, api, retention, plugins]
+# Every metric each 30 s. Traces: parent-based, a share otel_java_trace_ratio of new ones.
+otel_java_metric_interval_ms: 30000
