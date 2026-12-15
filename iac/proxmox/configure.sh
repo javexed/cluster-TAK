@@ -306,11 +306,17 @@ if [[ "$CLUSTER" == yes ]]; then
   ask_yn OBSERVABILITY "Observability (Grafana) on its own VM?" "${OBSERVABILITY:-yes}"
   if [[ "$OBSERVABILITY" == yes ]]; then
     ask_vm OBSERVABILITY "the observability VM"
+    note ""
+    note "The OpenTelemetry Java agent in TAK's JVMs adds each component's heap, garbage"
+    note "collection, threads and database pool, and traces of its web requests and database"
+    note "calls, to Grafana. It costs some CPU and memory on the members; turning it on or off"
+    note "later restarts them one at a time (otel_java_agent in 90-site.yml, then site.yml)."
+    ask_yn OTEL_JAVA "OpenTelemetry Java agent in TAK?" "${OTEL_JAVA:-no}"
   else
-    OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
+    OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""; OTEL_JAVA=no
   fi
 else
-  MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""
+  MGMT_IP=""; MGMT_VMID=""; MGMT_NODE=""; OBSERVABILITY=no; OBSERVABILITY_IP=""; OBSERVABILITY_VMID=""; OBSERVABILITY_NODE=""; OTEL_JAVA=no
   SERVER_CERT_SIGNER=""; TAK_PLUGINS=no; USER_STORE='file'; AUTHENTIK_SSO=no
   WEB_CERT_MODE=""; WEB_DOMAIN=""; WEB_CERT_FILE=""; WEB_KEY_FILE=""; LAB_DNS=""
 fi
@@ -408,6 +414,7 @@ OBSERVABILITY='$OBSERVABILITY'
 OBSERVABILITY_IP='$OBSERVABILITY_IP'
 OBSERVABILITY_VMID='$OBSERVABILITY_VMID'
 OBSERVABILITY_NODE='$OBSERVABILITY_NODE'
+OTEL_JAVA='${OTEL_JAVA:-no}'
 TAK_NAME='$TAK_NAME'
 CLUSTER='$CLUSTER'
 TAK_COUNT='$TAK_COUNT'
@@ -573,6 +580,7 @@ if [[ -n "${WEB_CERT_MODE:-}" ]]; then
   set_site_var lab_dns "$([[ "${LAB_DNS:-}" == yes ]] && echo true || echo false)"
 fi
 if [[ "${AUTHENTIK_SSO:-no}" == yes ]]; then set_site_var authentik_sso true; else unset_site_var authentik_sso; fi
+if [[ "${OTEL_JAVA:-no}" == yes ]]; then set_site_var otel_java_agent true; else unset_site_var otel_java_agent; fi
 set_site_var pg_ha "$PG_HA"
 if [[ "$PG_HA" == patroni ]]; then
   set_site_var patroni_vip_manager true

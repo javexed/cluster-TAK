@@ -1,0 +1,131 @@
+---
+# The OpenTelemetry Java agent in this member's TAK JVMs (otel_java_agent), or out of them again.
+#
+# Attached as the App Insights agent is (roles/appinsights): JAVA_TOOL_OPTIONS in a systemd
+# drop-in per component unit (takserver-<component>.service.d/otel.conf), never by editing TAK's
+# scripts, so a TAK upgrade keeps it. The agent sends to the collector on this VM (127.0.0.1:4318,
+# roles/otel_agent), which sends to the observability VM: JVM metrics, and a share of traces.
+# A change restarts this member alone (tasks/cluster_member_restart.yml: drained, stopped,
+# started, healthy again); site.yml runs this play one member at a time.
+#
+# otel.conf sorts after the other drop-ins (cluster.conf, heap.conf): systemd applies them in
+# name order and the last JAVA_TOOL_OPTIONS wins, so the plugin manager's localcluster profile
+# (roles/tak_cluster plugins.yml) is repeated here.
+- name: This member's components
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cluster_member_check.yml"
+
+- name: The components the agent goes into
+  ansible.builtin.set_fact:
+    otel_java_units: "{{ cluster_member.components | select('in', otel_java_components) | list }}"
+
+- name: The agent on this member
+  when: otel_java_agent | bool
+  block:
+    - name: The agent jar on the controller (once; put it there by hand without internet)
+      ansible.builtin.get_url:
+        url: "{{ otel_java_url }}"
+        dest: "{{ otel_java_staged }}"
+        checksum: "sha256:{{ otel_java_sha256 }}"
+        mode: '0644'
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: The agent's directory
+      ansible.builtin.file:
+        path: "{{ otel_java_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: The agent jar
+      ansible.builtin.copy:
+        src: "{{ otel_java_staged }}"
+        dest: "{{ otel_java_dir }}/opentelemetry-javaagent-{{ otel_java_version }}.jar"
+        owner: root
+        group: root
+        mode: '0644'
+      register: otel_java_jar
+
+    - name: Its settings
+      ansible.builtin.template:
+        src: otel.properties.j2
+        dest: "{{ otel_java_dir }}/otel.properties"
+        owner: root
+        group: root
+        mode: '0644'
+      register: otel_java_props
+
+    - name: A drop-in folder per component unit
+      ansible.builtin.file:
+        path: /etc/systemd/system/takserver-{{ item }}.service.d
+        state: directory
+        mode: '0755'
+      loop: "{{ otel_java_units }}"
+
+    - name: The agent in each component's JVM
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/takserver-{{ item }}.service.d/otel.conf
+        mode: '0644'
+        content: |
+          # Managed by infra-TAK-deploy (roles/otel_java): the OpenTelemetry Java agent.
+          [Service]
+          Environment=OTEL_SERVICE_NAME=tak-{{ item }}
+          Environment="JAVA_TOOL_OPTIONS={{ '-Dspring.profiles.active=localcluster ' if item == 'plugins' and tak_cluster_plugins | default(false) | bool else '' }}-javaagent:{{ otel_java_dir }}/opentelemetry-javaagent-{{ otel_java_version }}.jar -Dotel.javaagent.configuration-file={{ otel_java_dir }}/otel.properties"
+      loop: "{{ otel_java_units }}"
+      register: otel_java_dropins
+
+- name: No agent on this member
+  ansible.builtin.file:
+    path: /etc/systemd/system/takserver-{{ item }}.service.d/otel.conf
+    state: absent
+  loop: "{{ otel_java_components }}"
+  register: otel_java_removed
+  when: not otel_java_agent | bool
+
+- name: A restart is needed
+  ansible.builtin.set_fact:
+    otel_java_restart: >-
+      {{ (otel_java_jar is changed) or (otel_java_props is changed) or (otel_java_dropins is changed)
+         or (otel_java_removed is changed) }}
+
+- name: Restart this member with the agent (or without it)
+  when: otel_java_restart | bool
+  block:
+    - name: systemd reads the drop-ins
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Restart this member while the others serve
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/cluster_member_restart.yml"
+      vars:
+        cluster_restart_reason: "OpenTelemetry Java agent {{ 'on' if otel_java_agent | bool else 'off' }}"
+
+# Each component's JVM picked the agent up, and Guard Dog still calls the member healthy: a member
+# it no longer recognised would be restarted by it, which is far worse than no telemetry.
+- name: Every component's JVM carries the agent, and Guard Dog still calls the member healthy
+  when: otel_java_agent | bool
+  block:
+    - name: The JVMs with the agent
+      ansible.builtin.shell:
+        executable: /bin/bash
+        # JAVA_TOOL_OPTIONS is in the JVM's environment, not on its command line.
+        cmd: |
+          set -o pipefail
+          for p in $(pgrep -u tak java); do
+            grep -qz -- '-javaagent:{{ otel_java_dir }}/' /proc/$p/environ 2>/dev/null && echo "$p"
+          done | wc -l
+      register: otel_java_jvms
+      changed_when: false
+      until: otel_java_jvms.stdout | int >= otel_java_units | length
+      retries: 18
+      delay: 10
+
+    - name: Guard Dog's health
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/health
+      register: otel_java_health
+      until: otel_java_health.status == 200
+      retries: 30
+      delay: 10

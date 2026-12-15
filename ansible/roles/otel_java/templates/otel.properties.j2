@@ -1,0 +1,14 @@
+# Managed by infra-TAK-deploy (roles/otel_java): the OpenTelemetry Java agent in TAK's JVMs.
+# Each unit names its JVM (OTEL_SERVICE_NAME, the drop-in); this is what they share.
+otel.exporter.otlp.protocol=http/protobuf
+otel.exporter.otlp.endpoint=http://127.0.0.1:4318
+otel.metrics.exporter=otlp
+otel.traces.exporter=otlp
+# TAK's own log files go to the collector already (filelog): not twice.
+otel.logs.exporter=none
+otel.metric.export.interval={{ otel_java_metric_interval_ms }}
+otel.traces.sampler=parentbased_traceidratio
+otel.traces.sampler.arg={{ otel_java_trace_ratio }}
+otel.resource.attributes=host.name={{ inventory_hostname }},deployment.environment={{ name_prefix | default('tak') }},service.namespace=tak
+otel.javaagent.logging=simple
+otel.javaagent.debug=false

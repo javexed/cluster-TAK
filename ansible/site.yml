@@ -315,6 +315,21 @@
   ansible.builtin.import_playbook: cluster-ops.yml
   tags: [cluster]
 
+# The OpenTelemetry Java agent in TAK's JVMs (otel_java_agent; off by default): on, or off again.
+# A change restarts a member while the others serve, so one member at a time, once the cluster
+# runs. Needs the collectors above (they take the agent's data on each member).
+- name: OpenTelemetry Java agent in TAK
+  hosts: tak_hosts
+  tags: [monitoring, otel_java]
+  serial: 1
+  gather_facts: true
+  become: true
+  roles:
+    - role: otel_java
+      when:
+        - observability_enabled | bool
+        - cluster_mode | bool
+
 - name: What is left to do by hand
   hosts: tak_primary
   tags: [takserver]
