@@ -1,6 +1,9 @@
 # Managed by Ansible (monitoring role). checkd's remote workers: here only the agents of
 # this deployment's other VMs, one <host>.token file each in agents/ (docs/agent.md). A
-# host's service checks go to its agent, but for those marked _CHECKD_RUN_ON engine.
+# host's service checks go to its agent, but for those marked _CHECKD_RUN_ON engine, and
+# those with a _WORKER, which go to that pool: a TAK host's "Clients" to the observability
+# VM's agent (host_<its name>), which reads it from VictoriaMetrics there.
+queue_custom_variable=WORKER
 listen=0.0.0.0:{{ checkd_workers_port }}
 cert=engine.crt
 key=engine.key

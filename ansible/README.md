@@ -212,7 +212,10 @@ certificates do not expire, and the CA key is deleted once they are made.
 drawn from the inventory (`roles/monitoring/templates/tak-cluster.drawio.j2`), a row per part
 (clients and the floating address, load balancers, TAK Server, database, operations) and a box
 per VM, outlined in its state, marked with how many of its services are not OK; the TAK members
-show their memory use, the lines from the load balancers each member's CoT port. A click opens
+show their memory use and, with observability, how many TAK clients are connected to each (a
+*Clients* check the observability VM's agent reads from the load balancers' HAProxy statistics
+in VictoriaMetrics; never a problem, only a number); the lines from the load balancers show each
+member's CoT port. A click opens
 the host on Nuthatch. The infra-TAK console's Nuthatch page shows the same diagram, through its
 read-only token. A rerun redraws it when the inventory changes; a drawing put in its place by
 hand (another file, in draw.io) stays. Needs a Nuthatch with diagram panels (0.4.0 or later);

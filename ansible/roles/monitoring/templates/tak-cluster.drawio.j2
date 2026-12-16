@@ -3,7 +3,7 @@
     host's state; the nuthatch property adds services and numbers ("host/service:number"). A
     floating address (keepalived's tak-address, the database leader's) is a dashed frame around
     the VMs it moves between, in its own state. Rows with nothing in them are left out. -#}
-{%- set bw, bh, gap, lead, pad = 200, 70, 36, 34, 18 -%}
+{%- set bw, bh, gap, lead, pad = 200, 84, 36, 34, 18 -%}
 {%- set lbs = groups['tak_lb'] | default([]) -%}
 {%- set vip = lbs and hostvars[lbs[0]].tak_lb_vip is defined -%}
 {%- set members = groups['tak_hosts'] | default([]) -%}
@@ -33,7 +33,7 @@
 {%- endif -%}
 {%- endmacro -%}
 {%- macro bind(h) -%}
-{%- if h in members -%}{{ h }}; {{ h }}/Memory:used
+{%- if h in members -%}{{ h }}; {{ h }}/Memory:used{% if tak_clients_from %}; {{ h }}/Clients:clients{% endif %}
 {%- elif h in lbs -%}{{ h }}; {{ h }}/haproxy; {{ h }}/keepalived
 {%- elif h in dbs -%}{{ h }}; {{ h }}/Patroni
 {%- else -%}{{ h }}

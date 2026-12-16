@@ -29,4 +29,7 @@
         owner: root
         group: root
         mode: '0755'
-      loop: [check_security_updates, check_reboot_required]
+      # check_tak_clients: the observability VM's, for each TAK host's "Clients" (tak.cfg.j2).
+      loop: >-
+        {{ ['check_security_updates', 'check_reboot_required']
+           + (['check_tak_clients'] if inventory_hostname in groups['observability'] | default([]) else []) }}

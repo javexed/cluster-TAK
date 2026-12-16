@@ -68,6 +68,13 @@ define command {
     command_name  local_http_text
     command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -s $ARG3$
 }
+# A TAK host's connected clients (check_tak_clients, on the observability VM; defaults: tak_clients_from).
+{% if tak_clients_from %}
+define command {
+    command_name  tak_clients
+    command_line  /usr/local/lib/checkd-agent/check_tak_clients $HOSTNAME$
+}
+{% endif %}
 define command {
     command_name  security_updates
     command_line  /usr/local/lib/checkd-agent/check_security_updates
@@ -160,6 +167,17 @@ define service {
     service_description  Enrolment (8446)
     check_command        tcp!8446
 }
+{% if tak_clients_from %}
+# The TAK clients connected to it (a number for the diagram; never a problem), made by the
+# observability VM's agent from VictoriaMetrics (workers.cfg: _WORKER).
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  Clients
+    check_command        tak_clients
+    _WORKER              host_{{ tak_clients_from }}
+}
+{% endif %}
 define service {
     use                  on-host
     host_name            {{ h }}
