@@ -1,6 +1,6 @@
 # Managed by infra-TAK-deploy (roles/observability). Tempo as one process (Tempo 3: no Kafka),
-# on 127.0.0.1: traces from the gateway, queries from Grafana. Its metrics generator writes
-# span metrics and the service graph to VictoriaMetrics.
+# on 127.0.0.1: traces from the gateway, queries from Grafana. It keeps the traces the gateway
+# chose; span metrics and the service graph are counted by the gateway from every trace.
 stream_over_http_enabled: true
 
 server:
@@ -15,16 +15,6 @@ distributor:
       protocols:
         grpc:
           endpoint: 127.0.0.1:{{ tempo_otlp_port }}
-
-metrics_generator:
-  registry:
-    external_labels:
-      source: tempo
-  storage:
-    path: /var/lib/tempo/generator/wal
-    remote_write:
-      - url: http://127.0.0.1:{{ victoriametrics_port }}/api/v1/write
-        send_exemplars: true
 
 storage:
   trace:
@@ -54,11 +44,6 @@ backend_scheduler:
 backend_worker:
   compaction:
     block_retention: {{ observability_trace_retention_hours }}h
-
-overrides:
-  defaults:
-    metrics_generator:
-      processors: [span-metrics, service-graphs]
 
 usage_report:
   reporting_enabled: false

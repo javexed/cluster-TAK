@@ -1,6 +1,9 @@
 # Managed by infra-TAK-deploy (roles/observability). The gateway: what every cluster VM's
 # collector sends, passed on by signal - metrics to VictoriaMetrics, logs to VictoriaLogs,
 # traces to Tempo. The stores listen on 127.0.0.1; this is the way in from the cluster.
+# Traces: requests, errors and latency (span metrics) and who calls whom (the service graph)
+# are counted from every trace; then Tempo is sent those with an error, those slower than
+# observability_trace_slow_ms, and a share observability_trace_keep_percent of the rest.
 receivers:
   otlp:
     protocols:
@@ -14,6 +17,55 @@ processors:
     check_interval: 5s
     limit_mib: 512
   batch: {}
+  # Decided once a trace has had observability_trace_decision_wait to finish; any policy that
+  # takes it keeps it. A span that comes after the decision follows it (decision_cache).
+  tail_sampling:
+    decision_wait: {{ observability_trace_decision_wait }}
+    num_traces: {{ observability_trace_buffer }}
+    decision_cache:
+      sampled_cache_size: {{ observability_trace_buffer * 2 }}
+      non_sampled_cache_size: {{ observability_trace_buffer * 2 }}
+    policies:
+      - name: errors
+        type: status_code
+        status_code: {status_codes: [ERROR]}
+      - name: slow
+        type: latency
+        latency: {threshold_ms: {{ observability_trace_slow_ms }}}
+      - name: share
+        type: probabilistic
+        probabilistic: {sampling_percentage: {{ observability_trace_keep_percent }}}
+  # On the metrics counted from spans, only what tells the series apart: not a JVM's process
+  # id and the like, which would start new series at each restart.
+  transform/traces:
+    metric_statements:
+      - keep_keys(resource.attributes, ["service.name", "host.name", "deployment.environment"])
+      # The span metrics connector's own id, new at each start of the gateway.
+      - delete_key(datapoint.attributes, "collector.instance.id")
+
+connectors:
+  # From every span, before the sampling: calls and duration per service, operation, kind and
+  # status (traces_spanmetrics_*), and calls between services (traces_service_graph_*).
+  span_metrics:
+    namespace: traces.spanmetrics
+    histogram:
+      unit: s
+      explicit:
+        buckets: [2ms, 4ms, 8ms, 16ms, 32ms, 64ms, 128ms, 256ms, 512ms, 1s, 2s, 4s, 8s, 16s]
+    metrics_flush_interval: 30s
+    metrics_expiration: 10m
+    # Failures by HTTP response code, and exceptions by type (the Java agent records each as
+    # an event on its span): the Failures and performance dashboard.
+    dimensions:
+      - name: http.response.status_code
+    events:
+      enabled: true
+      dimensions:
+        - name: exception.type
+  service_graph:
+    latency_histogram_buckets: [2ms, 4ms, 8ms, 16ms, 32ms, 64ms, 128ms, 256ms, 512ms, 1s, 2s, 4s, 8s, 16s]
+    store: {ttl: 5s, max_items: 10000}
+    metrics_flush_interval: 30s
 
 exporters:
   otlp_http/metrics:
@@ -46,7 +98,15 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, batch]
       exporters: [otlp_http/logs]
+    traces/count:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [span_metrics, service_graph]
+    metrics/traces:
+      receivers: [span_metrics, service_graph]
+      processors: [memory_limiter, transform/traces, batch]
+      exporters: [otlp_http/metrics]
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, tail_sampling, batch]
       exporters: [otlp_grpc/traces]

@@ -284,9 +284,11 @@ grafana_port: 3000
 # each component's JVM metrics (heap, GC, threads, CPU) and traces of its HTTP requests and
 # database calls, in Grafana. Off by default: it lengthens TAK's start and costs some CPU and
 # memory (measure it on your load first); turning it on or off restarts the members one at a
-# time. otel_java_trace_ratio: the share of traces kept (0.0 to 1.0).
+# time. otel_java_trace_ratio: the share of requests the JVMs trace (0.0 to 1.0); all of them,
+# so the observability VM's gateway counts every request and keeps every error and every slow
+# one (observability_trace_* in roles/observability). Changing it restarts the members.
 otel_java_agent: false
-otel_java_trace_ratio: 0.1
+otel_java_trace_ratio: 1.0
 # Every other cluster VM runs checkd-agent (monitoring_agent role), which connects out to
 # checkd on the management VM over TLS and runs that VM's own checks: disk, memory, load,
 # security updates and reboots waiting, and on a TAK host Guard Dog's /health.
