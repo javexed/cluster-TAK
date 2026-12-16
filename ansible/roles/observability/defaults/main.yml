@@ -9,6 +9,16 @@
 observability_retention_days: 30
 observability_trace_retention_hours: 168
 
+# Which traces Tempo keeps, decided in the gateway once each trace has finished (tail
+# sampling): every trace with an error, every trace slower than observability_trace_slow_ms,
+# and observability_trace_keep_percent of the rest. Requests, errors and latency on the
+# Services dashboard are counted from every trace, before this. A change restarts the gateway
+# only, not TAK. observability_trace_buffer: traces held while they finish (memory).
+observability_trace_slow_ms: 1000
+observability_trace_keep_percent: 10
+observability_trace_decision_wait: 10s
+observability_trace_buffer: 50000
+
 # Releases, pinned with their sha256 (the release's checksums file, or GitHub's digest).
 victoriametrics_version: 1.157.0
 victoriametrics_sha256: 7b31192da6cf805b8b9244a904b022948e8022a067a822c30cb9f94600d0c387
