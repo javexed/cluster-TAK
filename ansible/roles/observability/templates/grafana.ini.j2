@@ -28,6 +28,10 @@ news_feed_enabled = false
 
 [plugins]
 plugin_admin_enabled = false
+; The role installs the plugins (grafana_plugins, pinned); Grafana downloads none at its start,
+; and checks their signatures with the key it ships.
+preinstall_disabled = true
+public_key_retrieval_disabled = true
 
 [dashboards]
 default_home_dashboard_path = /var/lib/grafana/dashboards/cluster-overview.json
