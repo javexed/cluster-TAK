@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""A number of one of the cluster's VMs for the diagram, from VictoriaMetrics: a check that is
+always OK and only carries the number (UNKNOWN when there is none in the last five minutes).
+
+Runs on the observability VM (its agent, by the check's _WORKER), where VictoriaMetrics listens
+on 127.0.0.1 only. What it can say is fixed here; the name only picks the series.
+
+    check_tak_number clients <TAK host>       TAK clients connected to it: the sessions HAProxy
+                                              holds to it in tak_cot (8089), on the load balancers
+    check_tak_number sessions <load balancer> the sessions open on its HAProxy (not its stats page);
+                                              the one holding the address has them
+    check_tak_number commits <database VM>    transactions committed per second, over 5 minutes;
+                                              the leader has them
+    [<VictoriaMetrics address>] as a third argument, for tests.
+"""
+import json
+import re
+import sys
+import urllib.parse
+import urllib.request
+
+OK, UNKNOWN = 0, 3
+
+# what: (query, perf label, decimals, words for one and for more)
+NUMBERS = {
+    'clients': ('sum(haproxy_sessions_count{{haproxy_proxy_name="tak_cot",haproxy_service_name="{h}"}})',
+                'clients', 0, ('TAK client connected', 'TAK clients connected')),
+    'sessions': ('sum(haproxy_sessions_count{{host_name="{h}",haproxy_service_name="FRONTEND",haproxy_proxy_name!="stats"}})',
+                 'sessions', 0, ('session open', 'sessions open')),
+    'commits': ('sum(rate(postgresql_commits_total{{host_name="{h}"}}[5m]))',
+                'commits/s', 1, ('commit a second', 'commits a second')),
+}
+USAGE = 'usage: check_tak_number clients|sessions|commits <host> [<VictoriaMetrics address>]'
+
+
+def main(argv):
+    if len(argv) not in (3, 4) or argv[1] not in NUMBERS or not re.fullmatch(r'[A-Za-z0-9._-]+', argv[2]):
+        print(f'UNKNOWN - {USAGE}')
+        return UNKNOWN
+    query, label, decimals, words = NUMBERS[argv[1]]
+    host = argv[2]
+    base = argv[3] if len(argv) == 4 else 'http://127.0.0.1:8428'
+    url = base.rstrip('/') + '/api/v1/query?' + urllib.parse.urlencode({'query': query.format(h=host)})
+    try:
+        with urllib.request.urlopen(url, timeout=8) as answer:
+            result = json.load(answer)['data']['result']
+    except Exception as e:  # noqa: BLE001 -- any failure is the check's UNKNOWN
+        print(f'UNKNOWN - VictoriaMetrics did not answer: {e}')
+        return UNKNOWN
+    if not result:
+        print(f'UNKNOWN - no {argv[1]} for {host} in the last five minutes')
+        return UNKNOWN
+    value = round(float(result[0]['value'][1]), decimals)
+    text = f'{value:.{decimals}f}'
+    print(f'OK - {text} {words[0] if value == 1 else words[1]} | {label}={text};;;0')
+    return OK
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))

@@ -29,14 +29,16 @@ except ImportError:  # pragma: no cover
     jinja2 = None
 
 
-def render(groups, hostvars, agents=None, clients_from=''):
+def render(groups, hostvars, agents=None, numbers_from=''):
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(os.path.join(ROLE, 'templates')),
                              extensions=['jinja2.ext.do'], undefined=jinja2.StrictUndefined)
     env.filters['regex_replace'] = lambda s, pat, rep: re.sub(pat, rep, s)
+    env.filters['bool'] = lambda v: v if isinstance(v, bool) else str(v).strip().lower() in ('true', 'yes', '1', 'on')  # Ansible's
     everyone = sorted({h for hs in groups.values() for h in hs})
     agents = agents if agents is not None else [h for h in everyone if h not in groups.get('management', [])]
     return env.get_template('tak-cluster.drawio.j2').render(
-        groups=groups, hostvars=hostvars, monitoring_agent_hosts=agents, tak_clients_from=clients_from)
+        groups=groups, hostvars=hostvars, monitoring_agent_hosts=agents,
+        tak_numbers_from=numbers_from, tak_haproxy_numbers=bool(numbers_from and groups.get('tak_lb')))
 
 
 def bindings(text):
@@ -51,10 +53,11 @@ class Drawing(unittest.TestCase):
                   'pg_witness': ['w'], 'tak_lb': ['lb1', 'lb2']}
         hostvars = {h: {'ansible_host': '192.0.2.1'} for hs in groups.values() for h in hs}
         hostvars['lb1']['tak_lb_vip'] = '192.0.2.99'
-        text = render(groups, hostvars, clients_from='obs')
+        text = render(groups, hostvars, numbers_from='obs')
         xml.dom.minidom.parseString(text)
         b = bindings(text)
-        for want in ['t1; t1/Memory:used; t1/Clients:clients', 'lb2; lb2/haproxy; lb2/keepalived', 'pg1; pg1/Patroni', 'w', 'mgmt', 'obs',
+        for want in ['t1; t1/Memory:used; t1/Clients:clients', 'lb2; lb2/haproxy; lb2/keepalived; lb2/Sessions:sessions',
+                     'pg1; pg1/Patroni; pg1/Commits:commits/s', 'w', 'mgmt', 'obs',
                      'database-address; database-address/Address on the leader', 't3/CoT (8089)']:
             self.assertIn(want, b)
         self.assertTrue(any(x.startswith('tak-address;') for x in b))
