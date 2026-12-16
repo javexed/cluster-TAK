@@ -1,8 +1,9 @@
 """The collector's configuration (roles/otel_agent config.yaml.j2) for each kind of VM: valid YAML,
-every pipeline's receivers defined, and the Java agent's and HAProxy's parts only where they
-belong."""
+every pipeline's receivers defined, and the Java agent's, HAProxy's, Patroni's and etcd's parts
+only where they belong."""
 import json
 import os
+import re
 import unittest
 
 try:
@@ -14,7 +15,7 @@ except ImportError:  # ansible-core brings both; without it, nothing to test her
 TEMPLATE = os.path.join(os.path.dirname(__file__), '..', 'ansible', 'roles', 'otel_agent',
                         'templates', 'config.yaml.j2')
 UNITS = {'tak': ['takserver-messaging'], 'database': ['patroni'], 'loadbalancer': ['keepalived'],
-         'management': ['checkd'], 'other': []}
+         'witness': ['etcd'], 'management': ['checkd'], 'other': []}
 
 
 def _bool(v):
@@ -78,6 +79,39 @@ class CollectorConfig(unittest.TestCase):
         for role, extra in (('loadbalancer', {'tak_lb_stats': False}), ('tak', {})):
             with self.subTest(role=role, extra=extra):
                 self.assertNotIn('haproxy', render(role, **extra)['receivers'])
+
+    def jobs(self, c):
+        return {j['job_name']: j for j in c['receivers']['prometheus/ha']['config']['scrape_configs']}
+
+    def test_patroni_and_etcd_on_a_patroni_database_vm(self):
+        c = render('database', pg_ha='patroni')
+        self.assertIn('prometheus/ha', c['service']['pipelines']['metrics']['receivers'])
+        jobs = self.jobs(c)
+        self.assertEqual(jobs['patroni']['static_configs'][0]['targets'], ['127.0.0.1:8008'])
+        self.assertEqual(jobs['etcd']['static_configs'][0]['targets'], ['127.0.0.1:2379'])
+
+    def test_etcd_only_on_the_witness(self):
+        jobs = self.jobs(render('witness', pg_ha='patroni'))
+        self.assertEqual(sorted(jobs), ['etcd'])
+
+    def test_etcd_keeps_a_chosen_few(self):
+        keep = re.compile(self.jobs(render('witness'))['etcd']['metric_relabel_configs'][0]['regex'])
+        for name in ('etcd_server_has_leader', 'etcd_server_leader_changes_seen_total',
+                     'etcd_server_proposals_failed_total', 'etcd_mvcc_db_total_size_in_bytes',
+                     'etcd_mvcc_db_total_size_in_use_in_bytes',
+                     'etcd_disk_wal_fsync_duration_seconds_bucket',
+                     'etcd_network_peer_round_trip_time_seconds_count'):
+            self.assertTrue(keep.fullmatch(name), name)
+        for name in ('grpc_server_handled_total', 'etcd_debugging_mvcc_keys_total',
+                     'go_gc_duration_seconds', 'etcd_server_proposals_committed_totalx'):
+            self.assertFalse(keep.fullmatch(name), name)
+
+    def test_no_patroni_without_it_or_elsewhere(self):
+        for role, extra in (('database', {}), ('database', {'pg_ha': 'none'}),
+                            ('tak', {'pg_ha': 'patroni'}), ('management', {'pg_ha': 'patroni'})):
+            with self.subTest(role=role, extra=extra):
+                c = render(role, **extra)
+                self.assertNotIn('prometheus/ha', c['receivers'])
 
 
 if __name__ == '__main__':

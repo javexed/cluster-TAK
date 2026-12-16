@@ -1,8 +1,8 @@
 ---
 # The OpenTelemetry Collector (contrib) on every cluster VM, sending to the observability VM:
 # the VM's metrics, its journal's warnings and errors and its own services' logs, TAK's logs
-# on a TAK host, and PostgreSQL's statistics on a database VM. cluster_mode with an
-# observability VM.
+# on a TAK host, PostgreSQL's statistics on a database VM, and Patroni's and etcd's metrics
+# on the database VMs and the witness (pg_ha: patroni). cluster_mode with an observability VM.
 
 otelcol_version: 0.166.0
 # otelcol-contrib_<version>_linux_amd64.deb.sha256 of the release:
