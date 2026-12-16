@@ -630,17 +630,20 @@ asked, and get none of this):
   journal from warning up, and everything its own services log (TAK's components and Guard
   Dog; Patroni, etcd and vip-manager; HAProxy and keepalived); on a TAK host TAK's own log files
   (a stack trace kept with its line); on a database VM PostgreSQL's statistics, through a login
-  that may only read them (`pg_monitor`, password `otel_postgres_password`). Pinned
+  that may only read them (`pg_monitor`, password `otel_postgres_password`); with Patroni, on
+  the database VMs and the witness, Patroni's and etcd's own metrics (their `/metrics` pages on
+  127.0.0.1; etcd's limited to its leader, proposals, disk syncs, peer round trips and size). Pinned
   (otelcol-contrib 0.166.0), and a configuration is checked before it replaces the running one.
 - **The observability VM** runs no Docker: each piece is a pinned release, checked against its
   sha256, under systemd. An OpenTelemetry Collector gateway takes OTLP on 4317 and 4318 (ufw:
   the cluster's VMs only) and writes metrics to VictoriaMetrics, logs to VictoriaLogs and traces
   to Tempo, all three listening on loopback only. Tempo turns traces into request, error and
   latency metrics and a service graph, written to VictoriaMetrics. Grafana (port 3000, from the
-  console's networks and the management VM) has the three as provisioned datasources and four
-  provisioned dashboards in a "TAK cluster" folder: Cluster overview, Logs, PostgreSQL and
-  Services. The admin password is `grafana_admin_password`, set by the role, so nobody can claim
-  the account by opening the page first; sign-up is off.
+  console's networks and the management VM) has the three as provisioned datasources and
+  provisioned dashboards in a "TAK cluster" folder: Cluster overview, Logs, PostgreSQL, Patroni
+  and etcd, Load balancers (HAProxy), Services and TAK JVMs. The admin password is
+  `grafana_admin_password`, set by the role, so nobody can claim the account by opening the page
+  first; sign-up is off.
 - **In the console:** `cluster-ops.yml` lists both in `/etc/infratak/cluster-ops.json`
   (`monitoring`), and infra-TAK shows a menu entry for each under Cluster operations. The page
   shows the tool's state (Nuthatch: hosts and services by state, from checkd's metrics; Grafana:

@@ -1,7 +1,9 @@
 # Managed by infra-TAK-deploy (roles/otel_agent). This VM's telemetry to the observability VM.
 {% set units = otel_units[otel_role] | default([]) %}
 {% set haproxy = otel_role == 'loadbalancer' and tak_lb_stats | default(true) | bool %}
-{% set metrics_in = ['host_metrics'] + (['postgresql'] if otel_role == 'database' else []) + (['haproxy'] if haproxy else []) %}
+{% set patroni = otel_role == 'database' and pg_ha | default('none') == 'patroni' %}
+{% set etcd = patroni or otel_role == 'witness' %}
+{% set metrics_in = ['host_metrics'] + (['postgresql'] if otel_role == 'database' else []) + (['haproxy'] if haproxy else []) + (['prometheus/ha'] if etcd else []) %}
 {% set java = otel_role == 'tak' and otel_java_agent | default(false) | bool %}
 {% set logs_in = ['journald/problems'] + (['journald/services'] if units else []) + (['filelog/tak'] if otel_role == 'tak' else []) %}
 receivers:
@@ -78,6 +80,26 @@ receivers:
     collection_interval: {{ otel_interval }}
     tls:
       insecure_skip_verify: true
+{% endif %}
+{% if etcd %}
+  # Patroni's and etcd's own metrics (their /metrics pages, over 127.0.0.1): who leads, the
+  # timeline, replication, and etcd's leader, proposals, disk syncs and size. etcd's are a
+  # chosen few; it has over a thousand series.
+  prometheus/ha:
+    config:
+      scrape_configs:
+{% if patroni %}
+        - job_name: patroni
+          scrape_interval: {{ otel_interval }}
+          static_configs: [{targets: ['127.0.0.1:{{ patroni_restapi_port | default(8008) }}']}]
+{% endif %}
+        - job_name: etcd
+          scrape_interval: {{ otel_interval }}
+          static_configs: [{targets: ['127.0.0.1:{{ etcd_client_port | default(2379) }}']}]
+          metric_relabel_configs:
+            - source_labels: [__name__]
+              action: keep
+              regex: 'etcd_(server_(has_leader|is_leader|leader_changes_seen_total|proposals_(committed_total|applied_total|pending|failed_total)|heartbeat_send_failures_total|slow_apply_total)|mvcc_db_total_size_in_(use_in_)?bytes|disk_(wal_fsync|backend_commit)_duration_seconds_(bucket|sum|count)|network_peer_(round_trip_time_seconds_(bucket|sum|count)|sent_failures_total))'
 {% endif %}
 {% if haproxy %}
   # HAProxy's statistics (its stats page, roles/tak_lb tak_lb_stats): sessions, connection
