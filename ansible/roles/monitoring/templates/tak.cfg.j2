@@ -68,6 +68,14 @@ define command {
     command_name  local_http_text
     command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -s $ARG3$
 }
+# A number for the diagram, from VictoriaMetrics on the observability VM (check_tak_number;
+# defaults: tak_numbers_from). $ARG1$: clients, sessions or commits.
+{% if tak_numbers_from %}
+define command {
+    command_name  tak_number
+    command_line  /usr/local/lib/checkd-agent/check_tak_number $ARG1$ $HOSTNAME$
+}
+{% endif %}
 define command {
     command_name  security_updates
     command_line  /usr/local/lib/checkd-agent/check_security_updates
@@ -160,6 +168,17 @@ define service {
     service_description  Enrolment (8446)
     check_command        tcp!8446
 }
+{% if tak_haproxy_numbers | bool %}
+# The TAK clients connected to it (a number for the diagram; never a problem), made by the
+# observability VM's agent from VictoriaMetrics (workers.cfg: _WORKER).
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  Clients
+    check_command        tak_number!clients
+    _WORKER              host_{{ tak_numbers_from }}
+}
+{% endif %}
 define service {
     use                  on-host
     host_name            {{ h }}
@@ -213,6 +232,16 @@ define service {
     service_description  etcd
     check_command        tcp!2379
 }
+{% if tak_numbers_from %}
+# Its commits a second (a number for the diagram; the leader has them), as "Clients" above.
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  Commits
+    check_command        tak_number!commits
+    _WORKER              host_{{ tak_numbers_from }}
+}
+{% endif %}
 {% endfor %}
 {% if groups['tak_db'] | default([]) %}
 # Any member's /cluster lists every member; one of them must be the leader.
@@ -256,6 +285,17 @@ define service {
     check_command        unit!{{ u }}
 }
 {% endfor %}
+{% if tak_haproxy_numbers | bool %}
+# The sessions open on its HAProxy (a number for the diagram; the one with the address has
+# them), as "Clients" above.
+define service {
+    use                  check
+    host_name            {{ h }}
+    service_description  Sessions
+    check_command        tak_number!sessions
+    _WORKER              host_{{ tak_numbers_from }}
+}
+{% endif %}
 {% endfor %}
 {% if groups['tak_lb'] | default([]) and hostvars[groups['tak_lb'][0]].tak_lb_vip is defined %}
 define host {

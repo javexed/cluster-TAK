@@ -51,6 +51,15 @@ nuthatch_diagram: true
 nuthatch_diagram_title: TAK cluster
 # Releases without diagram panels.
 nuthatch_without_diagrams: [v0.1.0, v0.2.0, v0.3.0]
+# Numbers on the diagram, read from VictoriaMetrics by the observability VM's agent
+# (check_tak_number, through "Clients", "Sessions" and "Commits" checks that are never a problem):
+# the TAK clients on each TAK host and the sessions open on each load balancer, from HAProxy's
+# statistics (tak_lb_stats); the commits a second on each database VM. That VM's name, or ''
+# without observability.
+tak_numbers_from: "{{ (groups['observability'] | first) if observability_enabled | default(false) | bool else '' }}"
+tak_haproxy_numbers: >-
+  {{ tak_numbers_from != '' and groups['tak_lb'] | default([]) | length > 0
+     and tak_lb_stats | default(true) | bool }}
 
 # The VMs that run checkd-agent (monitoring_agent role): every one but this.
 # In inventory order, so the checks file stays the same from one run to the next.

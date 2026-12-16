@@ -1,8 +1,9 @@
 {#- The "TAK cluster" diagram on nuthatch (nuthatch-diagram puts it on a shared dashboard): a row
     per part of the build, a box per VM with the name nuthatch knows it by, so each box takes its
-    host's state; the nuthatch property adds services and numbers ("host/service:number").
-    Rows with nothing in them are left out. -#}
-{%- set bw, bh, gap, lead = 200, 70, 36, 34 -%}
+    host's state; the nuthatch property adds services and numbers ("host/service:number"). A
+    floating address (keepalived's tak-address, the database leader's) is a dashed frame around
+    the VMs it moves between, in its own state. Rows with nothing in them are left out. -#}
+{%- set bw, bh, gap, lead, pad = 200, 84, 36, 34, 18 -%}
 {%- set lbs = groups['tak_lb'] | default([]) -%}
 {%- set vip = lbs and hostvars[lbs[0]].tak_lb_vip is defined -%}
 {%- set members = groups['tak_hosts'] | default([]) -%}
@@ -11,18 +12,18 @@
 {%- set ops = (groups['management'] | default([])) + (groups['observability'] | default([])) -%}
 {%- set others = monitoring_agent_hosts | reject('in', members + dbs + lbs + witness + ops) | list -%}
 {%- set rows = [] -%}
-{%- if vip -%}{%- set _ = rows.append({'id': 'clients', 'name': 'Clients', 'colour': '#0284C7', 'step': bw + 140, 'boxes': [
-    {'id': 'users', 'title': 'TAK clients', 'sub': 'ATAK · WinTAK · iTAK', 'bind': ''},
-    {'id': 'vip', 'title': 'tak-address', 'sub': hostvars[lbs[0]].tak_lb_vip ~ ' · keepalived', 'bind': 'tak-address; tak-address/CoT (8089); tak-address/API (8443); tak-address/Enrolment (8446)'}]}) -%}{%- endif -%}
-{%- if lbs -%}{%- set _ = rows.append({'id': 'lbs', 'name': 'Load balancers', 'colour': '#2563EB', 'boxes': lbs}) -%}{%- endif -%}
+{%- if vip -%}{%- set _ = rows.append({'id': 'clients', 'name': 'Clients', 'colour': '#0284C7', 'boxes': [
+    {'id': 'users', 'title': 'TAK clients', 'sub': 'ATAK · WinTAK · iTAK', 'bind': ''}]}) -%}{%- endif -%}
+{%- if lbs -%}{%- set _ = rows.append({'id': 'lbs', 'name': 'Load balancers', 'colour': '#2563EB', 'boxes': lbs,
+    'frame': {'id': 'vip', 'count': lbs | length, 'title': 'tak-address', 'sub': hostvars[lbs[0]].tak_lb_vip ~ ' · floating, keepalived', 'bind': 'tak-address; tak-address/CoT (8089); tak-address/API (8443); tak-address/Enrolment (8446)'} if vip else none}) -%}{%- endif -%}
 {%- if members -%}{%- set _ = rows.append({'id': 'tak', 'name': 'TAK Server', 'colour': '#7C3AED', 'boxes': members}) -%}{%- endif -%}
-{%- if dbs or witness -%}{%- set _ = rows.append({'id': 'db', 'name': 'Database', 'colour': '#16A34A', 'boxes': (['database-address'] if dbs else []) + dbs + witness}) -%}{%- endif -%}
+{%- if dbs or witness -%}{%- set _ = rows.append({'id': 'db', 'name': 'Database', 'colour': '#16A34A', 'boxes': dbs + witness,
+    'frame': {'id': 'dbaddr', 'count': dbs | length, 'title': 'database-address', 'sub': "the leader's address, follows Patroni", 'bind': 'database-address; database-address/Address on the leader'} if dbs else none}) -%}{%- endif -%}
 {%- if ops or others -%}{%- set _ = rows.append({'id': 'ops', 'name': 'Operations', 'colour': '#475569', 'boxes': ops + others}) -%}{%- endif -%}
 {%- set widest = rows | map(attribute='boxes') | map('length') | max | default(1) -%}
 {%- set lane_w = lead + gap + widest * (bw + gap) -%}
 {%- macro sub(h) -%}
-{%- if h == 'database-address' -%}the leader's address
-{%- elif h in members -%}{{ 'messaging · API · plugins' if h in groups['tak_primary'] | default([]) or members | length == 1 else 'messaging · API' }}
+{%- if h in members -%}{{ 'messaging · API · plugins' if h in groups['tak_primary'] | default([]) or members | length == 1 else 'messaging · API' }}
 {%- elif h in lbs -%}HAProxy · keepalived
 {%- elif h in dbs -%}PostgreSQL · Patroni
 {%- elif h in witness -%}witness · etcd
@@ -32,42 +33,49 @@
 {%- endif -%}
 {%- endmacro -%}
 {%- macro bind(h) -%}
-{%- if h == 'database-address' -%}database-address; database-address/Address on the leader
-{%- elif h in members -%}{{ h }}; {{ h }}/Memory:used
-{%- elif h in lbs -%}{{ h }}; {{ h }}/haproxy; {{ h }}/keepalived
-{%- elif h in dbs -%}{{ h }}; {{ h }}/Patroni
+{%- if h in members -%}{{ h }}; {{ h }}/Memory:used{% if tak_haproxy_numbers | bool %}; {{ h }}/Clients:clients{% endif %}
+{%- elif h in lbs -%}{{ h }}; {{ h }}/haproxy; {{ h }}/keepalived{% if tak_haproxy_numbers | bool %}; {{ h }}/Sessions:sessions{% endif %}
+{%- elif h in dbs -%}{{ h }}; {{ h }}/Patroni{% if tak_numbers_from %}; {{ h }}/Commits:commits/s{% endif %}
 {%- else -%}{{ h }}
 {%- endif -%}
 {%- endmacro -%}
 {%- macro label(title, s) -%}&lt;b&gt;{{ title | e }}&lt;/b&gt;&lt;br&gt;&lt;span style=&quot;font-size:11px;color:#64748B&quot;&gt;{{ s | e }}&lt;/span&gt;{%- endmacro -%}
+{%- macro frame_label(title, s) -%}&lt;b&gt;{{ title | e }}&lt;/b&gt; &lt;span style=&quot;font-size:11px;color:#64748B&quot;&gt;{{ s | e }}&lt;/span&gt;{%- endmacro -%}
+{%- macro id(h) -%}h-{{ h | regex_replace('[^A-Za-z0-9_-]', '_') }}{%- endmacro -%}
 {%- set box_style = 'rounded=1;arcSize=12;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#94A3B8;fontSize=13;fontColor=#1E293B;' -%}
+{%- set frame_style = 'rounded=1;arcSize=6;html=1;dashed=1;dashPattern=6 4;fillColor=#EFF6FF;strokeColor=#64748B;strokeWidth=1.5;fontSize=13;fontColor=#1E293B;verticalAlign=top;align=center;spacingTop=2;' -%}
 {%- set line_style = 'edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=block;endFill=1;strokeColor=#64748B;strokeWidth=1.5;fontSize=11;fontColor=#334155;labelBackgroundColor=#FFFFFF;' -%}
 <mxfile host="infra-TAK-deploy"><diagram id="tak-cluster" name="TAK cluster"><mxGraphModel grid="0" page="0" background="#FFFFFF"><root><mxCell id="0"/><mxCell id="1" parent="0"/>
+{%- set at = namespace(y=10) %}
 {% for row in rows %}
-{%- set y = 10 + loop.index0 * 140 %}
-{%- set step = row.step | default(bw + gap) %}
 {%- set n = row.boxes | length %}
-{%- set x0 = lead + gap + (widest * (bw + gap) - gap - (n - 1) * step - bw) // 2 %}
-<mxCell id="lane-{{ row.id }}" value="{{ row.name }}" style="swimlane;horizontal=0;startSize={{ lead }};rounded=1;arcSize=3;fillColor={{ row.colour }};swimlaneFillColor=#F8FAFC;strokeColor={{ row.colour }};fontColor=#FFFFFF;fontStyle=1;fontSize=13;" vertex="1" parent="1"><mxGeometry x="40" y="{{ y }}" width="{{ lane_w }}" height="110" as="geometry"/></mxCell>
+{%- set frame = row.get('frame') %}
+{%- set top = 46 if frame else 20 %}
+{%- set lane_h = top + bh + (pad + 4 if frame else 20) %}
+{%- set x0 = lead + gap + (widest * (bw + gap) - gap - (n - 1) * (bw + gap) - bw) // 2 %}
+<mxCell id="lane-{{ row.id }}" value="{{ row.name }}" style="swimlane;horizontal=0;startSize={{ lead }};rounded=1;arcSize=3;fillColor={{ row.colour }};swimlaneFillColor=#F8FAFC;strokeColor={{ row.colour }};fontColor=#FFFFFF;fontStyle=1;fontSize=13;" vertex="1" parent="1"><mxGeometry x="40" y="{{ at.y }}" width="{{ lane_w }}" height="{{ lane_h }}" as="geometry"/></mxCell>
+{%- if frame %}
+<object id="{{ frame.id }}" label="{{ frame_label(frame.title, frame.sub) }}" nuthatch="{{ frame.bind | e }}"><mxCell style="{{ frame_style }}" vertex="1" parent="lane-{{ row.id }}"><mxGeometry x="{{ x0 - pad }}" y="8" width="{{ frame.count * (bw + gap) - gap + 2 * pad }}" height="{{ top - 8 + bh + pad }}" as="geometry"/></mxCell></object>
+{%- endif %}
 {% for b in row.boxes %}
-{%- set x = x0 + loop.index0 * step %}
+{%- set x = x0 + loop.index0 * (bw + gap) %}
 {%- if b is mapping %}
-<object id="{{ b.id }}" label="{{ label(b.title, b.sub) }}"{% if b.bind %} nuthatch="{{ b.bind | e }}"{% endif %}><mxCell style="{{ box_style }}" vertex="1" parent="lane-{{ row.id }}"><mxGeometry x="{{ x }}" y="20" width="{{ bw }}" height="{{ bh }}" as="geometry"/></mxCell></object>
+<object id="{{ b.id }}" label="{{ label(b.title, b.sub) }}"{% if b.bind %} nuthatch="{{ b.bind | e }}"{% endif %}><mxCell style="{{ box_style }}" vertex="1" parent="lane-{{ row.id }}"><mxGeometry x="{{ x }}" y="{{ top }}" width="{{ bw }}" height="{{ bh }}" as="geometry"/></mxCell></object>
 {%- else %}
-<object id="h-{{ b | regex_replace('[^A-Za-z0-9_-]', '_') }}" label="{{ label(b, sub(b)) }}" nuthatch="{{ bind(b) | e }}"><mxCell style="{{ box_style }}" vertex="1" parent="lane-{{ row.id }}"><mxGeometry x="{{ x }}" y="20" width="{{ bw }}" height="{{ bh }}" as="geometry"/></mxCell></object>
+<object id="{{ id(b) }}" label="{{ label(b, sub(b)) }}" nuthatch="{{ bind(b) | e }}"><mxCell style="{{ box_style }}" vertex="1" parent="lane-{{ row.id }}"><mxGeometry x="{{ x }}" y="{{ top }}" width="{{ bw }}" height="{{ bh }}" as="geometry"/></mxCell></object>
 {%- endif %}
 {% endfor %}
+{%- set at.y = at.y + lane_h + 30 %}
 {% endfor %}
 {%- if vip and lbs %}
 <mxCell id="e-users" value="CoT · API · enrolment" style="{{ line_style }}" edge="1" parent="1" source="users" target="vip"><mxGeometry relative="1" as="geometry"/></mxCell>
-<mxCell id="e-vip" style="{{ line_style }}" edge="1" parent="1" source="vip" target="lane-lbs"><mxGeometry relative="1" as="geometry"/></mxCell>
 {%- endif %}
 {%- if lbs %}
 {%- for m in members %}
-<object id="e-lb-{{ loop.index }}" label="" nuthatch="{{ m }}/CoT (8089)"><mxCell style="{{ line_style }}" edge="1" parent="1" source="lane-lbs" target="h-{{ m | regex_replace('[^A-Za-z0-9_-]', '_') }}"><mxGeometry relative="1" as="geometry"/></mxCell></object>
+<object id="e-lb-{{ loop.index }}" label="" nuthatch="{{ m }}/CoT (8089)"><mxCell style="{{ line_style }}" edge="1" parent="1" source="{{ 'vip' if vip else 'lane-lbs' }}" target="{{ id(m) }}"><mxGeometry relative="1" as="geometry"/></mxCell></object>
 {%- endfor %}
 {%- endif %}
 {%- if members and dbs %}
-<object id="e-db" label="5432" nuthatch="database-address/Address on the leader"><mxCell style="{{ line_style }}" edge="1" parent="1" source="lane-tak" target="h-database-address"><mxGeometry relative="1" as="geometry"/></mxCell></object>
+<object id="e-db" label="5432" nuthatch="database-address/Address on the leader"><mxCell style="{{ line_style }}" edge="1" parent="1" source="lane-tak" target="dbaddr"><mxGeometry relative="1" as="geometry"/></mxCell></object>
 {%- endif %}
 </root></mxGraphModel></diagram></mxfile>
