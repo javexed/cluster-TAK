@@ -72,11 +72,11 @@ class CheckTakNumber(unittest.TestCase):
         self.assertEqual(self.run_check('clients', 'tak-1', self.base), (0, 'OK - 3 TAK clients connected | clients=3;;;0'))
         self.assertEqual(self.run_check('clients', 'tak-2', self.base), (0, 'OK - 1 TAK client connected | clients=1;;;0'))
 
-    def test_sessions_leave_out_the_stats_page(self):
+    def test_sessions_are_those_held_to_the_tak_hosts(self):
         FakeVictoria.answers = {ctn.NUMBERS['sessions'][0].format(h='lb-2'): ['36']}
         self.assertEqual(self.run_check('sessions', 'lb-2', self.base), (0, 'OK - 36 sessions open | sessions=36;;;0'))
-        self.assertIn('haproxy_proxy_name!="stats"', FakeVictoria.asked[0])
-        self.assertIn('haproxy_service_name="FRONTEND"', FakeVictoria.asked[0])
+        self.assertIn('haproxy_proxy_name=~"tak_.*"', FakeVictoria.asked[0])
+        self.assertIn('haproxy_service_name!~"FRONTEND|BACKEND"', FakeVictoria.asked[0])
 
     def test_commits_a_second(self):
         FakeVictoria.answers = {ctn.NUMBERS['commits'][0].format(h='pg-1'): ['8.3466']}

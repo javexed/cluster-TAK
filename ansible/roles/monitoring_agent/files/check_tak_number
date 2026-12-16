@@ -7,8 +7,10 @@ on 127.0.0.1 only. What it can say is fixed here; the name only picks the series
 
     check_tak_number clients <TAK host>       TAK clients connected to it: the sessions HAProxy
                                               holds to it in tak_cot (8089), on the load balancers
-    check_tak_number sessions <load balancer> the sessions open on its HAProxy (not its stats page);
-                                              the one holding the address has them
+    check_tak_number sessions <load balancer> the sessions its HAProxy holds to the TAK hosts (CoT,
+                                              API, enrolment), server by server, which match the
+                                              connections open (HAProxy's FRONTEND total does not:
+                                              32 against 14 in the lab). The one with the address has them
     check_tak_number commits <database VM>    transactions committed per second, over 5 minutes;
                                               the leader has them
     [<VictoriaMetrics address>] as a third argument, for tests.
@@ -25,7 +27,8 @@ OK, UNKNOWN = 0, 3
 NUMBERS = {
     'clients': ('sum(haproxy_sessions_count{{haproxy_proxy_name="tak_cot",haproxy_service_name="{h}"}})',
                 'clients', 0, ('TAK client connected', 'TAK clients connected')),
-    'sessions': ('sum(haproxy_sessions_count{{host_name="{h}",haproxy_service_name="FRONTEND",haproxy_proxy_name!="stats"}})',
+    'sessions': ('sum(haproxy_sessions_count{{host_name="{h}",haproxy_proxy_name=~"tak_.*",'
+                 'haproxy_service_name!~"FRONTEND|BACKEND"}})',
                  'sessions', 0, ('session open', 'sessions open')),
     'commits': ('sum(rate(postgresql_commits_total{{host_name="{h}"}}[5m]))',
                 'commits/s', 1, ('commit a second', 'commits a second')),
