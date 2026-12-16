@@ -14,7 +14,7 @@
     quiet: true
   no_log: true
 
-- name: unzip, for Grafana's plugin
+- name: unzip, for Grafana's plugins
   ansible.builtin.apt:
     name: unzip
     update_cache: true
@@ -182,47 +182,62 @@
   no_log: true
   notify: Restart grafana
 
-- name: The VictoriaLogs data source plugin
+# Grafana's plugins (grafana_plugins), pinned: each package fetched once, checked against its
+# sha256, and named by its version so a new one is fetched beside the old.
+- name: Grafana's plugins
   ansible.builtin.get_url:
-    url: "{{ victorialogs_datasource_url }}"
-    dest: /var/cache/{{ victorialogs_datasource_url | basename }}
-    checksum: "sha256:{{ victorialogs_datasource_sha256 }}"
+    url: "{{ item.url }}"
+    dest: /var/cache/grafana-plugin-{{ item.id }}-{{ item.version }}.zip
+    checksum: "sha256:{{ item.sha256 }}"
     mode: '0644'
+  loop: "{{ grafana_plugins }}"
+  loop_control:
+    label: "{{ item.id }} {{ item.version }}"
 
 # One version in the plugin directory: a new one replaces the old.
-- name: The plugin's version installed
+- name: The plugins' versions installed
   ansible.builtin.slurp:
-    src: /var/lib/grafana/plugins/victoriametrics-logs-datasource/plugin.json
-  register: vl_plugin_json
+    src: /var/lib/grafana/plugins/{{ item.id }}/plugin.json
+  loop: "{{ grafana_plugins }}"
+  loop_control:
+    label: "{{ item.id }}"
+  register: grafana_plugin_json
   failed_when: false
 
-- name: Replaced by the pinned version
+# Grafana makes it when it first starts; the plugins go in before.
+- name: Grafana's plugin directory
+  ansible.builtin.file:
+    path: /var/lib/grafana/plugins
+    state: directory
+    owner: grafana
+    group: grafana
+    mode: '0755'
+
+- name: A plugin not at its pinned version removed
+  ansible.builtin.file:
+    path: /var/lib/grafana/plugins/{{ item.item.id }}
+    state: absent
+  loop: "{{ grafana_plugin_json.results }}"
+  loop_control:
+    label: "{{ item.item.id }}"
   when: >-
-    vl_plugin_json.content is not defined
-    or (vl_plugin_json.content | b64decode | from_json).info.version != victorialogs_datasource_version
-  block:
-    - name: The old one removed
-      ansible.builtin.file:
-        path: /var/lib/grafana/plugins/victoriametrics-logs-datasource
-        state: absent
+    item.content is defined
+    and (item.content | b64decode | from_json).info.version != item.item.version
 
-    # Grafana makes it when it first starts; the plugin goes in before.
-    - name: Grafana's plugin directory
-      ansible.builtin.file:
-        path: /var/lib/grafana/plugins
-        state: directory
-        owner: grafana
-        group: grafana
-        mode: '0755'
-
-    - name: The pinned one unpacked
-      ansible.builtin.unarchive:
-        src: /var/cache/{{ victorialogs_datasource_url | basename }}
-        dest: /var/lib/grafana/plugins
-        remote_src: true
-        owner: grafana
-        group: grafana
-      notify: Restart grafana
+- name: The pinned version unpacked
+  ansible.builtin.unarchive:
+    src: /var/cache/grafana-plugin-{{ item.item.id }}-{{ item.item.version }}.zip
+    dest: /var/lib/grafana/plugins
+    remote_src: true
+    owner: grafana
+    group: grafana
+  loop: "{{ grafana_plugin_json.results }}"
+  loop_control:
+    label: "{{ item.item.id }} {{ item.item.version }}"
+  when: >-
+    item.content is not defined
+    or (item.content | b64decode | from_json).info.version != item.item.version
+  notify: Restart grafana
 
 - name: The data sources and the dashboards' provider
   ansible.builtin.template:

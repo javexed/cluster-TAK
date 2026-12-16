@@ -285,6 +285,13 @@ once the collectors have it).
   rest. Requests, errors, latency and the service graph on **Services** are counted from every
   trace, before that choice. Changing these restarts the gateway only (`--tags monitoring
   --limit observability`), not TAK.
+- **Failures and performance**, as Application Insights' pages of those names: failed requests
+  by operation, by HTTP response code and by exception type; operations by p50, p95 and p99;
+  a heatmap of request durations; calls out to the database and other services; and the failed
+  and slow traces behind them (click an operation to narrow them to it). **Traces Drilldown**
+  (Explore > Drilldown > Traces) breaks the kept traces down by any attribute. The dashboard's
+  counts are of every request; its trace lists and Traces Drilldown see only the kept traces,
+  so Drilldown's rates count every failed and slow request but only a share of the rest.
 - **What recording every trace costs** (lab, 3 members, 150 clients for 20 minutes, 10 % then
   100 %): TAK's CPU 0.75 to 0.78 cores over the three members, within the minute-to-minute
   spread; delivery latency no worse; 4 to 40 spans/s into the observability VM, where the

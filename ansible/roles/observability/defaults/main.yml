@@ -37,6 +37,36 @@ grafana_url: "https://github.com/grafana/grafana/releases/download/v{{ grafana_v
 victorialogs_datasource_version: 0.35.0
 victorialogs_datasource_sha256: feac5315721788cb7985018c84e2d5ce777d354eac8697cbc76431e467760688
 victorialogs_datasource_url: "https://github.com/VictoriaMetrics/victorialogs-datasource/releases/download/v{{ victorialogs_datasource_version }}/victoriametrics-logs-datasource-v{{ victorialogs_datasource_version }}.zip"
+# Left alone, Grafana 13 downloads plugins from grafana.com at each start: Traces Drilldown, which
+# it does not ship, and newer Prometheus and Tempo data sources than those it ships, unpinned. The
+# role installs these, pinned, and Grafana downloads nothing (grafana.ini), with or without the
+# internet. From the plugins' GitHub releases: the packages of grafana.com's catalogue, whose
+# sha256 these are.
+grafana_prometheus_version: 13.3.2
+grafana_prometheus_sha256: e4a7abf4b3a6fc56bfae0dce56868941555b7107376ac516644d45df6aa5e60f
+grafana_tempo_version: 13.5.1
+grafana_tempo_sha256: ff756a9be1371f1afae5d19b788a96cb7284685677c549f2db4c277995178759
+grafana_exploretraces_version: 3.2.1
+grafana_exploretraces_sha256: 27dc3ea1a683e674b517cfe4528461e22d1442d042be727c5f298078af7792d6
+grafana_plugins:
+  - id: victoriametrics-logs-datasource
+    version: "{{ victorialogs_datasource_version }}"
+    sha256: "{{ victorialogs_datasource_sha256 }}"
+    url: "{{ victorialogs_datasource_url }}"
+  - id: prometheus
+    version: "{{ grafana_prometheus_version }}"
+    sha256: "{{ grafana_prometheus_sha256 }}"
+    url: "https://github.com/grafana/grafana-prometheus-datasource/releases/download/v{{ grafana_prometheus_version }}/prometheus-{{ grafana_prometheus_version }}.linux_amd64.zip"
+  - id: tempo
+    version: "{{ grafana_tempo_version }}"
+    sha256: "{{ grafana_tempo_sha256 }}"
+    url: "https://github.com/grafana/grafana-tempo-datasource/releases/download/v{{ grafana_tempo_version }}/tempo-{{ grafana_tempo_version }}.linux_amd64.zip"
+  # Traces Drilldown (Explore > Drilldown > Traces): rates, errors and durations of the traces
+  # Tempo kept, broken down by any attribute, and the traces behind each.
+  - id: grafana-exploretraces-app
+    version: "{{ grafana_exploretraces_version }}"
+    sha256: "{{ grafana_exploretraces_sha256 }}"
+    url: "https://github.com/grafana/traces-drilldown/releases/download/v{{ grafana_exploretraces_version }}/grafana-exploretraces-app-{{ grafana_exploretraces_version }}.zip"
 
 # The stores' ports, on 127.0.0.1.
 victoriametrics_port: 8428

@@ -54,6 +54,14 @@ connectors:
         buckets: [2ms, 4ms, 8ms, 16ms, 32ms, 64ms, 128ms, 256ms, 512ms, 1s, 2s, 4s, 8s, 16s]
     metrics_flush_interval: 30s
     metrics_expiration: 10m
+    # Failures by HTTP response code, and exceptions by type (the Java agent records each as
+    # an event on its span): the Failures and performance dashboard.
+    dimensions:
+      - name: http.response.status_code
+    events:
+      enabled: true
+      dimensions:
+        - name: exception.type
   service_graph:
     latency_histogram_buckets: [2ms, 4ms, 8ms, 16ms, 32ms, 64ms, 128ms, 256ms, 512ms, 1s, 2s, 4s, 8s, 16s]
     store: {ttl: 5s, max_items: 10000}

@@ -61,6 +61,12 @@ class Gateway(unittest.TestCase):
         st = render()['processors']['transform/traces']['metric_statements']
         self.assertTrue(any('keep_keys(resource.attributes' in s and '"service.name"' in s for s in st))
 
+    def test_span_metrics_by_response_code_and_exception(self):
+        sm = render()['connectors']['span_metrics']
+        self.assertIn('http.response.status_code', [d['name'] for d in sm['dimensions']])
+        self.assertTrue(sm['events']['enabled'])
+        self.assertIn('exception.type', [d['name'] for d in sm['events']['dimensions']])
+
 
 if __name__ == '__main__':
     unittest.main()

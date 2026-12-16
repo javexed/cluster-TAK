@@ -639,9 +639,13 @@ asked, and get none of this):
   error and latency metrics and a service graph, written to VictoriaMetrics, then sends Tempo
   those with an error, those slower than `observability_trace_slow_ms` and
   `observability_trace_keep_percent` of the rest (tail sampling). Grafana (port 3000, from the
-  console's networks and the management VM) has the three as provisioned datasources and four
-  provisioned dashboards in a "TAK cluster" folder: Cluster overview, Logs, PostgreSQL and
-  Services. The admin password is `grafana_admin_password`, set by the role, so nobody can claim
+  console's networks and the management VM) has the three as provisioned datasources and
+  provisioned dashboards in a "TAK cluster" folder: Cluster overview, Logs, PostgreSQL, HAProxy,
+  TAK JVMs, Services, and Failures and performance (failed requests by operation, response code
+  and exception, operations by duration, dependency calls, and the traces behind each, as
+  Application Insights' Failures and Performance pages). Its plugins, Traces Drilldown among them,
+  are installed pinned by the role (`grafana_plugins`); Grafana itself downloads none, so a
+  cluster without internet has the same Grafana. The admin password is `grafana_admin_password`, set by the role, so nobody can claim
   the account by opening the page first; sign-up is off.
 - **In the console:** `cluster-ops.yml` lists both in `/etc/infratak/cluster-ops.json`
   (`monitoring`), and infra-TAK shows a menu entry for each under Cluster operations. The page
