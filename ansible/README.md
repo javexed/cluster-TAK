@@ -277,8 +277,19 @@ once the collectors have it).
 - **How**: `JAVA_TOOL_OPTIONS` in a systemd drop-in per component unit
   (`takserver-<component>.service.d/otel.conf`), so TAK's own scripts stay untouched. The agent
   sends to the collector on the same VM (127.0.0.1:4318), which sends on with the rest.
-  `otel_java_trace_ratio` (0.1) is the share of new traces kept. TAK's log files already go
+  `otel_java_trace_ratio` (1.0) is the share of requests traced. TAK's log files already go
   through the collector, so the agent sends no logs.
+- **Which traces are kept** is decided on the observability VM, once each trace has finished
+  (tail sampling in the gateway): every trace with an error, every trace slower than
+  `observability_trace_slow_ms` (1000), and `observability_trace_keep_percent` (10) of the
+  rest. Requests, errors, latency and the service graph on **Services** are counted from every
+  trace, before that choice. Changing these restarts the gateway only (`--tags monitoring
+  --limit observability`), not TAK.
+- **What recording every trace costs** (lab, 3 members, 150 clients for 20 minutes, 10 % then
+  100 %): TAK's CPU 0.75 to 0.78 cores over the three members, within the minute-to-minute
+  spread; delivery latency no worse; 4 to 40 spans/s into the observability VM, where the
+  gateway and Tempo stay under 0.1 core. CoT streaming is not traced per message, so a load
+  heavy on TAK's web API makes more spans than this one.
 - **Turning it on or off restarts the members one at a time** (`tasks/cluster_member_restart.yml`:
   drained, stopped, started, healthy), while the others serve.
 - **The agent jar** (pinned version and sha256 in `roles/otel_java/defaults`) is fetched once to

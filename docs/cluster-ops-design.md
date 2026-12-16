@@ -635,8 +635,10 @@ asked, and get none of this):
 - **The observability VM** runs no Docker: each piece is a pinned release, checked against its
   sha256, under systemd. An OpenTelemetry Collector gateway takes OTLP on 4317 and 4318 (ufw:
   the cluster's VMs only) and writes metrics to VictoriaMetrics, logs to VictoriaLogs and traces
-  to Tempo, all three listening on loopback only. Tempo turns traces into request, error and
-  latency metrics and a service graph, written to VictoriaMetrics. Grafana (port 3000, from the
+  to Tempo, all three listening on loopback only. The gateway counts every trace into request,
+  error and latency metrics and a service graph, written to VictoriaMetrics, then sends Tempo
+  those with an error, those slower than `observability_trace_slow_ms` and
+  `observability_trace_keep_percent` of the rest (tail sampling). Grafana (port 3000, from the
   console's networks and the management VM) has the three as provisioned datasources and four
   provisioned dashboards in a "TAK cluster" folder: Cluster overview, Logs, PostgreSQL and
   Services. The admin password is `grafana_admin_password`, set by the role, so nobody can claim
