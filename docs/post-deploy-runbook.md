@@ -10,7 +10,7 @@ re-pull and re-pin before you run it.
 
 ---
 
-> **No automation layer this time.** The earlier runbook was the manual reference behind
+> **No automation layer this time.** The earlier cluster runbook was the manual reference behind
 > `tak-cluster-control`'s `bootstrap.sh`. There is no coordinator in the basic build and nothing
 > to orchestrate across hosts — you log into one box and work through the console, which is what
 > infra-TAK is designed for. The stages below *are* the procedure, not a description of one.
@@ -43,7 +43,7 @@ certificate mode and the absence of a public IP.
 | Working egress | `egressMode = 'onprem'`. Nothing installs without it, and under forced tunnelling that means your egress firewalls must already allow github.com, Docker Hub, ghcr.io, download.docker.com and the Ubuntu archives. |
 | The VNet peering that makes the route work | A 0.0.0.0/0 route to `VirtualNetworkGateway` needs that gateway reachable from this VNet — normally a peering to the hub with `allowGatewayTransit` there and `useRemoteGateways` here. **Not created by this template.** |
 | SSH from `mgmtSourcePrefix` | There are no public IPs; you arrive over ExpressRoute or VPN. |
-| Enterprise root CA on devices | Already done — installed on the devices (earlier). Nothing to do here; noted because it is what makes 8446 work. |
+| Enterprise root CA on devices | Devices must already trust it (pushed by MDM, for example): that is what makes a private-CA certificate on 8446 work. Confirm it before Stage 8. |
 
 ### Bicep parameters for the basic build
 
@@ -310,9 +310,9 @@ syslog/CEF shipping to the WORM storage account with the 365-day retention floor
 
 **Retention.** Set the TAK Server retention policy per class, then Guard Dog → **Diagnose** and
 **Run Retention Now** to prove it actually deletes. The console warns on every page while no
-policy is set, and Guard Dog alerts if retention silently stops. the existing TAK Server has retention **off
-entirely** today, so these will be the first deletions the estate has ever performed — confirm
-the periods with your records owner before you turn it on.
+policy is set, and Guard Dog alerts if retention silently stops. If the server this replaces ran with
+retention **off**, these will be the first deletions it has ever made — confirm the periods with
+whoever owns your records policy before you turn it on.
 
 **Backups.** Scheduled full-stack snapshots with database dumps, plus Azure Backup on the VM,
 plus the Flexible Server's own PITR. Then **perform a restore.** With no HA, restore-from-snapshot
@@ -323,10 +323,10 @@ plus the Flexible Server's own PITR. Then **perform a restore.** With no HA, res
 ## Stage 8 — enrolment
 
 1. 8446 serves the **enterprise PKI certificate** — the same one as the console.
-2. Devices validate it against their **system** trust store, and the enterprise root CA is already
-   installed on the devices — which is what makes a private-CA certificate on 8446 work here.
-   infra-TAK's own documentation warns that without that anchor, phones refuse QR enrolment and
-   CloudTAK refuses to log in; it is the reason this was a gating question in September.
+2. Devices validate it against their **system** trust store, so the enterprise root CA has to be
+   installed on them (by MDM, for example) — that is what makes a private-CA certificate on 8446
+   work. infra-TAK's own documentation warns that without that anchor, phones refuse QR enrolment
+   and CloudTAK refuses to log in, so confirm it before enrolling anyone.
 3. ATAK and TAK Aware: QR from TAK Portal.
 4. **iTAK: file upload, not QR.** Its in-app scanner decodes only the 4-field quick-connect CSV
    (`desc,host,port,protocol`). Camera scan → download → Settings → Network → Servers → + →
@@ -368,7 +368,7 @@ plus the Flexible Server's own PITR. Then **perform a restore.** With no HA, res
 ## What is deliberately not in here
 
 The cluster conversion — Docker overlay network, split role containers, `TAKIgniteConfig.xml`
-per node, NATS, HAProxy, `tak-coherence` — was stage 6 of the earlier runbook and is now
+per node, NATS, HAProxy, `tak-coherence` — was stage 6 of the earlier cluster runbook and is now
 dormant. It lives in the archived `tak-cluster-control` repo, tagged against infra-TAK
 v10.3.5-alpha and TAK 5.6-RELEASE-22, and **it will need re-verifying rather than resuming**: the
 upstream surface it reaches into moved from 393 to 519 `docker` argv sites in six weeks.

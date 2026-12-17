@@ -91,18 +91,18 @@ TAK **5.6-RELEASE-22**, not deleted. See §5 for what that archive is worth over
   to trust it.
 - **T1/T2 lab test goes ahead** — see §5.
 
-**Closed earlier:** the MDM trust anchor (earlier — **the enterprise root CA is already installed on
-the devices**, which is why T7 was dropped; server-side the certificate is simply uploaded, and
+**Closed earlier:** the device trust anchor (where the devices already trust the enterprise root CA,
+pushed by MDM for example, T7 is not needed: server-side the certificate is simply uploaded, and
 device-side trust is already in place) · OS (Ubuntu 24.04 is supported upstream, with an in-place
-22.04 → 24.04 path) · public IP (no — PLS ingress) · region · the AGPL/CLA questions
-(upstream contribution only, not the deploy).
+22.04 → 24.04 path) · public IP (no — PLS ingress) · region · licence questions: AGPL and the CLA
+concern upstream contributions only, not the deploy.
 
 **Still outstanding — neither blocks the start of the build:**
 
 | # | Decision | Owner | Recommendation |
 |---|---|---|---|
 | **0.2** | **Module scope** — CloudTAK, MediaMTX / TAK Video Restreamer, Node-RED, Federation Hub, WebODM, ATLAS: in or out? | owner | Start with Authentik + TAK Portal only; add from the console's Marketplace once the core soaks. Drives VM size and ~12 NSG rules. |
-| **0.4** | **Data retention periods per class** | records management | Needed for Phase 6 config, not for the build. TAK retention is currently **off entirely** on the existing TAK Server — nothing is ever deleted, so these will be the estate's first deletions. |
+| **0.4** | **Data retention periods per class** | records management | Needed for Phase 6 config, not for the build. If the TAK Server it replaces runs with retention off, nothing has ever been deleted, and these will be the first deletions. |
 | **0.5** | ~~Egress model~~ — **decided 2026-11-25: forced tunnelling** (`egressMode = 'onprem'`), 0.0.0.0/0 out through the on-prem egress firewalls. No Azure public address anywhere. | — | **Closed.** Two things it depends on are now the open items: the route has to reach the gateway or appliance (peering to the hub, not to the firewalls), and the address space has to be clear of on-prem — including **Docker's own bridge pools**, which default to `172.17.0.0/12`. |
 
 ### The 5.8 schema hazard — the one thing to carry into every stage
@@ -179,8 +179,8 @@ likely to silently undo our work.
 ### Phase 5 — port what's ours (≈2 days)
 
 Event links (shared QR), group management beyond TAK Portal, bulk user import, enterprise truststore
-packaging. Everything else the old tooling does is covered by TAK Portal — **port the four gaps and
-retire it.** Build them as console Marketplace modules (`modules/<key>.py` +
+packaging: whatever the tooling it replaces does that TAK Portal does not. **Port those gaps and
+retire the old tooling.** Build them as console Marketplace modules (`modules/<key>.py` +
 `templates/<key>.html`, contract in `docs/MODULE-DEVELOPMENT.md`) so they survive upstream
 updates rather than being re-applied after each one.
 
@@ -197,8 +197,8 @@ Server retention policy per decision 0.4, Guard Dog → Diagnose to prove retent
 deletes, scheduled full-stack backups with DB dumps, Azure Backup on the VM, and the printable
 readiness report.
 
-This is where the basic build earns its keep: every gap we reported to infosec earlier is
-closed by features we now simply switch on.
+This is where the basic build earns its keep: the gaps a security review raises against a
+hand-built TAK Server are closed by features we now simply switch on.
 
 **Exit criterion:** an admin action appears in the audit log with the right Entra identity, in
 Log Analytics, within the hour.
@@ -208,7 +208,7 @@ Log Analytics, within the hour.
 Five devices across ATAK, iTAK and WinTAK in parallel with the existing TAK Server. Soak a week watching Guard
 Dog, disk, retention. **Reboot test — confirm everything returns unattended; this has never been
 run.** Then re-enrol the rest: at ~20 devices this is a non-event, and it is the reason to
-migrate now rather than at 200. Decommission the existing TAK Server after an agreed overlap, keeping a database
+migrate now rather than at 200. Decommission the old server after an agreed overlap, keeping a database
 archive for the retention period.
 
 ### Phase 8 — living with it
@@ -279,15 +279,15 @@ D13, S1–S4) move to an appendix in the archived register.
 | 2 — Base install + console TLS | 0.5 day |
 | 3 — TAK Server + managed DB | 1 day |
 | 4 — Identity | 1 day |
-| 5 — Port our four gaps | 2 days |
+| 5 — Port the gaps | 2 days |
 | 6 — Hardening / audit / retention | 1 day |
 | 7 — Pilot + cutover | 1–2 weeks elapsed |
 | **Total** | **~6 working days, ~3 weeks including soak** |
 
 Against 8–10 weeks for the cluster. Phase 0 testing effectively disappears: T1, T2, T3, T5 and
 T6 were all overlay and Ignite tests that do not apply to one box, T4 was the second-node-against-
-a-populated-schema test, and T7 — the 8446 trust-anchor test — was dropped earlier when the
-the enterprise root CA turned out to be on every device already. What replaces it is the explicit schema
+a-populated-schema test, and T7 — the 8446 trust-anchor test — is not needed where the devices
+already trust the enterprise root CA. What replaces it is the explicit schema
 check in Phase 3, which is cheap and non-negotiable.
 
 The T1/T2 lab (§5) is **two days in parallel**, not on this critical path.

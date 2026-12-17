@@ -195,7 +195,7 @@ param pgPrivateDnsZoneId = ''
 param vmSize = 'Standard_D2s_v5'
 
 // Routing on the spoke is the platform team's. We neither create a route table nor touch
-// theirs. NOT YET CONFIRMED whether ORG-DEV-TAK carries one: with no route table the VM
+// theirs. Check whether yours carries one: with no route table the VM
 // egresses straight to the internet through Azure's default route, which is a different
 // security posture from forced tunnelling and changes nothing in this template but changes
 // what the deploy can reach.
