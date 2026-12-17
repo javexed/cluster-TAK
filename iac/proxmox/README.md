@@ -104,8 +104,11 @@ cd ../..
 - **where infra-TAK comes from** (`infratak_repo`, `infratak_version`,
   `infratak_version_str`). A cluster needs infra-TAK with cluster support - Guard Dog watching
   the cluster on every member, and the Cluster operations page - which the pinned release does
-  not have yet. The answer is checked there and then with a shallow clone, and the infra-TAK
-  role refuses a cluster on a clone without it. A single server keeps the pinned release.
+  not have yet. It offers branch `cluster/v10.4.15` of
+  [`javexed/infra-TAK`](https://github.com/javexed/infra-TAK/tree/cluster/v10.4.15): the
+  cluster work on infra-TAK v10.4.15-alpha, the build this repository's cluster was tested
+  on. The answer is checked there and then with a shallow clone, and the infra-TAK role
+  refuses a cluster on a clone without it. A single server keeps the pinned release.
 
 `site.yml` checks the vault before it touches a VM and names every secret it would need and
 cannot find. `provision.sh` can also run a cluster's stages one at a time (`database`,

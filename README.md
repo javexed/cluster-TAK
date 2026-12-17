@@ -10,7 +10,9 @@ behind two load balancers, a management VM with the console's Cluster operations
 Proxmox a Patroni database and an observability VM. On Proxmox the scripts build the cluster
 end to end (`iac/proxmox/README.md`, "Building a cluster"); its parts are lab-tested (design and
 results in `docs/cluster-ops-design.md`). It needs infra-TAK with cluster support, which
-`configure.sh` asks for. The Azure cluster (`main.cluster.example.bicepparam`) is written but
+`configure.sh` asks for: branch
+[`cluster/v10.4.15`](https://github.com/javexed/infra-TAK/tree/cluster/v10.4.15) of
+`javexed/infra-TAK`, the cluster work on infra-TAK v10.4.15-alpha, until upstream has it. The Azure cluster (`main.cluster.example.bicepparam`) is written but
 has not been built.
 
 ## Layout

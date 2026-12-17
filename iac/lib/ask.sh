@@ -448,6 +448,11 @@ ask_lab_dns() {
 # write with
 #   set_site_var infratak_repo "\"$INFRATAK_REPO\""   (and infratak_version, infratak_version_str)
 # A single server keeps the pinned release: the caller does not ask, and unsets the three.
+# Offered when there is no earlier answer: the public branch with the cluster work on
+# infra-TAK v10.4.15-alpha (the series offered upstream), the one this repository's cluster
+# was tested on.
+INFRATAK_CLUSTER_REPO_DEFAULT="https://github.com/javexed/infra-TAK.git"
+INFRATAK_CLUSTER_REF_DEFAULT="cluster/v10.4.15"
 ask_infratak_source() {
   local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
   local defaults="$root/ansible/inventory/group_vars/all/10-defaults.yml" tmp version keep
@@ -456,10 +461,11 @@ ask_infratak_source() {
   pinned_ref="$(sed -nE 's/^infratak_version:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
   note "A cluster needs infra-TAK with cluster support: Guard Dog watching the cluster on every"
   note "member, and the Cluster operations page. The pinned release ($pinned_ref) has neither"
-  note "yet: give a repository and branch or tag that does."
+  note "yet: give a repository and branch or tag that does. Offered: $INFRATAK_CLUSTER_REF_DEFAULT"
+  note "of $INFRATAK_CLUSTER_REPO_DEFAULT, the cluster work on infra-TAK v10.4.15-alpha."
   while true; do
-    ask INFRATAK_REPO "infra-TAK repository (git URL)" "${INFRATAK_REPO:-$pinned_repo}"
-    ask INFRATAK_REF "Branch or tag" "${INFRATAK_REF:-$pinned_ref}"
+    ask INFRATAK_REPO "infra-TAK repository (git URL)" "${INFRATAK_REPO:-$INFRATAK_CLUSTER_REPO_DEFAULT}"
+    ask INFRATAK_REF "Branch or tag" "${INFRATAK_REF:-$INFRATAK_CLUSTER_REF_DEFAULT}"
     tmp="$(mktemp -d)"
     if ! git clone --quiet --depth 1 --branch "$INFRATAK_REF" -- "$INFRATAK_REPO" "$tmp/infra-TAK" 2>/dev/null; then
       rm -rf -- "$tmp"
