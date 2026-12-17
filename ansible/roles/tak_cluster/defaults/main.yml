@@ -1,6 +1,6 @@
 ---
 # The native TAK cluster (cluster_mode): what turns the standalone TAK installs on the
-# tak_hosts into one cluster. Proven in the lab first (the lab tools/ignite, 2026-11/12).
+# tak_hosts into one cluster. Proven in the lab first (2026-11/12).
 #
 #   overlay   a VXLAN overlay between the members (unicast, head-end replication), with an
 #             address per member: Ignite's discovery multicast and NATS ride inside it
@@ -57,6 +57,6 @@ tak_second_config: true
 # Dog after retention. TAK's plugin manager looks for Ignite at 127.0.0.1:47500 only (5.8 and
 # 5.9); a systemd-socket-proxyd relay hands that to the primary's Ignite on the overlay, and
 # TAK's localcluster profile puts it in cluster mode. Plugin jars go in /opt/tak/lib on the
-# primary. Lab: ~/the lab tools/plugin-pingpong.
+# primary. Proven in the lab with a test plugin.
 tak_cluster_plugins: false
 

@@ -2,14 +2,14 @@
 
 Status: **draft for review** (2026-12-07). The runner and operations 1-3 and 7 are built and
 tested on the lab (`ansible/cluster-*.yml`, `ansible/roles/cluster_ops`). The infra-TAK page is
-built (infra-TAK review PR 9) and installed on the management VM by `cluster-ops.yml`.
+built (in the infra-TAK cluster branch) and installed on the management VM by `cluster-ops.yml`.
 
 ## Why
 
 On a native TAK Server cluster, infra-TAK's console sees one host. Rotating a CA, upgrading,
 restarting, or changing CoreConfig, users or plugins from it changes one member of a cluster
 whose CA, users, database and configuration are shared, and breaks it. The console guard
-(infra-TAK review PR 7) refuses those actions on a member. This design is the other half:
+(infra-TAK, in the same branch) refuses those actions on a member. This design is the other half:
 do them properly, for all members at once, from one place.
 
 ## Goal and limits
@@ -51,7 +51,7 @@ it to draw the page; only root can change it). Example:
 ```json
 {
   "version": 1,
-  "cluster": "tak-lab",
+  "cluster": "tak-cluster",
   "inventory": "/opt/tak-deploy/ansible/inventory/cluster.yml",
   "playbook_dir": "/opt/tak-deploy/ansible/cluster-ops",
   "operations": [
@@ -305,13 +305,13 @@ strict minority.
 **Lab (2026-12-07):** a fifth member added to the running four and removed again, with the
 cluster's address answering on every 2-second sample and no TAK, Ignite or NATS process on the
 four restarted; `site.yml` run again after each changes nothing on the members.
-`the lab tools/member-test.sh` repeats both.
+The lab's `member-test.sh` repeats both.
 
 ## Operation 12: CA and server certificate
 
 infra-TAK already rotates a TAK Server's CA: **Rotate Intermediate CA**, **Revoke Old CA**,
 **Rotate Root CA** and the **server certificate signer** switch, on the TAK Server page. On a
-cluster member its console refuses all four (the member guard, infra-TAK review PR 7): each acts
+cluster member its console refuses all four (the member guard): each acts
 on one host, and a cluster has one CA on every member. These operations do the same thing on the
 whole cluster, keeping infra-TAK's behaviour - the same files and names, the same steps, its
 30-day window (`CA_ROTATION_WINDOW_DAYS`) - so a cluster and a single server rotate alike.
@@ -396,7 +396,7 @@ rotation keeps only `admin` and `user`; the operations do as infra-TAK does.
 8446 is where devices enrol and where WebTAK is served, so it needs a certificate devices
 already trust. On one server infra-TAK puts Caddy's Let's Encrypt certificate, or an uploaded
 one, on 8446 itself (`install_le_cert_on_8446`: `takserver-le.jks` and its own 8446 connector)
-and keeps it renewed. A cluster member's console stands down (infra-TAK review PR 12): the
+and keeps it renewed. A cluster member's console stands down (infra-TAK's cluster branch): the
 members share one name behind the load balancers, so they need one certificate. The management
 VM's console holds it, on its Caddy page, and `web-cert` copies it to every member.
 
@@ -531,13 +531,13 @@ New connections made while a member was down received messages every time, and n
 messaging restarted. The 8 failed API calls were sent to the rebooted member by the load
 balancer: 1 as it went down, and 7 in the 30 s after it came back, when Guard Dog's `/health`
 already said 200 (messaging serves 8089) but the API did not yet listen on 8443. Guard Dog's
-`/health` on a member now requires 8443 as well (infra-TAK review PR 6).
+`/health` on a member now requires 8443 as well (infra-TAK's Guard Dog cluster support).
 
 **A member cut off the network** (the primary, three minutes, `net-cut-test.sh`). While cut
 off, the rest served without loss. After the network healed, Guard Dog's grid rejoin restarted
 the member's Ignite server while its TAK processes still ran; they came back into the grid with
 the cut-off side's state, and messaging halted on every other member (Ignite's service
-redeployment). Fixed in Guard Dog (infra-TAK review PR 6, `ea010fad`): stop the member's TAK
+redeployment). Fixed in Guard Dog (infra-TAK's Guard Dog cluster support): stop the member's TAK
 first. With the fix, 10,800 CoT messages none lost and 1,816 API calls none failed. Left for
 Guard Dog:
 
@@ -673,7 +673,7 @@ asked, and get none of this):
   only (`Domains=~<web_domain> ~<cluster name>`). Authentik's containers on the management VM ask
   it through Docker's networks (ufw: those, and the two VMs). Off, it is taken out.
 
-**Lab test** (2026-12-09; `~/the lab tools/web-cert-test.sh`, four TAK hosts behind two load
+**Lab test** (2026-12-09; the lab's `web-cert-test.sh`, four TAK hosts behind two load
 balancers): internal → custom (a test CA) → `nuthatch_allowed_from` elsewhere → internal →
 self-signed → internal, then `workstation.yml` on copies. After each step every name was fetched
 trusting only the CA it should have, and 8446 through the VIP compared by fingerprint.
@@ -708,8 +708,8 @@ trusting only the CA it should have, and 8446 through the VIP compared by finger
 
 1. **Upstream issue (open).** infra-TAK's CONTRIBUTING.md asks for an issue before anything larger
    than a bug fix, and takwerx has no issue about native clusters yet. One issue presents the whole
-   package (native-cluster support: Guard Dog on members, infra-TAK review PR 6; the console guard,
-   #7; cluster operations) and each piece then follows as its own clean PR. Drafted for review
+   package (native-cluster support: Guard Dog on members; the console guard;
+   cluster operations) and each piece then follows as its own clean PR. Drafted for review
    before it is posted.
 2. **Cluster state lives in Nuthatch, not in infra-TAK (decided, 2026-12-06).** Nuthatch
    runs on the management VM and watches the TAK hosts' ports, Patroni, etcd,
@@ -733,6 +733,6 @@ trusting only the CA it should have, and 8446 through the VIP compared by finger
 
 ## Review flow
 
-This note for review first. Then, in order: the runner and operations 1–3 in this repo (the review forge
-PR), the lab test on the witness, the infra-TAK change on a the review forge `patch/cluster-ops` branch
-(review PR), and only after approval the javexed and takwerx PRs.
+This note reviewed first. Then, in order: the runner and operations 1–3 in this repo (a reviewed
+PR), the lab test on the witness, the infra-TAK change on a `patch/cluster-ops` branch (a reviewed
+PR), and only after approval the javexed and takwerx PRs.
