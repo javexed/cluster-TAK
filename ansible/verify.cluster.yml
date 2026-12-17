@@ -9,7 +9,7 @@
 # fix it and run again.
 #
 # The primary's console, TLS and database checks, and Patroni's, are verify.yml's; this
-# runs them first. The lab's tests (the lab tools) are what break things and watch them
+# runs them first. The lab's tests are what break things and watch them
 # recover; this only looks.
 
 - name: The primary, the database and Patroni

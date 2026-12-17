@@ -26,11 +26,16 @@ iac/proxmox/*.tfstate
 iac/proxmox/*.tfstate.*
 iac/proxmox/terraform.tfvars
 iac/proxmox/terraform.tfvars.bak
+# Copies kept by hand (terraform.tfvars.pre-<change>): the same values.
+iac/proxmox/terraform.tfvars.*
+!iac/proxmox/terraform.tfvars.example
 iac/proxmox/*.auto.tfvars
 iac/*/.configure.answers
 
 # Site values: real addresses, names and the subscription id. Examples are committed.
 ansible/inventory/group_vars/all/90-site.yml
+ansible/inventory/group_vars/all/90-site.yml.*
+!ansible/inventory/group_vars/all/90-site.yml.example
 ansible/inventory/group_vars/all/91-infra.yml
 ansible/inventory/hosts.yml.bak
 ansible/.provision.answers

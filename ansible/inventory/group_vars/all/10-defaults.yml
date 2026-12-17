@@ -30,7 +30,7 @@ authentik_site: "authentik.{{ web_domain }}"
 # the management VM (mgmt_ip in tofu; the coordinator on Azure).
 cluster_ops_host_group: management
 # cluster_mode only: the infra-TAK console on that VM too, with its Cluster operations page
-# (infra-TAK with the page: the review forge infra-TAK patch/cluster-ops-page until upstream has it).
+# (infra-TAK with the page: the cluster branch, until upstream has it).
 # false = the runner only; operations are started by hand there.
 cluster_ops_console: true
 # Who may reach that console (port console_port): CIDRs, e.g. ['192.0.2.0/24']. Empty = from

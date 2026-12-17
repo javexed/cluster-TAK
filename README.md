@@ -275,6 +275,17 @@ that is gitignored, with a committed `.example` beside it:
 `90-site.yml` is yours and wins, and `99-vault.yml` is the `ansible-vault` file. Pull a
 newer version of this repo and your site values are untouched.
 
+### The leak gate
+
+`scripts/leak-scan.sh` keeps secrets and private addresses out of the repository: run
+`scripts/install-hooks.sh` once in each clone and it checks what is staged before a commit and
+what a push adds before it leaves; `ci/check.sh` and the GitHub workflow run it again. Examples
+use addresses from RFC 5737 (`192.0.2.0/24`). The only private addresses it lets through are
+this repository's own defaults, listed in the script: the Azure templates' VNet plan
+(`192.168.1.0/24`, explained in `iac/azure/main.bicep`), the Docker and overlay networks.
+A maintainer's own names (hosts, domains) come from a list outside the repository, as the
+script explains.
+
 ## Licence
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
