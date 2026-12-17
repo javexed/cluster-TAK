@@ -69,14 +69,64 @@
     daemon_reload: "{{ plugins_relay is changed or plugins_profile is changed }}"
   when: tak_runs_plugins | bool
 
+# After a whole-cluster restart the plugin manager can start before every member's messaging is
+# ready, fail to register its plugins, and never try again (files/tak-plugins-registered.sh).
+- name: The check that the plugins are registered
+  ansible.builtin.copy:
+    src: tak-plugins-registered.sh
+    dest: /usr/local/sbin/tak-plugins-registered
+    owner: root
+    group: root
+    mode: '0755'
+  when: tak_runs_plugins | bool
+
+- name: Its unit and timer (every minute)
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    owner: root
+    group: root
+    mode: '0644'
+    content: "{{ item.content }}"
+  loop:
+    - name: tak-plugins-registered.service
+      content: |
+        [Unit]
+        Description=Restart TAK's plugin manager when it could not register its plugins
+        [Service]
+        Type=oneshot
+        ExecStart=/usr/local/sbin/tak-plugins-registered
+    - name: tak-plugins-registered.timer
+      content: |
+        [Unit]
+        Description=Check every minute that TAK's plugin manager registered its plugins
+        [Timer]
+        OnBootSec=5min
+        OnUnitActiveSec=1min
+        AccuracySec=10s
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  when: tak_runs_plugins | bool
+  register: plugins_check_units
+
+- name: The check's timer running
+  ansible.builtin.systemd_service:
+    name: tak-plugins-registered.timer
+    state: started
+    enabled: true
+    daemon_reload: "{{ plugins_check_units is changed }}"
+  when: tak_runs_plugins | bool
+
 - name: No plugin manager units where plugins are off
   when: not tak_runs_plugins | bool
   block:
-    - name: Relay stopped
+    - name: Relay and the registration check stopped
       ansible.builtin.systemd_service:
-        name: tak-plugins-ignite-relay.socket
+        name: "{{ item }}"
         state: stopped
         enabled: false
+      loop: [tak-plugins-ignite-relay.socket, tak-plugins-registered.timer]
       failed_when: false
 
     - name: Relay and profile removed
@@ -87,6 +137,9 @@
         - /etc/systemd/system/tak-plugins-ignite-relay.socket
         - /etc/systemd/system/tak-plugins-ignite-relay.service
         - /etc/systemd/system/takserver-plugins.service.d/cluster.conf
+        - /etc/systemd/system/tak-plugins-registered.service
+        - /etc/systemd/system/tak-plugins-registered.timer
+        - /usr/local/sbin/tak-plugins-registered
       register: plugins_removed
 
     - name: systemd reloaded
