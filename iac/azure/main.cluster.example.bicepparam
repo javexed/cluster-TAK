@@ -26,7 +26,7 @@ param namePrefix = 'ORG-DEV-TAK-CC'
 param clusterMode = true
 // The name devices connect to, and the name that must be in the certificate SAN.
 // Changing it later means re-issuing enrolment packages to the whole fleet, so settle
-// it before Phase 1. Production is tak.example.com (confirmed).
+// it before Phase 1. Production would be, say, tak.example.com.
 param privateZoneName = 'tak-dev.example.com'
 param dnsRecordName = '@'
 

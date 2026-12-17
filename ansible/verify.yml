@@ -333,8 +333,8 @@
       ansible.builtin.debug:
         msg: >-
           Retention table present: {{ (retention_table.stdout | default('0') | trim) != '0' }}.
-          the existing TAK Server ran with retention off entirely - confirm the periods with your records owner before
-          trusting this, and prove deletion with Guard Dog -> Diagnose -> Run Retention Now.
+          A server that ran with retention off has never deleted anything - confirm the periods with
+          whoever owns your records policy before trusting this, and prove deletion with Guard Dog -> Diagnose -> Run Retention Now.
 
 - name: Deviation register - Patroni
   hosts: tak_db
