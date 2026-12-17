@@ -209,11 +209,33 @@
 
     # tak_cluster_plugins: TAK's plugin manager on the primary, in the cluster (roles/tak_cluster
     # plugins.yml). TAK's own list of plugins comes from it over Ignite.
-    - name: Plugins - the plugin manager and its Ignite relay
-      ansible.builtin.command: systemctl is-active takserver-plugins tak-plugins-ignite-relay.socket
+    - name: Plugins - the plugin manager, its Ignite relay and the registration check
+      ansible.builtin.command: >-
+        systemctl is-active takserver-plugins tak-plugins-ignite-relay.socket tak-plugins-registered.timer
       register: plugins_units
       changed_when: false
-      failed_when: plugins_units.stdout_lines != ['active', 'active']
+      failed_when: plugins_units.stdout_lines != ['active', 'active', 'active']
+      when: tak_cluster_plugins | default(false) | bool and inventory_hostname in groups['tak_primary']
+
+    # TAK lists a plugin as started even when the manager could not register it with messaging,
+    # which then sends it nothing; only the manager's log says so. The check above restarts such a
+    # manager within about five minutes (roles/tak_cluster files/tak-plugins-registered.sh). A run
+    # that started before the log was last rotated was checked on its own day.
+    - name: Plugins - the plugin manager's current run registered them with messaging
+      ansible.builtin.shell: |
+        set -o pipefail
+        awk '/Starting PluginService/ { run = 1; err = 0; started = 0 }
+             run && /error inititalizing plugins/ { err = 1 }
+             run && /Started PluginService/ { started = 1 }
+             END { print !run || (started && !err) ? "registered" : (err ? "not registered" : "starting") }' \
+          /opt/tak/logs/takserver-plugins.log
+      args:
+        executable: /bin/bash
+      register: plugins_registered
+      until: plugins_registered.stdout == 'registered'
+      retries: 12
+      delay: 30
+      changed_when: false
       when: tak_cluster_plugins | default(false) | bool and inventory_hostname in groups['tak_primary']
 
     - name: Plugins - TAK lists the plugins it runs, all started
