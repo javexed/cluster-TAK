@@ -165,7 +165,7 @@
     group: root
     mode: '0644'
     content: |
-      # Managed by infra-TAK-deploy (roles/cluster_ops): never restart a running cluster operation.
+      # Managed by cluster-TAK (roles/cluster_ops): never restart a running cluster operation.
       $nrconf{override_rc}{qr(^infratak-cluster-op@.+\.service$)} = 0;
 
 - name: The runner's unit

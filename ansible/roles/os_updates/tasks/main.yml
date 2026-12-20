@@ -39,7 +39,7 @@
     group: root
     mode: '0644'
     content: |
-      # Managed by infra-TAK-deploy (roles/os_updates, os_auto_upgrades: false).
+      # Managed by cluster-TAK (roles/os_updates, os_auto_upgrades: false).
       $nrconf{restart} = 'l';
   when:
     - not os_auto_upgrades | bool

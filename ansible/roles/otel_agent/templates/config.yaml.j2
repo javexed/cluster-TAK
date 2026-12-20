@@ -1,4 +1,4 @@
-# Managed by infra-TAK-deploy (roles/otel_agent). This VM's telemetry to the observability VM.
+# Managed by cluster-TAK (roles/otel_agent). This VM's telemetry to the observability VM.
 {% set units = otel_units[otel_role] | default([]) %}
 {% set haproxy = otel_role == 'loadbalancer' and tak_lb_stats | default(true) | bool %}
 {% set patroni = otel_role == 'database' and pg_ha | default('none') == 'patroni' %}
