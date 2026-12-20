@@ -2,7 +2,7 @@
 # Security updates waiting on this machine (monitoring-plugins' check_apt, counted as
 # apt-get dist-upgrade would install them, so new kernels count too). WARNING, not check_apt's
 # CRITICAL: a patch run is due, nothing is broken. Other updates do not alert.
-# Managed by infra-TAK-deploy (roles/monitoring_agent).
+# Managed by cluster-TAK (roles/monitoring_agent).
 out=$(/usr/lib/nagios/plugins/check_apt --dist-upgrade --only-critical --timeout=50 2>&1)
 rc=$?
 if [ "$rc" -eq 2 ]; then

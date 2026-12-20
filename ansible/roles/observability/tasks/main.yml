@@ -126,7 +126,7 @@
 # on 4317 as the gateway does. It waits, stopped, for its own (roles/otel_agent, next play).
 - name: This VM's collector out of the gateway's way until it is configured
   ansible.builtin.shell: |
-    grep -q 'Managed by infra-TAK-deploy' /etc/otelcol-contrib/config.yaml || { systemctl stop otelcol-contrib; echo stopped; }
+    grep -qE 'Managed by (cluster-TAK|infra-TAK-deploy)' /etc/otelcol-contrib/config.yaml || { systemctl stop otelcol-contrib; echo stopped; }
   register: agent_example
   changed_when: agent_example.stdout == 'stopped'
 

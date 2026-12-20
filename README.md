@@ -1,7 +1,8 @@
-# infra-TAK-deploy
+# cluster-TAK
 
 Infrastructure and configuration for a TAK estate on Azure or Proxmox, built on
 [infra-TAK](https://github.com/takwerx/infra-TAK) (AGPL-3.0-or-later, takwerx).
+Formerly `infra-TAK-deploy`: the old links redirect here.
 
 **Two builds.** The single box: one VM, stock infra-TAK, TAK Server 5.8 native against an
 external PostgreSQL 18 (Azure Database for PostgreSQL Flexible Server, or a database VM on
@@ -28,7 +29,7 @@ has not been built.
 
 | Repo | What it holds |
 |---|---|
-| **`infra-TAK-deploy`** (this one) | Everything that builds and configures the estate: `iac/`, `ansible/`, `docs/`. No upstream code. |
+| **`cluster-TAK`** (this one) | Everything that builds and configures the estate: `iac/`, `ansible/`, `docs/`. No upstream code. |
 | **[`takwerx/infra-TAK`](https://github.com/takwerx/infra-TAK)** | Upstream, on GitHub. What actually installs and runs TAK Server. We mirror it to pin a tag and to hold any patch, but we do not edit it in place. |
 
 They are deliberately separate. This repo deviates from upstream through **configuration**,
@@ -162,7 +163,7 @@ part, and the example parameter files carry `ORG` placeholders.
 
 ```bash
 git clone <this repository>
-cd infra-TAK-deploy/iac/azure
+cd cluster-TAK/iac/azure
 
 # Optional: build a parameter file by answering questions instead of editing one.
 ./configure.sh

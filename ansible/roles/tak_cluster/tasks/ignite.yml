@@ -116,7 +116,7 @@
     dest: /etc/systemd/system/{{ tak_ignite_name }}.service
     mode: '0644'
     content: |
-      # Managed by infra-TAK-deploy (roles/tak_cluster).
+      # Managed by cluster-TAK (roles/tak_cluster).
       [Unit]
       Description=Ignite server for the TAK cluster
       After=network-online.target tak-overlay.service
