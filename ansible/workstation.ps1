@@ -44,8 +44,11 @@ if ($onWindows) {
 
 $conf = Get-Content -Raw -LiteralPath (Join-Path $Bundle 'infra-tak.json') | ConvertFrom-Json
 $domain = $conf.domain
-$begin = "# BEGIN infra-TAK $domain (infra-TAK-deploy workstation.ps1)"
-$end = "# END infra-TAK $domain (infra-TAK-deploy workstation.ps1)"
+$begin = "# BEGIN infra-TAK $domain (cluster-TAK workstation.ps1)"
+$end = "# END infra-TAK $domain (cluster-TAK workstation.ps1)"
+# The block under this repository's old name, from before the rename: taken out too.
+$oldBegin = "# BEGIN infra-TAK $domain (infra-TAK-deploy workstation.ps1)"
+$oldEnd = "# END infra-TAK $domain (infra-TAK-deploy workstation.ps1)"
 $changed = @()
 
 # ---- The hosts file: our block, between its two markers, replaced or taken out.
@@ -54,8 +57,8 @@ if (Test-Path -LiteralPath $HostsFile) { $before = @(Get-Content -LiteralPath $H
 $after = New-Object System.Collections.Generic.List[string]
 $inBlock = $false
 foreach ($line in $before) {
-  if ($line -eq $begin) { $inBlock = $true; continue }
-  if ($inBlock) { if ($line -eq $end) { $inBlock = $false }; continue }
+  if ($line -eq $begin -or $line -eq $oldBegin) { $inBlock = $true; continue }
+  if ($inBlock) { if ($line -eq $end -or $line -eq $oldEnd) { $inBlock = $false }; continue }
   $after.Add($line)
 }
 if (-not $Remove) {

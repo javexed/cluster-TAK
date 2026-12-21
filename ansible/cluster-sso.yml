@@ -471,7 +471,7 @@
             dest: "{{ envfile }}"
             mode: '0600'
             content: |
-              # Managed by infra-TAK-deploy (cluster-sso.yml): Grafana signs in through Authentik.
+              # Managed by cluster-TAK (cluster-sso.yml): Grafana signs in through Authentik.
               GF_AUTH_GENERIC_OAUTH_ENABLED=true
               GF_AUTH_GENERIC_OAUTH_NAME=Authentik
               GF_AUTH_GENERIC_OAUTH_ICON=signin
@@ -506,7 +506,7 @@
             dest: "{{ dropin }}"
             mode: '0644'
             content: |
-              # Managed by infra-TAK-deploy (cluster-sso.yml).
+              # Managed by cluster-TAK (cluster-sso.yml).
               [Service]
               EnvironmentFile={{ envfile }}
           notify: Grafana restarts

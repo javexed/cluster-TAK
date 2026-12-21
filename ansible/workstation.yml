@@ -202,10 +202,19 @@
         quiet: true
       when: internal or state == 'absent'
 
-    - name: The names, in {{ hosts_file }}
+    # The block under this repository's old name, from before the rename: taken out, so the
+    # file does not end up with the names twice.
+    - name: The names under the old marker, out of {{ hosts_file }}
       ansible.builtin.blockinfile:
         path: "{{ hosts_file }}"
         marker: "# {mark} infra-TAK {{ web_domain }} (infra-TAK-deploy workstation.yml)"
+        state: absent
+      register: ws_hosts_old
+
+    - name: The names, in {{ hosts_file }}
+      ansible.builtin.blockinfile:
+        path: "{{ hosts_file }}"
+        marker: "# {mark} infra-TAK {{ web_domain }} (cluster-TAK workstation.yml)"
         block: |
           {% for e in lines %}
           {{ e.address }}  {{ e.name }}
@@ -216,7 +225,7 @@
     - name: macOS forgets the names it had looked up
       ansible.builtin.shell: dscacheutil -flushcache; killall -HUP mDNSResponder || true
       changed_when: true
-      when: ws_system == 'Darwin' and ws_hosts is changed and workstation_hosts_file is not defined
+      when: ws_system == 'Darwin' and (ws_hosts is changed or ws_hosts_old is changed) and workstation_hosts_file is not defined
 
     # Linux: a file in the anchors folder, then the store refreshed.
     - name: The console's root, trusted

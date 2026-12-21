@@ -7,7 +7,7 @@
     dest: /etc/tak-overlay.env
     mode: '0644'
     content: |
-      # Managed by infra-TAK-deploy (roles/tak_cluster).
+      # Managed by cluster-TAK (roles/tak_cluster).
       VXLAN_ID={{ tak_overlay_vxlan_id }}
       VXLAN_DEV=vxlan-tak
       BRIDGE_DEV=br-tak
@@ -29,7 +29,7 @@
     dest: /etc/systemd/system/tak-overlay.service
     mode: '0644'
     content: |
-      # Managed by infra-TAK-deploy (roles/tak_cluster).
+      # Managed by cluster-TAK (roles/tak_cluster).
       [Unit]
       Description=TAK cluster VXLAN overlay
       After=network-online.target

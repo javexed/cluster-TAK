@@ -223,7 +223,7 @@ good "Wrote inventory/hosts.yml"
 good "Wrote inventory/group_vars/all/91-infra.yml"
 if [[ "$LOCAL" == "yes" ]]; then
   note "Copy both into the TAK host's checkout before running Ansible there:"
-  note "  scp ansible/inventory/hosts.yml $ADMIN@${ADDRS[0]}:infra-TAK-deploy/ansible/inventory/"
+  note "  scp ansible/inventory/hosts.yml $ADMIN@${ADDRS[0]}:cluster-TAK/ansible/inventory/"
   note "  scp ansible/inventory/group_vars/all/91-infra.yml \\"
-  note "      $ADMIN@${ADDRS[0]}:infra-TAK-deploy/ansible/inventory/group_vars/all/"
+  note "      $ADMIN@${ADDRS[0]}:cluster-TAK/ansible/inventory/group_vars/all/"
 fi

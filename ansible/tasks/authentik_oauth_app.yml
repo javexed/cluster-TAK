@@ -16,6 +16,8 @@
     headers: { Authorization: "Bearer {{ ak_token.stdout }}" }
   loop:
     - "core/applications/?slug={{ ak_app_slug }}&superuser_full_list=true"
+    - "providers/oauth2/?page_size=100&name={{ (ak_app_name ~ ' (cluster-TAK)') | urlencode }}"
+    # This repository's old name: a provider made before the rename is found and renamed.
     - "providers/oauth2/?page_size=100&name={{ (ak_app_name ~ ' (infra-TAK-deploy)') | urlencode }}"
   register: ak_app_now
   no_log: true
@@ -25,7 +27,10 @@
 - name: "{{ ak_app_name }}: found"
   ansible.builtin.set_fact:
     ak_app_found: "{{ ak_app_now.results[0].json.results | selectattr('slug', 'equalto', ak_app_slug) | list | first | default({}) }}"
-    ak_prov_found: "{{ ak_app_now.results[1].json.results | selectattr('name', 'equalto', ak_app_name ~ ' (infra-TAK-deploy)') | list | first | default({}) }}"
+    ak_prov_found: >-
+      {{ (ak_app_now.results[1].json.results | selectattr('name', 'equalto', ak_app_name ~ ' (cluster-TAK)') | list
+          + ak_app_now.results[2].json.results | selectattr('name', 'equalto', ak_app_name ~ ' (infra-TAK-deploy)') | list)
+         | first | default({}) }}
   no_log: true
 
 - name: "{{ ak_app_name }}: taken out of Authentik"
@@ -81,7 +86,7 @@
         key: "{{ ak_parts.results[3].json.results | selectattr('name', 'equalto', 'authentik Self-signed Certificate') | list }}"
       ansible.builtin.set_fact:
         ak_provider_body:
-          name: "{{ ak_app_name }} (infra-TAK-deploy)"
+          name: "{{ ak_app_name }} (cluster-TAK)"
           authorization_flow: "{{ (implicit + auth_flows) | map(attribute='pk') | first | default('') }}"
           invalidation_flow: "{{ (inv_provider + inv_flows) | map(attribute='pk') | first | default('') }}"
           client_type: confidential
@@ -145,7 +150,7 @@
         body: "{{ ak_provider_body }}"
       when: >-
         ak_prov_found | length > 0 and (
-        p.authorization_flow != w.authorization_flow or p.invalidation_flow != w.invalidation_flow
+        p.name != w.name or p.authorization_flow != w.authorization_flow or p.invalidation_flow != w.invalidation_flow
         or p.client_type != w.client_type or p.sub_mode != w.sub_mode
         or p.include_claims_in_id_token != w.include_claims_in_id_token
         or p.issuer_mode | default('') != w.issuer_mode
