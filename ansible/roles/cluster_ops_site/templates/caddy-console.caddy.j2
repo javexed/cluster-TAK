@@ -1,0 +1,32 @@
+# Managed by cluster-TAK (roles/cluster_ops_site): Cluster operations at {{ cluster_ops_site_prefix }}/ on the
+# console's own name, signed in first ({{ 'Authentik, as the console' if cops_caddy.authentik else 'basic auth' }}).
+# Imported first in the console's site, so this route runs before the console's own.
+@cluster_ops_site path {{ cluster_ops_site_prefix }} {{ cluster_ops_site_prefix }}/*
+route @cluster_ops_site {
+{% for h in ['X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Email', 'X-Authentik-Name',
+             'X-Authentik-Uid', 'X-Authentik-Jwt', 'X-Authentik-Meta-App', 'X-Cluster-Ops-User',
+             'X-Cluster-Ops-Proxy-Auth'] %}
+    request_header -{{ h }}
+{% endfor %}
+{% if cops_caddy.authentik %}
+    forward_auth {{ cops_caddy.authentik }} {
+        uri /outpost.goauthentik.io/auth/caddy
+        copy_headers X-Authentik-Username X-Authentik-Meta-App
+        header_up X-Forwarded-Host {http.request.hostport}
+        header_up X-Forwarded-Proto {http.request.scheme}
+    }
+{% if cops_caddy.app %}
+    @cluster_ops_other_app not header X-Authentik-Meta-App {{ cops_caddy.app }}
+    respond @cluster_ops_other_app "Sign-in was checked for another application." 403
+{% endif %}
+    request_header -X-Authentik-Meta-App
+    request_header X-Cluster-Ops-User {http.request.header.X-Authentik-Username}
+{% else %}
+    basic_auth {
+        {{ cluster_ops_site_basic_user }} {{ cops_basic_hash }}
+    }
+    request_header X-Cluster-Ops-User {http.auth.user.id}
+{% endif %}
+    request_header X-Cluster-Ops-Proxy-Auth {file.{{ cops_caddy_home }}/cluster-ops-site-proxy-auth}
+    reverse_proxy 127.0.0.1:{{ cluster_ops_site_port }}
+}

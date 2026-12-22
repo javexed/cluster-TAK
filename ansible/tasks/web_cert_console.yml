@@ -53,6 +53,13 @@
   register: web_caddyfile
   failed_when: false
 
+# With a plain infra-TAK console the cluster's sites are roles/cluster_ops_site's, in an include.
+- name: The cluster's sites the Cluster operations site wrote
+  ansible.builtin.slurp:
+    src: /etc/caddy/snippets.d/50-cluster-tak-sites.caddy
+  register: web_caddy_cluster_sites
+  failed_when: false
+
 - name: The console's uploaded certificate now
   ansible.builtin.slurp:
     src: "{{ infratak_console_dir }}/.config/ssl/custom-fullchain.pem"
@@ -65,7 +72,7 @@
     settings: "{{ web_settings_raw.content | b64decode | from_json }}"
     leaf: '-----BEGIN CERTIFICATE-----[^-]+-----END CERTIFICATE-----'
     ops: "{{ web_ops_json.content | b64decode | from_json }}"
-    caddyfile: "{{ web_caddyfile.content | default('') | b64decode }}"
+    caddyfile: "{{ web_caddyfile.content | default('') | b64decode }}\n{{ web_caddy_cluster_sites.content | default('') | b64decode }}"
     monitoring_wanted: "{{ ops.monitoring | default([]) | map(attribute='site', default=none) | select | map(attribute='name') | list }}"
     wanted: "{{ ([ops.web_cert.name] if ops.web_cert | default(none) else []) + monitoring_wanted }}"
     served: "{{ caddyfile | regex_findall('(?m)^([a-z0-9][a-z0-9.-]*[a-z0-9]) \\{$') }}"
@@ -178,6 +185,16 @@
       delay: 5
       changed_when: false
 
+# The Cluster operations site's files for Caddy (roles/cluster_ops_site, which ran before this
+# and found Caddy not yet running on a first build), and with a plain infra-TAK console the
+# cluster's sites (the name devices connect to, whose certificate Caddy obtains below): written
+# now that Caddy runs in its mode, before the certificate is looked for.
+- name: The Cluster operations site in Caddy
+  ansible.builtin.include_role:
+    name: cluster_ops_site
+    tasks_from: caddy.yml
+  when: cops_cluster_sites is defined
+
 # --- the members' 8446 ---------------------------------------------------------------------
 - name: What the members serve
   ansible.builtin.slurp:
@@ -228,8 +245,32 @@
          else 'revert' if web_cert_mode in ['self-signed', 'internal'] and record.action | default('') == 'install'
          else '' }}
 
+# With a plain infra-TAK console (no cluster code) the run is started here, as the runner's own
+# page would (tasks/cluster_op_run.yml); the console of the infra-TAK cluster build starts it.
+- name: Does the console start cluster operations
+  ansible.builtin.stat:
+    path: "{{ infratak_console_dir }}/cluster_ops.py"
+  register: web_console_cluster_build
+
+- name: The members' 8446 (Cluster operations, web-cert), by the runner itself
+  when: web_members_action | length > 0 and not web_console_cluster_build.stat.exists
+  block:
+    - name: Run web-cert {{ web_members_action }}
+      ansible.builtin.include_tasks: cluster_op_run.yml
+      vars:
+        cop_op: web-cert
+        cop_vars: {web_cert_action: "{{ web_members_action }}"}
+
+    - name: It worked
+      ansible.builtin.assert:
+        that: cop_result == 'RESULT ok'
+        fail_msg: >-
+          web-cert {{ web_members_action }} (run {{ cop_run }}) did not end ok: {{ cop_result or 'no result' }}.
+          Its log: journalctl -u infratak-cluster-op@{{ cop_run }} on the management VM.
+        quiet: true
+
 - name: The members' 8446 (Cluster operations, web-cert)
-  when: web_members_action | length > 0
+  when: web_members_action | length > 0 and web_console_cluster_build.stat.exists
   block:
     - name: Start web-cert {{ web_members_action }}
       ansible.builtin.uri:
