@@ -66,12 +66,15 @@
       when: infratak_enforce_version | bool
 
     # The same files roles/infratak looks for: without them a cluster loses Guard Dog's cluster
-    # check (the load balancers go by it) and Cluster operations.
+    # check (the load balancers go by it), and, unless the deployment's own Cluster operations
+    # site serves it (cluster_ops_site), Cluster operations.
     - name: The new build has the cluster's additions
       ansible.builtin.command:
         argv: "{{ _itup_git + ['cat-file', '-e', infratak_upgrade_to ~ ':' ~ item] }}"
       become_user: "{{ infratak_console_user }}"
-      loop: [scripts/guarddog/tak-cluster-watch.sh, cluster_ops.py]
+      loop: >-
+        {{ ['scripts/guarddog/tak-cluster-watch.sh']
+           + ([] if cluster_ops_site | default(false) | bool else ['cluster_ops.py']) }}
       register: _itup_cluster_files
       failed_when: false
       changed_when: false
