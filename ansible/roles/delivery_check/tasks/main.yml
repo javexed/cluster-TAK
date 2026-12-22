@@ -1,0 +1,33 @@
+---
+# The delivery check (verify.cluster.yml, verify_delivery; settings in group_vars 10-defaults.yml):
+# files/tak-delivery-check.py and the certificate it connects with, on the management VM.
+# delivery_check_pki: the certificate, its key (unencrypted) and the CA chain, read from the
+# primary by cluster-delivery-check.yml.
+- name: The check
+  ansible.builtin.copy:
+    src: tak-delivery-check.py
+    dest: "{{ delivery_check_bin }}"
+    mode: '0755'
+
+- name: Its directory, root's only
+  ansible.builtin.file:
+    path: "{{ delivery_check_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0700'
+
+- name: Its certificate, key and the cluster's CA chain
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: "{{ delivery_check_dir }}/{{ item.file }}"
+    owner: root
+    group: root
+    mode: '0600'
+  loop:
+    - {file: client.pem, content: "{{ delivery_check_pki.cert }}"}
+    - {file: client.key, content: "{{ delivery_check_pki.key }}"}
+    - {file: ca.pem, content: "{{ delivery_check_pki.ca }}"}
+  loop_control:
+    label: "{{ item.file }}"
+  no_log: true

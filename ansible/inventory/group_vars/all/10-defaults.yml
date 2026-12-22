@@ -36,6 +36,16 @@ cluster_ops_console: true
 # Who may reach that console (port console_port): CIDRs, e.g. ['192.0.2.0/24']. Empty = from
 # anywhere, as infra-TAK's start.sh opens it. configure.sh asks.
 cluster_ops_console_allow_from: []
+# cluster_mode only: verify.cluster.yml sends CoT through every member and the cluster address
+# and fails unless every client receives every other's (a member can be up, healthy and
+# delivering nothing). From the management VM, with a certificate of its own in a TAK group of
+# its own (cluster-delivery-check.yml, run by site.yml). false = no such certificate, no check.
+verify_delivery: true
+delivery_check_name: tak-delivery-check     # the certificate's CN
+delivery_check_group: tak-delivery-check    # its TAK group: nobody else sees its reports
+delivery_check_dir: /etc/tak-delivery-check  # on the management VM, root's only
+delivery_check_bin: /usr/local/sbin/tak-delivery-check
+delivery_check_seconds: 20                  # one report a second from each client
 
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
