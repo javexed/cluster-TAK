@@ -58,6 +58,7 @@ Read-only. It reports and fails; it never repairs. Repair is `site.yml`.
 | **D8** | Guard Dog **not installed** on TAK hosts | Guard Dog on every TAK host | Update Now re-deploys it; an operator clicks Deploy | `/opt/tak-guarddog` absent |
 | **D9** | One owner for VACUUM / retention / repack | one host, one database | Guard Dog deploy or Update Now reinstates per-host timers | at most one host has the timers, and it is the nominated owner |
 | **D10** | infra-TAK pinned to v10.3.5-alpha | update whenever the console offers | Update Now | `git describe --tags` equals the pin |
+| **D10a** [cluster] | infra-TAK pinned to a build with the cluster's additions (`infratak_version`) | Update Now to takwerx's newest release | Update Now is refused on a cluster member and the management VM; upgrade with `ansible/infratak-upgrade.yml` | every console's HEAD is `infratak_version`; `/opt/infratak/cluster_ops.py` present |
 | **D11** | No public IP; FQDN mode on `tak-dev.example.com` | a public, self-detected `server_ip` | `selfheal_ip.py`, every console start | console settings still hold this host's address and the service FQDN |
 | **D12** [cluster] | VXLAN overlay, MTU 1450, `nolearning`, snooping off | a normal VNet NIC | reboot, cloud-init re-run, package update | link properties on `vxlan-tak` / `br-tak` |
 | **D13** | App Insights reachable **only** via private endpoint | public ingestion endpoint | private DNS zone link removed or VNet unlinked | ingestion hostname resolves to a private address |
