@@ -180,11 +180,28 @@
 
     # Guard Dog's cluster checks run on takclusterguard.timer: a timer with nothing left to
     # fire never checks again, and /health keeps the last answer (lab: a member cut off the
-    # overlay stayed in the load balancers).
+    # overlay stayed in the load balancers). While a check is running, the timer shows no next
+    # run until the service exits (about a second), so a read can land in that gap: read again
+    # for up to a minute before calling the timer dead.
     - name: Guard Dog - when its cluster check runs next
-      ansible.builtin.command: systemctl show takclusterguard.timer -p ActiveState -p NextElapseUSecMonotonic
+      ansible.builtin.command: >-
+        systemctl show takclusterguard.timer -p ActiveState -p NextElapseUSecMonotonic
       register: cluster_timer
       changed_when: false
+      retries: 12
+      delay: 5
+      until: >-
+        'ActiveState=active' in cluster_timer.stdout_lines
+        and 'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines
+      failed_when: false
+
+    - name: Guard Dog - what its check service is doing
+      ansible.builtin.command: systemctl show takclusterguard.service -p ActiveState -p ExecMainStartTimestamp
+      register: cluster_guard_service
+      changed_when: false
+      when: >-
+        'ActiveState=active' not in cluster_timer.stdout_lines
+        or 'NextElapseUSecMonotonic=infinity' in cluster_timer.stdout_lines
 
     - name: Guard Dog - its cluster check is due
       ansible.builtin.assert:
@@ -192,7 +209,8 @@
           - "'ActiveState=active' in cluster_timer.stdout_lines"
           - "'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines"
         fail_msg: >-
-          takclusterguard.timer on {{ inventory_hostname }} has no next run ({{ cluster_timer.stdout_lines }}):
+          takclusterguard.timer on {{ inventory_hostname }} has had no next run for a minute
+          ({{ cluster_timer.stdout_lines }}; service: {{ cluster_guard_service.stdout_lines | default([]) }}):
           Guard Dog no longer checks this member, and its /health is stale.
         quiet: true
 
