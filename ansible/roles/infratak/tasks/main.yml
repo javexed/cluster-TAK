@@ -51,12 +51,15 @@
   when: infratak_enforce_version | bool
 
 # A cluster needs infra-TAK's cluster support: Guard Dog watching the cluster on every member
-# (without it, the load balancers see no healthy member) and the Cluster operations page on the
-# management VM. configure.sh checks the source when it asks; this checks what was cloned.
+# (without it, the load balancers see no healthy member), and the Cluster operations page on the
+# management VM unless this deployment's own site serves it (cluster_ops_site). configure.sh
+# checks the source when it asks; this checks what was cloned.
 - name: Look for infra-TAK's cluster support
   ansible.builtin.stat:
     path: "{{ infratak_install_dir }}/{{ item }}"
-  loop: [scripts/guarddog/tak-cluster-watch.sh, cluster_ops.py]
+  loop: >-
+    {{ ['scripts/guarddog/tak-cluster-watch.sh']
+       + ([] if cluster_ops_site | default(true) | bool else ['cluster_ops.py']) }}
   register: cluster_support
   when: cluster_mode | bool
 

@@ -36,6 +36,10 @@ cluster_ops_console: true
 # Who may reach that console (port console_port): CIDRs, e.g. ['192.0.2.0/24']. Empty = from
 # anywhere, as infra-TAK's start.sh opens it. configure.sh asks.
 cluster_ops_console_allow_from: []
+# cluster_mode only: this deployment's own Cluster operations site on that VM
+# (roles/cluster_ops_site, at https://<console name>/cluster/). On, infra-TAK needs no Cluster
+# operations page of its own: a plain infra-TAK release with Guard Dog's cluster support will do.
+cluster_ops_site: true
 
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
