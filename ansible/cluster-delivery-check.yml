@@ -17,7 +17,7 @@
   gather_facts: false
   become: true
   vars:
-    dc_pem: /opt/tak/certs/files/{{ delivery_check_name }}.pem
+    dc_pem: /opt/tak/certs/files/{{ (delivery_check_name | default('tak-delivery-check')) }}.pem
     user_file: /opt/tak/UserAuthenticationFile.xml
   tasks:
     - name: A cluster with the delivery check on
@@ -38,7 +38,7 @@
       register: dc_issued
 
     - name: Issue it (makeCert.sh client, through the CA tool)
-      ansible.builtin.command: tak-ca-tool make-client {{ delivery_check_name | quote }}
+      ansible.builtin.command: tak-ca-tool make-client {{ (delivery_check_name | default('tak-delivery-check')) | quote }}
       when: not dc_issued.stat.exists
       changed_when: true
 
@@ -50,14 +50,14 @@
 
     - name: Its group, in the user file
       ansible.builtin.command:
-        argv: [java, -jar, utils/UserManager.jar, certmod, -g, "{{ delivery_check_group }}", "{{ dc_pem }}"]
+        argv: [java, -jar, utils/UserManager.jar, certmod, -g, "{{ (delivery_check_group | default('tak-delivery-check')) }}", "{{ dc_pem }}"]
         chdir: /opt/tak
       become_user: tak
       when: not dc_users.content | b64decode | regex_search(dc_entry)
       changed_when: true
       vars:
         dc_entry: >-
-          (?s)<User identifier="{{ delivery_check_name | regex_escape }}"[^>]*>(?:(?!</User>).)*>{{ delivery_check_group | regex_escape }}<
+          (?s)<User identifier="{{ (delivery_check_name | default('tak-delivery-check')) | regex_escape }}"[^>]*>(?:(?!</User>).)*>{{ (delivery_check_group | default('tak-delivery-check')) | regex_escape }}<
 
     - name: The key, unencrypted (TAK's certificate password, read as makeCert.sh does)
       ansible.builtin.command:
@@ -68,7 +68,7 @@
             cd /opt/tak/certs && { . ./cert-metadata.sh >/dev/null 2>&1 || true; };
             export PASS="${PASS:-atakatak}"; openssl pkey -in "files/$1.key" -passin env:PASS
           - '-'
-          - "{{ delivery_check_name }}"
+          - "{{ (delivery_check_name | default('tak-delivery-check')) }}"
       become_user: tak   # cert-metadata.sh is tak's: sourced as root it would run as root
       register: dc_key
       changed_when: false
@@ -77,7 +77,7 @@
     - name: The certificate and the CA chain
       ansible.builtin.slurp:
         src: /opt/tak/certs/files/{{ item }}
-      loop: ["{{ delivery_check_name }}.pem", root-ca.pem, ca.pem]
+      loop: ["{{ (delivery_check_name | default('tak-delivery-check')) }}.pem", root-ca.pem, ca.pem]
       register: dc_files
 
     - name: For the management VM
@@ -101,7 +101,7 @@
     # (cluster-user.yml); a member that was not running misses it.
     - name: The member's user file names it
       ansible.builtin.command: >-
-        grep -c 'identifier="{{ delivery_check_name }}"'
+        grep -c 'identifier="{{ (delivery_check_name | default('tak-delivery-check')) }}"'
         /opt/tak/UserAuthenticationFile.xml
       register: dc_member
       until: dc_member.rc == 0
@@ -115,7 +115,7 @@
         that: dc_member.rc == 0
         fail_msg: >-
           {{ inventory_hostname }}'s UserAuthenticationFile.xml has no
-          {{ delivery_check_name }} a minute after the primary's
+          {{ (delivery_check_name | default('tak-delivery-check')) }} a minute after the primary's
           got it: the member was not running, or not in the cluster. The delivery check's clients
           on it get no group, and it fails there. Check the member, then run this again.
         quiet: true

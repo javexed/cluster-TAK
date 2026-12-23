@@ -402,10 +402,10 @@
       ansible.builtin.stat:
         path: "{{ item }}"
       loop:
-        - "{{ delivery_check_bin }}"
-        - "{{ delivery_check_dir }}/client.pem"
-        - "{{ delivery_check_dir }}/client.key"
-        - "{{ delivery_check_dir }}/ca.pem"
+        - "{{ (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')) }}"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/client.pem"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/client.key"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/ca.pem"
       register: dc_files
 
     - name: Not set up here - skipped
@@ -439,9 +439,9 @@
     - name: Send and receive
       ansible.builtin.command:
         argv: >-
-          {{ ['timeout', (delivery_check_seconds | int + 90) | string, delivery_check_bin,
-              '--cert', delivery_check_dir ~ '/client.pem', '--key', delivery_check_dir ~ '/client.key',
-              '--ca', delivery_check_dir ~ '/ca.pem', '--duration', delivery_check_seconds | string, '--quiet']
+          {{ ['timeout', ((delivery_check_seconds | default(20)) | int + 90) | string, (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')),
+              '--cert', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/client.pem', '--key', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/client.key',
+              '--ca', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/ca.pem', '--duration', (delivery_check_seconds | default(20)) | string, '--quiet']
              + (['--client'] | product(dc_clients) | flatten) }}
       register: delivery
       changed_when: false

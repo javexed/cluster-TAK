@@ -6,12 +6,12 @@
 - name: The check
   ansible.builtin.copy:
     src: tak-delivery-check.py
-    dest: "{{ delivery_check_bin }}"
+    dest: "{{ (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')) }}"
     mode: '0755'
 
 - name: Its directory, root's only
   ansible.builtin.file:
-    path: "{{ delivery_check_dir }}"
+    path: "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}"
     state: directory
     owner: root
     group: root
@@ -20,7 +20,7 @@
 - name: Its certificate, key and the cluster's CA chain
   ansible.builtin.copy:
     content: "{{ item.content }}"
-    dest: "{{ delivery_check_dir }}/{{ item.file }}"
+    dest: "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/{{ item.file }}"
     owner: root
     group: root
     mode: '0600'
