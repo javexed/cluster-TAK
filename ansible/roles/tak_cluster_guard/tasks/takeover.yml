@@ -10,6 +10,20 @@
   loop: [takclusterguard.timer, takclusterguard.service, takclustercanary.service, tak-cluster-start.service]
   failed_when: false
 
+# The canary's certificate moves with it (the old Guard Dog read it from /etc/takguard/canary):
+# removing the old folder below would otherwise leave the guard's canary waiting for one.
+- name: The old canary certificate moves to the guard's folder
+  ansible.builtin.shell: |
+    set -e
+    old=/etc/takguard/canary new={{ tak_cluster_guard_canary_dir | default(tcg_etc ~ '/canary') | quote }}
+    if [ -f "$old/client.pem" ] && [ ! -f "$new/client.pem" ]; then
+      install -d -m 0700 -o root -g root "$new"
+      cp -p "$old"/client.pem "$old"/client.key "$old"/ca.pem "$new"/
+      echo moved
+    fi
+  register: tcg_canary_move
+  changed_when: "'moved' in tcg_canary_move.stdout"
+
 - name: Their files go
   ansible.builtin.file:
     path: "{{ item }}"

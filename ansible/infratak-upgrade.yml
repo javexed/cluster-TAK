@@ -110,3 +110,8 @@
   roles:
     - role: tak_lb
       when: cluster_mode | default(false) | bool
+
+# The guard's delivery canary needs a certificate on each member: a cluster built before the
+# canary has none, and one is issued here (safe to run again: an existing certificate is kept).
+- name: infra-TAK upgrade - the delivery canary's certificates
+  ansible.builtin.import_playbook: cluster-guarddog-canary.yml
