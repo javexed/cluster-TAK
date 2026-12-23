@@ -1,0 +1,87 @@
+---
+# Upgrade infra-TAK on a TAK Server cluster, one host at a time.
+#
+# A cluster's consoles run infra-TAK with the cluster's additions (Guard Dog's cluster check,
+# which the load balancers go by; Cluster operations on the management VM). The console's own
+# Update Now installs takwerx's newest release without them, so on a cluster it is refused;
+# this is the way to upgrade instead.
+#
+#   1. Snapshot the TAK members and the management VM (this playbook cannot).
+#   2. Point infratak_version (and infratak_version_str) in 90-site.yml at the new build.
+#   3. ansible-playbook -i inventory/hosts.cluster.yml infratak-upgrade.yml
+#   4. ansible-playbook -i inventory/hosts.cluster.yml verify.cluster.yml
+#
+# Only when the cluster is whole, then: the TAK secondaries one by one, the primary, and the
+# management VM last. On each: the console moves to the pinned build (tasks/infratak_upgrade_host.yml:
+# its libraries first, then the checkout and a console restart); on a member Guard Dog is then
+# deployed again from the new console, and the cluster must be whole before the next host.
+# TAK Server itself is not restarted. The first failure stops the run, the hosts not yet upgraded
+# left as they were; each host prints its way back.
+
+- name: infra-TAK upgrade - is the cluster whole
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars_files: [tasks/os_patch_vars.yml]
+  tasks:
+    - name: This is a cluster
+      ansible.builtin.assert:
+        that: cluster_mode | default(false) | bool
+        fail_msg: >-
+          Not a cluster. On a single or two server deployment infra-TAK upgrades itself:
+          the console's Update Now.
+        quiet: true
+      run_once: true
+
+    - name: The cluster is whole
+      ansible.builtin.include_tasks: tasks/os_patch_cluster_whole.yml
+
+- name: infra-TAK upgrade - TAK secondaries
+  hosts: tak_secondary
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [tasks/os_patch_vars.yml]
+  tasks: &member
+    # any_errors_fatal does not count a host that stopped answering: without this the next
+    # host would be upgraded while that one is still away.
+    - name: Every host of this step so far came back
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | difference(ansible_play_hosts) | length == 0
+        fail_msg: "{{ ansible_play_hosts_all | difference(ansible_play_hosts) | join(', ') }} did not come back: stopping"
+        quiet: true
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: Move the console
+      ansible.builtin.include_tasks: tasks/infratak_upgrade_host.yml
+
+    # The new console has already refreshed Guard Dog's scripts at its start; deploying it again
+    # writes its units and configuration as the new build has them.
+    - name: Deploy Guard Dog from the new console
+      ansible.builtin.include_role:
+        name: guarddog
+      when: infratak_upgrade_needed | bool
+
+    - name: The cluster is whole again
+      ansible.builtin.include_tasks: tasks/os_patch_cluster_whole.yml
+
+- name: infra-TAK upgrade - TAK primary
+  hosts: tak_primary
+  serial: 1
+  any_errors_fatal: true
+  gather_facts: false
+  become: true
+  vars_files: [tasks/os_patch_vars.yml]
+  tasks: *member
+
+- name: infra-TAK upgrade - the management VM
+  hosts: management
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Move the console
+      ansible.builtin.include_tasks: tasks/infratak_upgrade_host.yml
+
