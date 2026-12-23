@@ -320,6 +320,12 @@
   ansible.builtin.import_playbook: cluster-delivery-check.yml
   tags: [cluster]
 
+# Guard Dog's delivery canary (guarddog_canary; on by default): a certificate of its own on each
+# member, which Guard Dog's cluster delivery check connects with. Off: the files go again.
+- name: Guard Dog's delivery canary
+  ansible.builtin.import_playbook: cluster-guarddog-canary.yml
+  tags: [cluster, guarddog]
+
 # The OpenTelemetry Java agent in TAK's JVMs (otel_java_agent; off by default): on, or off again.
 # A change restarts a member while the others serve, so one member at a time, once the cluster
 # runs. Needs the collectors above (they take the agent's data on each member).

@@ -7,7 +7,7 @@ Formerly `infra-TAK-deploy`: the old links redirect here.
 **Two builds.** The single box: one VM, stock infra-TAK, TAK Server 5.8 native against an
 external PostgreSQL 18 (Azure Database for PostgreSQL Flexible Server, or a database VM on
 Proxmox), Guard Dog on, console update buttons usable. And a **TAK cluster**: several members
-behind two load balancers, a management VM with the console's Cluster operations, and on
+behind two load balancers, a management VM with the Cluster operations site, and on
 Proxmox a Patroni database and an observability VM. On Proxmox the scripts build the cluster
 end to end (`iac/proxmox/README.md`, "Building a cluster"); its parts are lab-tested (design and
 results in `docs/cluster-ops-design.md`). It needs infra-TAK with cluster support, which
@@ -244,6 +244,18 @@ only thing standing between you and a schemaless server.
   `custom`. An in-place switch. Never `fqdn`: that is the ACME path, and Caddy's ACME
   cannot validate a privately resolving name. **8089 is unaffected either way** — client
   certificate auth uses the TAK CA, not this setting.
+- **`cluster_ops_site` (Ansible, cluster builds)** — `true`: the Cluster operations site on the
+  management VM (`ansible/roles/cluster_ops_site`), at `https://<console name>/cluster/`. The
+  runner's operations, one at a time, Nuthatch's hosts, problems and cluster diagram, and the
+  Grafana and Nuthatch links, as a small app of its own behind the console's Caddy (infra-TAK's
+  include folders). Sign-in is Authentik's, as the console's, when the deployment has it, and
+  otherwise Caddy's basic auth: user `ops`, its password in
+  `/etc/cluster-ops-site/ops.password` on the management VM (root, 0600). With a plain
+  infra-TAK console it also serves the cluster's name for the members' 8446 and the monitoring
+  sites, and sends a renewed web certificate to the members hourly: what the console of the
+  infra-TAK cluster build did itself. It needs Caddy on the management VM (`web_cert_mode` not
+  `self-signed`); without it there is no page, and operations are started by hand
+  (`cluster-ops.yml`'s header).
 - **No load balancer, no Private Link Service.** Field devices reach the spoke directly.
   The LB only ever existed because a PLS requires a Standard LB frontend; `enableLoadBalancer`
   and `enablePrivateLink` are both false.

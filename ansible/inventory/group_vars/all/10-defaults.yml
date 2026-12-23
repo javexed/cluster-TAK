@@ -36,6 +36,10 @@ cluster_ops_console: true
 # Who may reach that console (port console_port): CIDRs, e.g. ['192.0.2.0/24']. Empty = from
 # anywhere, as infra-TAK's start.sh opens it. configure.sh asks.
 cluster_ops_console_allow_from: []
+# cluster_mode only: this deployment's own Cluster operations site on that VM
+# (roles/cluster_ops_site, at https://<console name>/cluster/). On, infra-TAK needs no Cluster
+# operations page of its own: a plain infra-TAK release with Guard Dog's cluster support will do.
+cluster_ops_site: true
 # cluster_mode only: verify.cluster.yml sends CoT through every member and the cluster address
 # and fails unless every client receives every other's (a member can be up, healthy and
 # delivering nothing). From the management VM, with a certificate of its own in a TAK group of
@@ -342,6 +346,13 @@ preflight_check_egress: true
 
 # --- Guard Dog -------------------------------------------------------------
 guarddog_alert_email: ""
+# A cluster's delivery canary (cluster-guarddog-canary.yml): each member gets a client
+# certificate, takguard-canary-<host> in the TAK group below, in /etc/takguard/canary, and
+# Guard Dog sends CoT through the member's own 8089 with it every 20 s (needs infra-TAK with
+# the cluster delivery check; an older Guard Dog ignores the files). Keep the group one that no
+# real user is in: a user in it would see the canary's messages. false: the files go again.
+guarddog_canary: true
+guarddog_canary_group: takguard-canary
 
 # --- Authentik on the shared Flexible Server --------------------------------
 # One server, two databases. Ansible creates the database and the role; Bicep does not.

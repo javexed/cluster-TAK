@@ -16,7 +16,17 @@ cluster_ops_operations:
   - id: restart
     label: Ordered restart
     playbook: cluster-restart.yml
-    confirm: Restarts TAK on every member in order. Clients reconnect (about 3 minutes).
+    confirm: >-
+      Restarts TAK on every member in order. Clients reconnect (about 3 minutes). The Ignite
+      servers keep running: when new clients take seconds to connect, use the restart with a
+      fresh Ignite grid instead.
+  - id: restart-ignite
+    label: Ordered restart with a fresh Ignite grid
+    playbook: cluster-restart-ignite.yml
+    confirm: >-
+      Stops TAK on every member, restarts the Ignite servers together, then starts TAK in
+      order. Clients reconnect (a few minutes longer than the ordered restart). For new clients
+      taking seconds to connect, or after a CoreConfig change.
   - id: heap
     label: Set TAK heap on all members
     playbook: cluster-heap.yml
@@ -186,6 +196,7 @@ cluster_ops_directory_user_operations:
 # The playbooks and the task files they include.
 cluster_ops_files:
   - cluster-restart.yml
+  - cluster-restart-ignite.yml
   - cluster-heap.yml
   - cluster-client-cert.yml
   - tasks/cluster_member_check.yml

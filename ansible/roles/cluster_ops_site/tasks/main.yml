@@ -1,0 +1,151 @@
+---
+# The Cluster operations site on the management VM (defaults/main.yml): after roles/cluster_ops,
+# whose runner, list and state directories it uses.
+- name: Where the console lives
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+
+- name: Is the console the infra-TAK cluster build (it writes the cluster's sites itself)
+  ansible.builtin.stat:
+    path: "{{ infratak_console_dir }}/cluster_ops.py"
+  register: cops_console_cluster_build
+
+- name: Who writes the cluster's sites
+  ansible.builtin.set_fact:
+    cops_cluster_sites: >-
+      {{ (not cops_console_cluster_build.stat.exists) if cluster_ops_site_cluster_sites | string == 'auto'
+         else cluster_ops_site_cluster_sites | bool }}
+
+- name: Flask and waitress
+  ansible.builtin.apt:
+    name: [python3-flask, python3-waitress]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: The site's user
+  ansible.builtin.user:
+    name: "{{ cluster_ops_site_user }}"
+    system: true
+    home: "{{ cluster_ops_site_dir }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: Directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ cluster_ops_site_dir }}", group: root, mode: '0755'}
+    - {path: "{{ cluster_ops_site_dir }}/templates", group: root, mode: '0755'}
+    - {path: "{{ cluster_ops_site_conf_dir }}", group: "{{ cluster_ops_site_user }}", mode: '0750'}
+
+- name: The app
+  ansible.builtin.copy:
+    src: "site/{{ item }}"
+    dest: "{{ cluster_ops_site_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop:
+    - app.py
+    - cluster_ops.py
+    - web_cert_follow.py
+    - templates/base.html
+    - templates/ops.html
+    - templates/monitoring.html
+  notify: Restart the site
+
+# Held while a run is started (cluster_ops.start_lock): the site, the console of the cluster
+# build and the web-cert follower all open it to write, through the requesters' group.
+- name: The start lock
+  ansible.builtin.file:
+    path: /var/lib/infratak-ops/requests/.start.lock
+    state: touch
+    owner: root
+    group: "{{ cluster_ops_site_group }}"
+    mode: '0660'
+    access_time: preserve
+    modification_time: preserve
+
+# The secret Caddy hands the app with every request it signed in: the app answers nothing
+# without it, so nothing else on this VM can reach it past the sign-in.
+- name: The proxy secret
+  ansible.builtin.shell: |
+    set -o pipefail
+    umask 027
+    openssl rand -hex 32 > {{ cluster_ops_site_conf_dir }}/proxy-secret
+  args:
+    executable: /bin/bash
+    creates: "{{ cluster_ops_site_conf_dir }}/proxy-secret"
+  notify: Restart the site
+
+- name: The proxy secret is the site's to read
+  ansible.builtin.file:
+    path: "{{ cluster_ops_site_conf_dir }}/proxy-secret"
+    owner: root
+    group: "{{ cluster_ops_site_user }}"
+    mode: '0640'
+
+- name: The site may start a run of the runner, nothing else
+  ansible.builtin.template:
+    src: cluster-ops-site.rules.j2
+    dest: /etc/polkit-1/rules.d/50-cluster-ops-site.rules
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: The site's unit
+  ansible.builtin.template:
+    src: cluster-ops-site.service.j2
+    dest: /etc/systemd/system/cluster-ops-site.service
+    owner: root
+    group: root
+    mode: '0644'
+  notify: Restart the site
+
+- name: The web-cert follower's units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: '0644'
+  loop: [cluster-web-cert-follow.service, cluster-web-cert-follow.timer]
+  when: cops_cluster_sites | bool
+
+- name: systemd knows them
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: The site runs
+  ansible.builtin.systemd_service:
+    name: cluster-ops-site
+    enabled: true
+    state: started
+
+- name: Changes take effect before Caddy sends it requests
+  ansible.builtin.meta: flush_handlers
+
+# The console of the cluster build follows a renewed certificate itself: two followers would
+# start the operation twice.
+- name: The web-cert follower, only where the console does not follow
+  ansible.builtin.systemd_service:
+    name: cluster-web-cert-follow.timer
+    enabled: "{{ cops_cluster_sites | bool }}"
+    state: "{{ 'started' if cops_cluster_sites | bool else 'stopped' }}"
+  failed_when: false
+
+- name: The site answers on this VM
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ cluster_ops_site_port }}{{ cluster_ops_site_prefix }}/"
+    status_code: 403
+  register: cops_local
+  until: cops_local.status == 403
+  retries: 15
+  delay: 2
+
+- name: Caddy in front
+  ansible.builtin.include_tasks: caddy.yml

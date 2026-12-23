@@ -117,6 +117,7 @@ In build order. Each is runnable by hand (`ansible-playbook`) as well as from th
 | # | Operation | What it does | Source |
 |---|---|---|---|
 | 1 | Ordered restart | config on the primary first, then messaging/API per member | lab `restart.yml` |
+| 1a | Ordered restart with a fresh Ignite grid | 1, with the members' Ignite servers restarted together while TAK is stopped (`cluster-restart-ignite.yml`): for slow connects after an overload (lab, 2026-12-22: connects 4–6 s through ordered restarts, about 25 ms on a fresh grid), and after CoreConfig changes | new |
 | 2 | Config push | heap and selected CoreConfig settings, identical on every member, then 1 | new |
 | 3 | Client certificate | one cert from the shared CA (on the primary), as a .p12 artifact | lab `certs.yml` |
 | 4 | Users and groups | add / delete users, groups, new passwords on every member's user file; see [below](#operation-4-users-and-groups) | new |

@@ -1,0 +1,210 @@
+---
+# Guard Dog's delivery canary on each member (guarddog_canary; on by default): a client
+# certificate of the member's own, issued from the cluster's CA in a TAK group no real user is
+# in, and put in /etc/takguard/canary on that member. Guard Dog (infra-TAK with the cluster
+# delivery check) finds it there, starts takclustercanary.service, and sends CoT from one
+# connection to another through the member's own 8089 every 20 s: a member that is up and
+# listening and delivers nothing then answers 503 at /health, and is restarted in order after
+# 3 minutes. Without the files the check is off; Guard Dog only reads them.
+# site.yml runs this; on a cluster built before it, run it once:
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-guarddog-canary.yml
+#
+# Safe to run again: an existing certificate is kept, and its group is set only if missing.
+# guarddog_canary: false takes the files off the members again (the canary then stops); the
+# certificates stay on the primary.
+#
+# The group comes from the user file (TAK's UserManager certmod, on the primary; the running
+# cluster carries it to every member's file), as the delivery check's does: TAK takes a
+# certificate's groups from the file with either cluster_user_store.
+- name: The canary certificates, on the primary
+  hosts: tak_primary
+  gather_facts: false
+  become: true
+  vars:
+    canary_on: "{{ cluster_mode | default(false) | bool and guarddog_canary | default(true) | bool }}"
+    canary_group: "{{ guarddog_canary_group | default('takguard-canary') }}"
+    canary_members: "{{ groups['tak_hosts'] | default([]) | reject('in', tak_cluster_leaving | default([])) | list }}"
+    user_file: /opt/tak/UserAuthenticationFile.xml
+  tasks:
+    - name: A cluster with the canary on
+      ansible.builtin.meta: end_play
+      when: not canary_on | bool
+
+    - name: Check the member
+      ansible.builtin.include_tasks: tasks/cluster_member_check.yml
+
+    - name: The CA tool
+      ansible.builtin.include_role:
+        name: tak_cluster
+        tasks_from: ca_tool.yml
+
+    - name: Each member's certificate name
+      ansible.builtin.set_fact:
+        canary_names: >-
+          {{ dict(canary_members | zip(canary_members
+               | map('regex_replace', '[^A-Za-z0-9._-]', '-')
+               | map('regex_replace', '^', (guarddog_canary_prefix | default('takguard-canary-'))))) }}
+
+    - name: Plain certificate names
+      ansible.builtin.assert:
+        that:
+          - item is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+          - canary_names.values() | select('equalto', item) | list | length == 1
+        fail_msg: "{{ item }}: not a usable certificate name, or two members share it."
+        quiet: true
+      loop: "{{ canary_names.values() | list }}"
+
+    - name: Which are issued
+      ansible.builtin.stat:
+        path: /opt/tak/certs/files/{{ item }}.pem
+      loop: "{{ canary_names.values() | list }}"
+      register: canary_issued
+
+    - name: Issue the missing ones (makeCert.sh client, through the CA tool)
+      ansible.builtin.command: tak-ca-tool make-client {{ item.item | quote }}
+      loop: "{{ canary_issued.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: not item.stat.exists
+      changed_when: true
+
+    - name: The user file
+      ansible.builtin.slurp:
+        src: "{{ user_file }}"
+      register: canary_users
+      no_log: true   # password hashes
+
+    - name: Their group, in the user file
+      ansible.builtin.command:
+        argv: [java, -jar, utils/UserManager.jar, certmod, -g, "{{ canary_group }}", "/opt/tak/certs/files/{{ item }}.pem"]
+        chdir: /opt/tak
+      become_user: tak
+      loop: "{{ canary_names.values() | list }}"
+      when: not canary_users.content | b64decode | regex_search(entry)
+      changed_when: true
+      vars:
+        entry: >-
+          (?s)<User identifier="{{ item | regex_escape }}"[^>]*>(?:(?!</User>).)*>{{ canary_group | regex_escape }}<
+
+    - name: The keys, unencrypted (TAK's certificate password, read as makeCert.sh does)
+      ansible.builtin.command:
+        argv:
+          - bash
+          - -c
+          - >-
+            cd /opt/tak/certs && { . ./cert-metadata.sh >/dev/null 2>&1 || true; };
+            export PASS="${PASS:-atakatak}"; openssl pkey -in "files/$1.key" -passin env:PASS
+          - '-'
+          - "{{ item }}"
+      become_user: tak   # cert-metadata.sh is tak's: sourced as root it would run as root
+      loop: "{{ canary_names.values() | list }}"
+      register: canary_keys
+      changed_when: false
+      no_log: true
+
+    - name: The certificates
+      ansible.builtin.slurp:
+        src: /opt/tak/certs/files/{{ item }}.pem
+      loop: "{{ canary_names.values() | list }}"
+      register: canary_certs
+
+    - name: The CA chain (the members' 8089 certificates come from it)
+      ansible.builtin.slurp:
+        src: /opt/tak/certs/files/{{ item }}
+      loop: [root-ca.pem, ca.pem]
+      register: canary_ca
+
+    - name: Each member's certificate, key and the CA chain
+      ansible.builtin.set_fact:
+        canary_pki: "{{ canary_pki | default({}) | combine({item.0: {
+          'name': item.1,
+          'cert': canary_certs.results[idx].content | b64decode,
+          'key': canary_keys.results[idx].stdout ~ '\n',
+          'ca': canary_ca.results[0].content | b64decode ~ canary_ca.results[1].content | b64decode}}) }}"
+      loop: "{{ canary_names.items() | list }}"
+      loop_control:
+        index_var: idx
+        label: "{{ item.1 }}"
+      no_log: true
+
+- name: The canary on each member
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  vars:
+    canary_on: "{{ cluster_mode | default(false) | bool and guarddog_canary | default(true) | bool }}"
+    canary_dir: /etc/takguard/canary
+  tasks:
+    - name: Not a cluster
+      ansible.builtin.meta: end_play
+      when: not cluster_mode | default(false) | bool
+
+    - name: Off - the files go, and Guard Dog stops the canary at its next check
+      ansible.builtin.file:
+        path: "{{ canary_dir }}"
+        state: absent
+      when: not canary_on | bool
+
+    - name: Off
+      ansible.builtin.meta: end_host
+      when: not canary_on | bool
+
+    - name: This member's certificate (a member that is leaving has none)
+      ansible.builtin.meta: end_host
+      when: inventory_hostname not in hostvars[groups['tak_primary'][0]].canary_pki | default({})
+
+    # TAK's cluster writes the primary's change into every member's file within seconds
+    # (cluster-user.yml); a member that was not running misses it. Without its group the
+    # canary's connections get none, and every check would miss.
+    - name: The member's user file names its canary
+      ansible.builtin.command: >-
+        grep -c 'identifier="{{ hostvars[groups['tak_primary'][0]].canary_pki[inventory_hostname].name }}"'
+        /opt/tak/UserAuthenticationFile.xml
+      register: canary_member
+      until: canary_member.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      failed_when: false
+
+    - name: Or say so
+      ansible.builtin.assert:
+        that: canary_member.rc == 0
+        fail_msg: >-
+          {{ inventory_hostname }}'s UserAuthenticationFile.xml has no
+          {{ hostvars[groups['tak_primary'][0]].canary_pki[inventory_hostname].name }} a minute after
+          the primary's got it: the member was not running, or not in the cluster. Its canary would
+          get no group and miss every check. Check the member, then run this again.
+        quiet: true
+
+    - name: /etc/takguard (root's, as Guard Dog's ownership check expects)
+      ansible.builtin.file:
+        path: /etc/takguard
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: The canary's directory, root's only
+      ansible.builtin.file:
+        path: "{{ canary_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Its certificate, key and the cluster's CA chain
+      ansible.builtin.copy:
+        content: "{{ hostvars[groups['tak_primary'][0]].canary_pki[inventory_hostname][item.key] }}"
+        dest: "{{ canary_dir }}/{{ item.file }}"
+        owner: root
+        group: root
+        mode: '0600'
+      loop:
+        - {file: client.pem, key: cert}
+        - {file: client.key, key: key}
+        - {file: ca.pem, key: ca}
+      loop_control:
+        label: "{{ item.file }}"
+      no_log: true

@@ -23,6 +23,28 @@
   when: nuthatch_proxy_login | bool
   notify: restart nuthatch
 
+# Once cluster-sso.yml has given Caddy a copy, keep it the same as nuthatch's: a secret made
+# again here (a fresh /etc/nuthatch) otherwise leaves Caddy proving itself with the old one,
+# and every signed-in user gets nuthatch's own login page instead.
+- name: Caddy's copy follows the secret
+  ansible.builtin.shell: |
+    set -o pipefail
+    home=$(getent passwd caddy | cut -d: -f6)
+    copy="${home:-/var/lib/caddy}/infratak-proxy-auth-nuthatch"
+    [ -f "$copy" ] || exit 0
+    # cluster-sso.yml writes the value without its newline; compare and write it the same way.
+    want=$(tr -d '[:space:]' < {{ nuthatch_proxy_secret_file }})
+    [ "$(tr -d '[:space:]' < "$copy")" = "$want" ] && exit 0
+    tmp=$(mktemp); printf '%s' "$want" > "$tmp"
+    install -o caddy -g caddy -m 0400 "$tmp" "$copy"; rm -f "$tmp"
+    systemctl reload caddy
+    echo changed
+  args:
+    executable: /bin/bash
+  register: nuthatch_caddy_copy
+  changed_when: "'changed' in nuthatch_caddy_copy.stdout"
+  when: nuthatch_proxy_login | bool
+
 - name: No secret without the proxy's sign-in
   ansible.builtin.file:
     path: "{{ nuthatch_proxy_secret_file }}"
