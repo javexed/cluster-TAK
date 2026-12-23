@@ -51,6 +51,14 @@ delivery_check_dir: /etc/tak-delivery-check  # on the management VM, root's only
 delivery_check_bin: /usr/local/sbin/tak-delivery-check
 delivery_check_seconds: 20                  # one report a second from each client
 
+# On each TAK cluster member, /etc/infratak/tak-managed-externally (tasks/infratak_managed_marker.yml):
+# the infra-TAK console there then refuses what would change that host's TAK Server on its own
+# (CA rotation, upgrade, uninstall, restart, CoreConfig rewrites, Update Now) and says that
+# infratak_managed_marker_text manages it. Needs an infra-TAK with the marker (older consoles ignore
+# the file). false removes it.
+infratak_managed_marker: true
+infratak_managed_marker_text: cluster-TAK
+
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
 infratak_install_dir: /root/infra-TAK

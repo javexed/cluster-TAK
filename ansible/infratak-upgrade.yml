@@ -65,6 +65,9 @@
         name: guarddog
       when: infratak_upgrade_needed | bool
 
+    - name: infra-TAK's managed-externally marker
+      ansible.builtin.include_tasks: tasks/infratak_managed_marker.yml
+
     - name: The cluster is whole again
       ansible.builtin.include_tasks: tasks/os_patch_cluster_whole.yml
 
