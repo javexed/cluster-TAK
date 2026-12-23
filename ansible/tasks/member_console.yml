@@ -1,0 +1,122 @@
+---
+# The infra-TAK console on a TAK cluster member (infratak_member_console, off by default).
+#
+# On a member the console only installs TAK Server and Guard Dog, and does infra-TAK's own TAK
+# update (upgrade.yml). Left running, its background repairs act on this one host: the
+# Let's Encrypt keystore on 8446, the Authentik deploy after its own update, the LDAP outage
+# recycle, the session repairs, the CoreConfig heals. They restart TAK or rewrite CoreConfig,
+# which on a member is the cluster's to do. So the console stays stopped, with its daily
+# restart timer (which would start a stopped console again), and is started only for the
+# cluster's own steps that call it: infratak-upgrade.yml (the console moves, Guard Dog is
+# deployed from it) and infratak_update.yml (infra-TAK's TAK update).
+#
+# Set member_console to:
+#   on   start it for one of those steps: after a check that its startup repairs have nothing to
+#        do here (below); not enabled, so a reboot leaves it stopped
+#   off  stop and disable it again (and its daily restart timer)
+# With infratak_member_console: true both do what infra-TAK does on its own: the console is
+# enabled and runs, with its timer. Outside a cluster (cluster_mode false) nothing here runs.
+#
+# What the console only does at its start (refreshing Guard Dog's scripts, re-applying its Java pin)
+# happens in those windows: infratak-upgrade.yml starts it on every member.
+#
+# The privileged broker (takwerx-broker) keeps running: it only serves the console, and its own
+# watches are not about TAK. Guard Dog runs on its own units and is unaffected.
+
+- name: The console's state on this member
+  ansible.builtin.set_fact:
+    _mc_off: "{{ cluster_mode | default(false) | bool and not (infratak_member_console | default(false) | bool) }}"
+    _mc_units: "{{ infratak_member_console_units | default(['takwerx-console.service']) }}"
+    _mc_timers: "{{ infratak_member_console_timers | default(['takconsolerestart.timer']) }}"
+
+- name: Where the console lives
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+  when: cluster_mode | default(false) | bool
+
+# The startup repairs that can restart TAK or rewrite CoreConfig return early when this host has
+# no domain of its own (fqdn: the Let's Encrypt keystore on 8446 and its renewal), no TAK
+# single sign-on in the console (tak_sso: cluster-sso.yml sets it on members with tak-ca-tool,
+# not through the console), and no Let's Encrypt renewal script. A member built by this
+# deployment has none of them; one that does is refused before the console starts.
+- name: Check the console has nothing to repair here
+  when:
+    - _mc_off | bool
+    - member_console == 'on'
+  block:
+    - name: Its settings
+      ansible.builtin.slurp:
+        src: "{{ infratak_console_dir }}/.config/settings.json"
+      register: _mc_settings
+      become: true
+      failed_when: false
+
+    - name: The Let's Encrypt renewal script
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/local/sbin/takserver-renew-letsencrypt.sh
+        - /opt/tak/renew-letsencrypt.sh
+      register: _mc_le
+      become: true
+
+    - name: Refuse a member whose console would repair TAK on its own
+      ansible.builtin.assert:
+        that:
+          - not (_mc_cfg.fqdn | default(''))
+          - not ((_mc_cfg.tak_sso | default({})).enabled | default(false))
+          - _mc_le.results | selectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          {{ inventory_hostname }}'s infra-TAK console has a domain ({{ _mc_cfg.fqdn | default('') }}),
+          TAK single sign-on, or a Let's Encrypt renewal script for TAK's 8446. At its start it
+          would install that certificate or rewrite CoreConfig and restart TAK on this host
+          alone. Clear them in the console's settings first, or set infratak_member_console:
+          true to run the console here as infra-TAK does.
+        quiet: true
+      vars:
+        _mc_cfg: "{{ (_mc_settings.content | b64decode | from_json) if _mc_settings.content is defined else {} }}"
+
+- name: Start the console for this step
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+  loop: "{{ _mc_units }}"
+  become: true
+  when:
+    - cluster_mode | default(false) | bool
+    - member_console == 'on'
+
+- name: It answers
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ console_port | default(5001) }}/login"
+    validate_certs: false
+  register: _mc_up
+  until: _mc_up.status | default(0) == 200
+  retries: 60
+  delay: 5
+  when:
+    - cluster_mode | default(false) | bool
+    - member_console == 'on'
+
+- name: Stop the console and its daily restart again
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop: "{{ _mc_timers + _mc_units }}"
+  become: true
+  when:
+    - _mc_off | bool
+    - member_console == 'off'
+
+# infratak_member_console: true - infra-TAK's own behaviour.
+- name: The console runs here, as infra-TAK runs it
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+  loop: "{{ _mc_units + _mc_timers }}"
+  become: true
+  when:
+    - cluster_mode | default(false) | bool
+    - not (_mc_off | bool)
+    - member_console == 'off'

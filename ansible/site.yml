@@ -338,6 +338,23 @@
         - cluster_mode | bool
         - groups['tak_joining'] | default([]) | length > 0
 
+# The infra-TAK console on each member (infratak_member_console; off by default): it installed TAK
+# Server and Guard Dog above, and its background repairs would now restart TAK or rewrite CoreConfig
+# on one member alone. Stopped and disabled, with its daily restart timer; started again only for
+# infratak-upgrade.yml and upgrade.yml's TAK update (tasks/member_console.yml). true: it runs, as
+# infra-TAK runs it.
+- name: The infra-TAK console on the members
+  hosts: tak_hosts
+  tags: [cluster, infratak]
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Stopped outside the cluster's own steps
+      ansible.builtin.include_tasks: tasks/member_console.yml
+      vars:
+        member_console: 'off'
+      when: cluster_mode | bool
+
 # The cluster-operation runner and the console on the management VM: its inventory follows
 # this one, so a member added or removed is one the operations reach.
 - name: Cluster operations

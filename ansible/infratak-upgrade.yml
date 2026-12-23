@@ -15,6 +15,8 @@
 # its libraries first, then the checkout and a console restart); on a member Guard Dog is then
 # deployed again from the new console, the TAK cluster guard (roles/tak_cluster_guard) installed
 # again, and the cluster must be whole before the next host. TAK Server itself is not restarted.
+# On a member the console runs only for its move and Guard Dog's deploy, then stops again
+# (tasks/member_console.yml, infratak_member_console).
 #
 # A cluster built before the guard, on an infra-TAK whose Guard Dog had the cluster features: the
 # first play installs the guard on every member (its /health only; that Guard Dog still runs the
@@ -63,24 +65,39 @@
     - name: Check the member
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
 
-    - name: Move the console
-      ansible.builtin.include_tasks: tasks/infratak_upgrade_host.yml
+    # The console is stopped on a member outside the cluster's own steps (tasks/member_console.yml,
+    # infratak_member_console): it runs for the move and Guard Dog's deploy, and stops again after,
+    # whatever happens.
+    - name: The console moves, and Guard Dog with it
+      block:
+        - name: The console runs for it
+          ansible.builtin.include_tasks: tasks/member_console.yml
+          vars:
+            member_console: 'on'
 
-    # The new console has already refreshed Guard Dog's scripts at its start; deploying it again
-    # writes its units and configuration as the new build has them.
-    - name: Deploy Guard Dog from the new console
-      ansible.builtin.include_role:
-        name: guarddog
-      when: infratak_upgrade_needed | bool
+        - name: Move the console
+          ansible.builtin.include_tasks: tasks/infratak_upgrade_host.yml
 
-    - name: infra-TAK's managed-externally marker
-      ansible.builtin.include_tasks: tasks/infratak_managed_marker.yml
+        # The new console has already refreshed Guard Dog's scripts at its start; deploying it again
+        # writes its units and configuration as the new build has them.
+        - name: Deploy Guard Dog from the new console
+          ansible.builtin.include_role:
+            name: guarddog
+          when: infratak_upgrade_needed | bool
 
-    # After the console moved: where its Guard Dog no longer has the cluster features, the
-    # guard's start and watch take over here.
-    - name: The TAK cluster guard
-      ansible.builtin.include_role:
-        name: tak_cluster_guard
+        - name: infra-TAK's managed-externally marker
+          ansible.builtin.include_tasks: tasks/infratak_managed_marker.yml
+
+        # After the console moved: where its Guard Dog no longer has the cluster features, the
+        # guard's start and watch take over here.
+        - name: The TAK cluster guard
+          ansible.builtin.include_role:
+            name: tak_cluster_guard
+      always:
+        - name: The console stops again
+          ansible.builtin.include_tasks: tasks/member_console.yml
+          vars:
+            member_console: 'off'
 
     - name: The cluster is whole again
       ansible.builtin.include_tasks: tasks/os_patch_cluster_whole.yml

@@ -26,7 +26,9 @@ ansible/
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
   cluster-os-patch.yml        cluster operation: OS patches, plan or apply, one VM at a time
   infratak-upgrade.yml        a cluster's infra-TAK to infratak_version, one host at a time
-                              (the console's Update Now is refused on a cluster)
+                              (the console's Update Now is refused on a cluster; on a member the
+                              console runs only for this and upgrade.yml's TAK update:
+                              infratak_member_console, tasks/member_console.yml)
   cluster-ca-signer.yml       cluster operation: server certificates signed by the root or the intermediate
   cluster-ca-rotate.yml       cluster operation: a new intermediate CA, the old one trusted for 30 days
   cluster-ca-revoke-old.yml   cluster operation: the old intermediate out of the truststore
