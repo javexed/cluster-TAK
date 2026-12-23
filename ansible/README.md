@@ -19,6 +19,7 @@ ansible/
   verify.cluster.yml          the same for a cluster build: runs verify.yml, then the members,
                               the grid and the load balancers
   cluster-restart.yml         cluster operation: ordered restart of every member
+  cluster-restart-ignite.yml  cluster operation: the same with a fresh Ignite grid
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
   cluster-os-patch.yml        cluster operation: OS patches, plan or apply, one VM at a time
