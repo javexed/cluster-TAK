@@ -27,3 +27,6 @@
 
 - name: Firewall
   ansible.builtin.include_tasks: firewall.yml
+
+- name: infra-TAK's managed-externally marker
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_managed_marker.yml"

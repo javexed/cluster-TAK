@@ -23,60 +23,86 @@
     fail_msg: "{{ ['infra-TAK pre-flight blocked the update:'] + (tak58_pre.json.blockers | default([])) }}"
   when: tak58_pre is not skipped
 
-- name: Start infra-TAK's update
-  ansible.builtin.uri:
-    url: "{{ console_url }}/api/takserver/update"
-    method: POST
-    headers: "{{ console_headers }}"
-    body_format: json
-    body: {}
-    validate_certs: false
-    status_code: [200, 400, 409]
-    timeout: 120
-  register: tak_update
+# The infra-TAK console refuses this update on a host that carries the managed-externally marker
+# (tasks/infratak_managed_marker.yml), so it is lifted for the update and put back after it,
+# whatever happens. The console caches the marker for 5 s.
+- name: infra-TAK's update, the marker lifted
+  block:
+    - name: Lift the managed-externally marker
+      ansible.builtin.file:
+        path: "{{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }}"
+        state: absent
+      become: true
+      register: _marker_lifted
 
-- name: Refuse if it did not start
-  ansible.builtin.assert:
-    that: tak_update.json.success | default(false)
-    fail_msg: "infra-TAK did not start the update: {{ tak_update.json.error | default(tak_update.json) }}"
+    - name: Let the console see it
+      ansible.builtin.pause:
+        seconds: 6
+      when: _marker_lifted is changed
 
-- name: Wait for the update to finish
-  ansible.builtin.uri:
-    url: "{{ console_url }}/api/takserver/update/log?index=0"
-    method: GET
-    headers: "{{ console_headers }}"
-    validate_certs: false
-    timeout: 60
-  register: tak_update_log
-  until: not (tak_update_log.json.running | default(true))
-  retries: 480
-  delay: 15
-  changed_when: false
+    - name: Start infra-TAK's update
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/takserver/update"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body: {}
+        validate_certs: false
+        status_code: [200, 400, 409]
+        timeout: 120
+      register: tak_update
 
-- name: Show the end of infra-TAK's log
-  ansible.builtin.debug:
-    var: tak_update_log.json.entries[-30:]
+    - name: Refuse if it did not start
+      ansible.builtin.assert:
+        that: tak_update.json.success | default(false)
+        fail_msg: "infra-TAK did not start the update: {{ tak_update.json.error | default(tak_update.json) }}"
 
-- name: Fail if infra-TAK reported an error
-  ansible.builtin.assert:
-    that:
-      - tak_update_log.json.complete | default(false)
-      - not (tak_update_log.json.error | default(false))
-    fail_msg: >-
-      infra-TAK's update failed - see its log above. Its own pre-migration dump is under
-      the console's snapshot directory; the old PostgreSQL cluster is still on the
-      database VM, stopped. The way back is the VM snapshots.{{ tls_carry_hint }}
-  vars:
-    # infra-TAK bug takwerx/infra-TAK#886 (fix: #888): with a non-root SSH user the
-    # two-server 5.8 migration does not carry the database TLS to the new cluster.
-    tls_carry_hint: >-
-      {{ (' This is infra-TAK issue #886: the database TLS was not carried to the new '
-          'PostgreSQL cluster on Server One because the SSH user is not root. Upgrade to '
-          'an infra-TAK release with the fix (PR #888) and run Update again, or carry the '
-          'TLS by hand as described in the issue.')
-         if tak_db_mode == 'two_server'
-            and (tak_update_log.json.entries | default([]) | select('search', 'nothing to carry') | list)
-         else '' }}
+    - name: Wait for the update to finish
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/takserver/update/log?index=0"
+        method: GET
+        headers: "{{ console_headers }}"
+        validate_certs: false
+        timeout: 60
+      register: tak_update_log
+      until: not (tak_update_log.json.running | default(true))
+      retries: 480
+      delay: 15
+      changed_when: false
+
+    - name: Show the end of infra-TAK's log
+      ansible.builtin.debug:
+        var: tak_update_log.json.entries[-30:]
+
+    - name: Fail if infra-TAK reported an error
+      ansible.builtin.assert:
+        that:
+          - tak_update_log.json.complete | default(false)
+          - not (tak_update_log.json.error | default(false))
+        fail_msg: >-
+          infra-TAK's update failed - see its log above. Its own pre-migration dump is under
+          the console's snapshot directory; the old PostgreSQL cluster is still on the
+          database VM, stopped. The way back is the VM snapshots.{{ tls_carry_hint }}
+      vars:
+        # infra-TAK bug takwerx/infra-TAK#886 (fix: #888): with a non-root SSH user the
+        # two-server 5.8 migration does not carry the database TLS to the new cluster.
+        tls_carry_hint: >-
+          {{ (' This is infra-TAK issue #886: the database TLS was not carried to the new '
+              'PostgreSQL cluster on Server One because the SSH user is not root. Upgrade to '
+              'an infra-TAK release with the fix (PR #888) and run Update again, or carry the '
+              'TLS by hand as described in the issue.')
+             if tak_db_mode == 'two_server'
+                and (tak_update_log.json.entries | default([]) | select('search', 'nothing to carry') | list)
+             else '' }}
+
+  always:
+    - name: Put the managed-externally marker back
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_managed_marker.yml"
+      args:
+        apply:
+          become: true
+      # Only where it was there: a single or two server deployment never has one.
+      when: _marker_lifted is changed
 
 # infra-TAK's update has started full TAK here. A cluster runs one config node and only
 # messaging + api on the rest, started in order, so leave this member stopped.

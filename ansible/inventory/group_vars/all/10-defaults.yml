@@ -41,6 +41,14 @@ cluster_ops_console_allow_from: []
 # operations page of its own: a plain infra-TAK release with Guard Dog's cluster support will do.
 cluster_ops_site: true
 
+# On each TAK cluster member, /etc/infratak/tak-managed-externally (tasks/infratak_managed_marker.yml):
+# the infra-TAK console there then refuses what would change that host's TAK Server on its own
+# (CA rotation, upgrade, uninstall, restart, CoreConfig rewrites, Update Now) and says that
+# infratak_managed_marker_text manages it. Needs an infra-TAK with the marker (older consoles ignore
+# the file). false removes it.
+infratak_managed_marker: true
+infratak_managed_marker_text: cluster-TAK
+
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
 infratak_install_dir: /root/infra-TAK

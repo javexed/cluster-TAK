@@ -287,6 +287,25 @@
         quiet: true
       when: infratak_enforce_version | bool
 
+    - name: infra-TAK - read the managed-externally marker
+      ansible.builtin.slurp:
+        src: "{{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }}"
+      register: infratak_marker
+      failed_when: false
+
+    - name: infra-TAK - the marker there, naming this deployment, unless infratak_managed_marker turns it off
+      ansible.builtin.assert:
+        that: >-
+          ((infratak_marker.content | default('') | b64decode | trim)
+           == (infratak_managed_marker_text | default('cluster-TAK')))
+          if (infratak_managed_marker | default(true) | bool)
+          else (infratak_marker.content is not defined)
+        fail_msg: >-
+          {{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }} on
+          {{ inventory_hostname }} is not as infratak_managed_marker says: its console would let
+          single-host TAK changes through, or refuse them. site.yml or infratak-upgrade.yml puts it back.
+        quiet: true
+
     # A cluster is patched one VM at a time, by the OS-patch operation.
     - name: OS - automatic upgrades
       ansible.builtin.command: systemctl is-enabled unattended-upgrades.service apt-daily-upgrade.timer
