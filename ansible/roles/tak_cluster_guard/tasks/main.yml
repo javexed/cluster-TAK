@@ -18,6 +18,13 @@
     path: "{{ tcg_etc }}/cluster.json"
   register: tcg_conf
 
+# Without either copy the assert below says what to run, rather than the copy failing on a
+# missing source.
+- name: Guard Dog's copy of it
+  ansible.builtin.stat:
+    path: /etc/takguard/cluster.json
+  register: tcg_conf_old
+
 - name: The guard's folder
   ansible.builtin.file:
     path: "{{ tcg_etc }}"
@@ -34,7 +41,7 @@
     owner: root
     group: root
     mode: '0644'
-  when: not tcg_conf.stat.exists
+  when: not tcg_conf.stat.exists and tcg_conf_old.stat.exists
 
 - name: The member has a cluster.json
   ansible.builtin.stat:
@@ -60,6 +67,10 @@
     - {path: "{{ tcg_dir }}", mode: '0755'}
     - {path: /var/lib/tak-cluster-guard, mode: '0750'}
     - {path: /var/log/tak-cluster-guard, mode: '0750'}
+    # The drop-ins' folders below: systemd does not create them, and only infra-TAK's old Guard
+    # Dog with the cluster features did.
+    - {path: /etc/systemd/system/takserver.service.d, mode: '0755'}
+    - {path: /etc/systemd/system/session-.scope.d, mode: '0755'}
 
 - name: Its scripts
   ansible.builtin.copy:

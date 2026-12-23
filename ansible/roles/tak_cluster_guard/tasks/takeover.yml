@@ -2,13 +2,13 @@
 # The guard starts the member at boot and watches it. The units, drop-ins and scripts of
 # infra-TAK's Guard Dog with the cluster features go, if an older cluster-TAK left them: an
 # infra-TAK without those features neither runs nor removes them.
-- name: The old Guard Dog cluster units stop
+# The new start is enabled before anything of the old way goes, so a run that fails part way
+# leaves the member with a start at boot (takserver.service skips itself on a member): the old
+# one, the new one, or both until the next run (start.sh starts nothing that already runs).
+- name: The guard's start, at boot
   ansible.builtin.systemd_service:
-    name: "{{ item }}"
-    state: stopped
-    enabled: false
-  loop: [takclusterguard.timer, takclusterguard.service, takclustercanary.service, tak-cluster-start.service]
-  failed_when: false
+    name: tak-cluster-guard-start.service
+    enabled: true
 
 # The canary's certificate moves with it (the old Guard Dog read it from /etc/takguard/canary):
 # removing the old folder below would otherwise leave the guard's canary waiting for one.
@@ -24,6 +24,52 @@
   register: tcg_canary_move
   changed_when: "'moved' in tcg_canary_move.stdout"
 
+- name: The old Guard Dog cluster units stop
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop: [takclusterguard.timer, takclusterguard.service, takclustercanary.service, tak-cluster-start.service]
+  failed_when: false
+
+# Started now only on a member in the cluster whose TAK runs: start.sh then starts nothing, the
+# unit turns active, and at shutdown its stop drains the member (a member taken over from the old
+# way). A member someone left stopped stays stopped, and a member joining still runs its
+# standalone TAK: site.yml stops that first, then starts the guard's start (tasks/cluster_start.yml).
+- name: Does this member's TAK run
+  ansible.builtin.command: systemctl is-active takserver-messaging.service
+  register: tcg_tak_runs
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: The guard's start, for a member that runs
+  ansible.builtin.systemd_service:
+    name: tak-cluster-guard-start.service
+    state: started
+  when:
+    - tak_cluster_joined | default(true) | bool
+    - tcg_tak_runs.rc == 0
+
+- name: The watch
+  ansible.builtin.systemd_service:
+    name: tak-cluster-guard-watch.timer
+    enabled: "{{ tcg_on }}"
+    state: "{{ 'started' if tcg_on else 'stopped' }}"
+
+- name: The delivery canary (it waits for its certificate)
+  ansible.builtin.systemd_service:
+    name: tak-cluster-guard-canary.service
+    enabled: "{{ tcg_on }}"
+    state: "{{ omit if tcg_on else 'stopped' }}"
+
+- name: Without the watch, no watch state
+  ansible.builtin.file:
+    path: /var/lib/tak-cluster-guard/cluster-state.json
+    state: absent
+  when: not tcg_on
+
+# Last: the guard's own units already run in their place.
 - name: Their files go
   ansible.builtin.file:
     path: "{{ item }}"
@@ -49,30 +95,3 @@
   ansible.builtin.systemd_service:
     daemon_reload: true
   when: tcg_old is changed
-
-# Started now only on a member already in the cluster (its components run, so nothing starts or
-# restarts; the unit is active, and at shutdown its stop drains the member). A member joining
-# still runs its standalone TAK: site.yml stops that first, then starts the guard's start.
-- name: The guard's start, at boot
-  ansible.builtin.systemd_service:
-    name: tak-cluster-guard-start.service
-    enabled: true
-    state: "{{ 'started' if tak_cluster_joined | default(true) | bool else omit }}"
-
-- name: The watch
-  ansible.builtin.systemd_service:
-    name: tak-cluster-guard-watch.timer
-    enabled: "{{ tcg_on }}"
-    state: "{{ 'started' if tcg_on else 'stopped' }}"
-
-- name: The delivery canary (it waits for its certificate)
-  ansible.builtin.systemd_service:
-    name: tak-cluster-guard-canary.service
-    enabled: "{{ tcg_on }}"
-    state: "{{ omit if tcg_on else 'stopped' }}"
-
-- name: Without the watch, no watch state
-  ansible.builtin.file:
-    path: /var/lib/tak-cluster-guard/cluster-state.json
-    state: absent
-  when: not tcg_on
