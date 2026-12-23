@@ -59,6 +59,13 @@ delivery_check_seconds: 20                  # one report a second from each clie
 infratak_managed_marker: true
 infratak_managed_marker_text: cluster-TAK
 
+# The infra-TAK console on each TAK cluster member (tasks/member_console.yml). false: stopped and
+# disabled once TAK Server and Guard Dog are installed, with its daily restart timer, and started
+# only for infratak-upgrade.yml and upgrade.yml's TAK update: its background repairs (8446
+# certificate, Authentik deploy, LDAP recycle, session and CoreConfig repairs) would otherwise
+# restart TAK or rewrite CoreConfig on one member alone. true: it runs, as infra-TAK runs it.
+infratak_member_console: false
+
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
 infratak_install_dir: /root/infra-TAK

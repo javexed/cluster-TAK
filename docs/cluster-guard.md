@@ -16,6 +16,13 @@ checks (process, 8089, OOM, boot recovery) and its `/health` stand down. Everyth
 about the cluster is here, installed beside a stock infra-TAK. Guard Dog keeps its host checks
 (disk, network, certificates and the rest).
 
+The marker is a signal, not a guarantee against the console's own background repairs (the 8446
+certificate, the Authentik deploy after an update, the LDAP recycle, the session and CoreConfig
+repairs): those act on the one host they run on. So the console is not left running on a member
+(`infratak_member_console: false`, `tasks/member_console.yml`). It installs TAK Server and Guard
+Dog, then stops, and runs again only for `infratak-upgrade.yml` and `upgrade.yml`'s TAK update.
+Its daily restart timer stops with it: it would start a stopped console again.
+
 Building a cluster by hand on plain infra-TAK, without cluster-TAK, is not something this
 supports.
 

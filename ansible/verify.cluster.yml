@@ -348,6 +348,30 @@
           single-host TAK changes through, or refuse them. site.yml or infratak-upgrade.yml puts it back.
         quiet: true
 
+    # tasks/member_console.yml: stopped outside the cluster's own steps, so its background
+    # repairs never act on one member alone.
+    - name: infra-TAK - the console and its daily restart on this member
+      ansible.builtin.command: >-
+        systemctl is-active
+        {{ (infratak_member_console_units | default(['takwerx-console.service'])
+            + infratak_member_console_timers | default(['takconsolerestart.timer'])) | join(' ') }}
+      register: member_console_state
+      changed_when: false
+      failed_when: false
+
+    - name: infra-TAK - the console stopped unless infratak_member_console runs it
+      ansible.builtin.assert:
+        that: >-
+          (member_console_state.stdout_lines | reject('equalto', 'active') | list | length == 0)
+          if (infratak_member_console | default(false) | bool)
+          else ('active' not in member_console_state.stdout_lines)
+        fail_msg: >-
+          infra-TAK's console on {{ inventory_hostname }} is {{ member_console_state.stdout_lines }}
+          (console, daily restart), not as infratak_member_console ({{ infratak_member_console | default(false) }})
+          says. Left running, its repairs restart TAK or rewrite CoreConfig on this member alone.
+          site.yml --tags infratak puts it right.
+        quiet: true
+
     # A cluster is patched one VM at a time, by the OS-patch operation.
     - name: OS - automatic upgrades
       ansible.builtin.command: systemctl is-enabled unattended-upgrades.service apt-daily-upgrade.timer
