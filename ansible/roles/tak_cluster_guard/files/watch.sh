@@ -15,15 +15,18 @@
 #    A unit stopped (not failed) is someone's planned stop, and is left alone.
 #
 # 1. CAN THIS HOST SEE MOST OF THE CLUSTER?  The members are the NATS servers in cluster.json
-#    (one per member); one counts when its NATS port accepts a connection. Fewer than half,
-#    2 checks in a row: quorum_ok=false, /health 503, the load balancers move the clients to
-#    the majority. TAK keeps running. Reaching none is a NATS outage, not a split, and never
-#    fails the quorum. Only enforced with 3 or more members.
+#    (one per member, this one's own included); one counts when its NATS port accepts a
+#    connection. Under half (reachable * 2 < members), 2 checks in a row: quorum_ok=false,
+#    /health 503, the load balancers move the clients to the majority. TAK keeps running. An
+#    even split (2 of 4) is neither side's minority: both keep serving, neither restarts (a
+#    restart needs a majority). Reaching none is a NATS outage, not a split, and never fails the
+#    quorum. Only enforced with 3 or more members.
 #
 # 2. IS MESSAGING STILL ON NATS?  TAK's NATS client gives up after about two minutes without a
 #    server and never reconnects. No ESTABLISHED connection from messaging to a NATS server
 #    that accepts a new one, while NATS answers: 2 checks -> /health 503; 3 minutes ->
-#    restart messaging only. No NATS server at all: alert, never a restart.
+#    restart messaging only. No NATS server at all: alert, never a restart, and the count
+#    starts again once NATS answers.
 #
 # 3. IS THIS HOST'S IGNITE SERVER IN THE BIG GRID?  Ignite never merges grids a split left
 #    behind. This host's server in a grid of less than half the members, while this host
@@ -35,8 +38,9 @@
 #    at /cluster and compared with the others'; differing from all that answer for 3 minutes:
 #    alert only (which copy is right is for a person to say).
 #
-# 5. DO NEW CLIENTS GET THEIR SUBSCRIPTIONS?  A new "Remote exception adding subscription" in
-#    messaging's log since the last check: /health 503 for this check, never a restart.
+# 5. DO NEW CLIENTS GET THEIR SUBSCRIPTIONS?  New "Remote exception adding subscription" lines in
+#    messaging's log in this check and the one before: /health 503 for this check, never a
+#    restart. One check's lines alone are not enough.
 #
 # 6. DOES COT GET THROUGH ON THIS MEMBER?  With a canary certificate ($TCG_CANARY_DIR), the
 #    canary (tak-cluster-guard-canary.service) sends from one connection on this member's
@@ -44,8 +48,19 @@
 #    this host reaches a majority -> stop this member's components and start them in order.
 #    Missing most other members' canaries for 3 minutes while local delivery works: alert only.
 #
+# CLUSTER-WIDE FAULTS. A cause every member shares (the canary's group taken from its users,
+# which TAK copies to every member; an error of the whole Ignite grid) fails 5 and 6 on every
+# member at once: draining them all leaves the load balancers nothing, and restarting them all
+# mends nothing. So when most of the other members whose /cluster is fresh report the same
+# failure, this member does not fail /health for it and does not restart for it; it alerts.
+# The members publish what they see (canary_misses, subscriptions_failing) apart from their
+# verdict, so one calling it cluster-wide does not hide it from the others.
+#
 # Restarts: 15 minutes after boot and 10 after TAK started (a failed start: 20 minutes after
-# boot), 15 minutes apart, at most 3 a day, never while draining or in the minority.
+# boot), 15 minutes apart, at most 3 a day, never while draining or in the minority, and never
+# while another member reports a restart under way or a drain (tried again at the next check).
+# The cooldown runs on seconds since boot; a restart counter that cannot be read (a full disk)
+# counts as a restart just made and as the daily cap reached, never as none.
 # shellcheck source=lib.sh
 . "${TCG_DIR:-/opt/tak-cluster-guard}/lib.sh" || exit 0
 
@@ -56,7 +71,8 @@ QUORUM_ALERTED="$STATE_DIR/quorum_alerted"
 NATS_BAD="$STATE_DIR/nats_link_bad"
 NATSDOWN_ALERTED="$STATE_DIR/nats_down_alerted"
 GRID_BAD="$STATE_DIR/grid_bad"
-CAP_LOGGED="$STATE_DIR/cap_logged"
+CAP_LOGGED="$TCG_RUN/cap_logged"           # /run: still written when /var/lib is full
+DEFER_LOGGED="$TCG_RUN/defer_logged"
 USERS_BAD="$STATE_DIR/users_bad"
 USERS_ALERTED="$STATE_DIR/users_alerted"
 PROCS_BAD="$STATE_DIR/procs_bad"
@@ -65,13 +81,20 @@ OOM_POS="$STATE_DIR/oom_pos"
 DELIVERY_CROSS_BAD="$STATE_DIR/delivery_cross_bad"
 DELIVERY_CROSS_ALERTED="$STATE_DIR/delivery_cross_alerted"
 DELIVERY_ALERTED="$STATE_DIR/delivery_alerted"
+WIDE_DELIVERY_ALERTED="$STATE_DIR/cluster_wide_delivery_alerted"
+WIDE_SUBS_ALERTED="$STATE_DIR/cluster_wide_subscriptions_alerted"
+SUBS_LAST="$STATE_DIR/subs_last"
 CANARY_STATE="$STATE_DIR/canary-state.json"
 CANARY_UNIT="tak-cluster-guard-canary.service"
 LAST_RESTART_FILE="$STATE_DIR/last_restart_time"
-RESTART_LOCK="$STATE_DIR/restart.lock"
+# In /run (tmpfs): a lock left by a hard reset in the middle of a restart must not outlive the
+# boot. One older than the longest a restart may run is ignored anyway.
+RESTART_LOCK="$TCG_RUN/restart.lock"
 DAILY_COUNT_FILE="$STATE_DIR/restart_count_24h"
 DAILY_WINDOW_FILE="$STATE_DIR/restart_window"
 MAX_DAILY_RESTARTS=3
+RESTART_MAX_SECS=1800                    # the watch service's TimeoutStartSec
+PEER_MAX_AGE=60                          # another member's findings older than this are not used
 CHECK_EVERY=20
 QUORUM_CHECKS=2                          # minority -> /health 503
 NATS_DRAIN_CHECKS=2                      # no NATS link -> /health 503
@@ -90,7 +113,8 @@ DELIVERY_CROSS_CHECKS=$(( 180 / CHECK_EVERY ))
 USERFILE="$TAK_HOME/UserAuthenticationFile.xml"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 
-mkdir -p "$STATE_DIR" "$TCG_LOGDIR"
+mkdir -p "$STATE_DIR" "$TCG_LOGDIR" "$TCG_RUN"
+rm -f "$STATE_DIR/restart.lock" "$STATE_DIR/cap_logged"     # where an older guard kept them
 
 if ! tcg_member; then
   rm -f "$STATE_FILE"
@@ -147,7 +171,8 @@ REACHABLE=$(grep -c up <<< "$REACHABLE")
 QUORUM_ENFORCED=false
 [ "$MEMBERS" -ge 3 ] && QUORUM_ENFORCED=true
 QUORUM_OK=true
-if [ "$QUORUM_ENFORCED" = true ] && [ "$REACHABLE" -gt 0 ] && [ $((REACHABLE * 2)) -le "$MEMBERS" ]; then
+# Under half, strictly: in an even split neither half is the minority (both would drain).
+if [ "$QUORUM_ENFORCED" = true ] && [ "$REACHABLE" -gt 0 ] && [ $((REACHABLE * 2)) -lt "$MEMBERS" ]; then
   [ "$(_count "$QUORUM_BAD" up)" -ge "$QUORUM_CHECKS" ] && QUORUM_OK=false
 else
   _count "$QUORUM_BAD" reset >/dev/null
@@ -159,6 +184,9 @@ MAJORITY=0
 TAK_UP=0
 TAK_SETTLED=0
 UPTIME=$(tcg_uptime)
+[[ "$UPTIME" =~ ^[0-9]+$ ]] || UPTIME=0          # unknown: as if just booted (no restart)
+BOOT_ID=$(tcg_boot_id)
+NOW=$(date +%s)
 if tcg_running; then
   TAK_UP=1
   _started=$(tcg_started_monotonic)
@@ -218,10 +246,13 @@ fi
 NATS_LINK_OK=true
 if [ "$NATS_LINK" = down ] && [ "$REACHABLE" -gt 0 ] && [ "$TAK_SETTLED" = 1 ]; then
   [ "$(_count "$NATS_BAD" up)" -ge "$NATS_DRAIN_CHECKS" ] && NATS_LINK_OK=false
-elif [ "$NATS_LINK" = up ]; then
+elif [ "$NATS_LINK" = up ] || [ "$REACHABLE" -eq 0 ] || [ "$TAK_SETTLED" != 1 ]; then
+  # No NATS server at all is an outage, not this member's link: the count starts again when
+  # NATS answers (and messaging gets its 3 minutes to find it).
   _count "$NATS_BAD" reset >/dev/null
 fi
-NATS_FAILS=$(cat "$NATS_BAD" 2>/dev/null || echo 0)
+NATS_FAILS=$(cat "$NATS_BAD" 2>/dev/null | tr -cd '0-9' | head -c 6)
+NATS_FAILS=${NATS_FAILS:-0}
 
 # ── 3. Is this host's Ignite server in the big grid? ───────────────────────
 _is_self() {
@@ -245,20 +276,86 @@ _d=$(mktemp -d /tmp/tcg-peers.XXXXXX) && {
   done
   rm -rf "${_d:?}"
 }
-_GRID_ELSEWHERE=""
-_grid_elsewhere() {
-  if [ -z "$_GRID_ELSEWHERE" ]; then
-    local _g _page
-    _GRID_ELSEWHERE=0
-    while IFS= read -r _page; do
-      _g=$(printf '%s' "$_page" \
-           | python3 -c 'import json,sys; v=json.load(sys.stdin).get("grid_servers"); print(v if type(v) is int else "")' 2>/dev/null)
-      case "$_g" in ''|*[!0-9]*) continue ;; esac
-      [ "$_g" -gt "$_GRID_ELSEWHERE" ] && _GRID_ELSEWHERE=$_g
-    done <<< "$PEER_PAGES"
-  fi
-  echo "$_GRID_ELSEWHERE"
-}
+# What they say, read once. Findings older than PEER_MAX_AGE ("stale": true, or by "age"; by
+# "at" from a guard that publishes no age) are not used: a member whose watch stopped minutes ago
+# says nothing about the cluster now. A restart under way or a drain counts even on a stale page
+# (a restart's run writes no state for minutes). Every value is checked here; the shell gets
+# numbers and names only.
+PEER_FRESH=0
+PEER_GRID=0
+PEER_DIGESTS=""
+PEER_CANARIES=""
+PEER_DELIVERY_KNOWN=0
+PEER_DELIVERY_FAILING=0
+PEER_SUBS_KNOWN=0
+PEER_SUBS_FAILING=0
+PEER_BUSY=""
+while IFS='=' read -r _k _v; do
+  case "$_k" in
+    fresh)            PEER_FRESH=$_v ;;
+    grid)             PEER_GRID=$_v ;;
+    digest)           PEER_DIGESTS+="$_v"$'\n' ;;
+    canary)           PEER_CANARIES+="$_v"$'\n' ;;
+    delivery_known)   PEER_DELIVERY_KNOWN=$_v ;;
+    delivery_failing) PEER_DELIVERY_FAILING=$_v ;;
+    subs_known)       PEER_SUBS_KNOWN=$_v ;;
+    subs_failing)     PEER_SUBS_FAILING=$_v ;;
+    busy)             PEER_BUSY="${PEER_BUSY:+$PEER_BUSY, }$_v" ;;
+  esac
+done < <(printf '%s' "$PEER_PAGES" | python3 -c '
+import json, re, sys, time
+max_age, restart_max = float(sys.argv[1]), float(sys.argv[2])
+name = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+num = lambda v: v if type(v) in (int, float) else None
+now = time.time()
+c = dict(fresh=0, grid=0, delivery_known=0, delivery_failing=0, subs_known=0, subs_failing=0)
+out = []
+for line in sys.stdin:
+    try:
+        p = json.loads(line)
+    except Exception:
+        continue
+    if not isinstance(p, dict):
+        continue
+    age = num(p.get("age"))
+    if age is None and num(p.get("at")) is not None:
+        age = now - p["at"]
+    if p.get("restarting") is True and age is not None and -max_age <= age <= restart_max:
+        out.append("busy=restarting")
+    fresh = p.get("stale") is not True and age is not None and abs(age) <= max_age
+    if p.get("draining") is True and (fresh or p.get("stale") is True):
+        out.append("busy=draining")
+    if not fresh:
+        continue
+    c["fresh"] += 1
+    g = p.get("grid_servers")
+    if type(g) is int and g > c["grid"]:
+        c["grid"] = g
+    d = p.get("userfile")
+    if isinstance(d, str) and re.fullmatch(r"[0-9a-f]{1,64}", d):
+        out.append("digest=" + d)
+    n = p.get("canary_name")
+    if isinstance(n, str) and name.fullmatch(n):
+        out.append("canary=" + n)
+    # What it sees, not its verdict: one that calls a fault cluster-wide still reports it.
+    if p.get("delivery") in ("ok", "failing"):
+        c["delivery_known"] += 1
+        m = p.get("canary_misses")
+        if p["delivery"] == "failing" or (type(m) is int and m >= 1):
+            c["delivery_failing"] += 1
+    f = p.get("subscriptions_failing")
+    if type(f) is not bool and type(p.get("subscription_failures")) is int:
+        f = p["subscription_failures"] > 0          # a guard that publishes no subscriptions_failing
+    if type(f) is bool:
+        c["subs_known"] += 1
+        c["subs_failing"] += f
+out += ["%s=%d" % kv for kv in c.items()]
+print("\n".join(out))' "$PEER_MAX_AGE" "$RESTART_MAX_SECS" 2>/dev/null)
+for _v in "$PEER_FRESH" "$PEER_GRID" "$PEER_DELIVERY_KNOWN" "$PEER_DELIVERY_FAILING" "$PEER_SUBS_KNOWN" "$PEER_SUBS_FAILING"; do
+  [[ "$_v" =~ ^[0-9]{1,6}$ ]] || { PEER_FRESH=0 PEER_GRID=0 PEER_DELIVERY_KNOWN=0 PEER_DELIVERY_FAILING=0 PEER_SUBS_KNOWN=0 PEER_SUBS_FAILING=0; break; }
+done
+# most <failing> <known> -> 0 when most of the members that said report it
+_most() { [ "$2" -gt 0 ] && [ $(( $1 * 2 )) -gt "$2" ]; }
 GRID_SERVERS=null
 GRID_OK=true
 GRID_REJOIN=0
@@ -269,7 +366,7 @@ if [ -n "$TCG_IGNITE_UNIT" ] && [ "$QUORUM_ENFORCED" = true ] \
   if [ -n "$_n" ]; then
     GRID_SERVERS=$_n
     if [ $((_n * 2)) -lt "$MEMBERS" ] && [ "$MAJORITY" = 1 ] \
-       && [ "$(_grid_elsewhere)" -gt "$_n" ] && [ $(( $(_grid_elsewhere) * 2 )) -gt "$MEMBERS" ]; then
+       && [ "$PEER_GRID" -gt "$_n" ] && [ $((PEER_GRID * 2)) -gt "$MEMBERS" ]; then
       GRID_OK=false
       [ "$(_count "$GRID_BAD" up)" -ge "$GRID_CHECKS" ] && GRID_REJOIN=1
     else
@@ -301,13 +398,11 @@ USERS_PEERS=0
 USERS_STATE=unknown
 if [ -n "$USERFILE_DIGEST" ]; then
   _agree=0
-  while IFS= read -r _page; do
-    _dg=$(printf '%s' "$_page" \
-          | python3 -c 'import json,sys; print(json.load(sys.stdin).get("userfile") or "")' 2>/dev/null)
-    case "$_dg" in ''|*[!0-9a-f]*) continue ;; esac
+  while IFS= read -r _dg; do
+    [ -n "$_dg" ] || continue
     USERS_PEERS=$((USERS_PEERS + 1))
     [ "$_dg" = "$USERFILE_DIGEST" ] && _agree=$((_agree + 1))
-  done <<< "$PEER_PAGES"
+  done <<< "$PEER_DIGESTS"
   USERS_AGREE=$_agree
   if [ "$USERS_PEERS" -gt 0 ]; then
     USERS_STATE=agree
@@ -322,10 +417,23 @@ fi
 
 # ── 5. Are new clients getting their subscriptions? ─────────────────────────
 SUBS_FAILED=$(_new_lines "$TAK_HOME/logs/takserver-messaging.log" "$STATE_DIR/subs_pos" 'Remote exception adding subscription')
+[[ "$SUBS_FAILED" =~ ^[0-9]+$ ]] || SUBS_FAILED=0
+_subs_before=$(cat "$SUBS_LAST" 2>/dev/null | tr -cd '0-9' | head -c 6)
+echo "$SUBS_FAILED" > "$SUBS_LAST" 2>/dev/null
 SUBS_OK=true
-if [ "${SUBS_FAILED:-0}" -gt 0 ]; then
-  SUBS_OK=false
-  tcg_log cluster "$SUBS_FAILED new client(s) could not subscribe — /health answers 503 for this check"
+SUBS_FAILING=false               # published for the others: new failures in this check or the last
+SUBS_WIDE=false
+{ [ "$SUBS_FAILED" -gt 0 ] || [ "${_subs_before:-0}" -gt 0 ]; } && SUBS_FAILING=true
+if [ "$SUBS_FAILED" -gt 0 ]; then
+  if _most "$PEER_SUBS_FAILING" "$PEER_SUBS_KNOWN"; then
+    SUBS_WIDE=true
+    tcg_log cluster "$SUBS_FAILED new client(s) could not subscribe, and so on $PEER_SUBS_FAILING of $PEER_SUBS_KNOWN other members — cluster-wide, /health stays up"
+  elif [ "${_subs_before:-0}" -gt 0 ]; then
+    SUBS_OK=false
+    tcg_log cluster "$SUBS_FAILED new client(s) could not subscribe, the second check in a row — /health answers 503 for this check"
+  else
+    tcg_log cluster "$SUBS_FAILED new client(s) could not subscribe — /health answers 503 if the next check finds more"
+  fi
 fi
 
 # ── 6. Does CoT get through on this member? ─────────────────────────────────
@@ -337,23 +445,31 @@ CANARY_NAME=""
 CANARY_SEQ=null
 DELIVERY_PEERS=null
 DELIVERY_PEERS_SEEN=null
+DELIVERY_WIDE=false
+CANARY_MISSES=0
 _misses=0
 if [ -f "$TCG_CANARY_DIR/client.pem" ] && [ -f "$TCG_CANARY_DIR/client.key" ] && [ -f "$TCG_CANARY_DIR/ca.pem" ]; then
   systemctl is-active --quiet "$CANARY_UNIT" 2>/dev/null || systemctl start --no-block "$CANARY_UNIT"
   DELIVERY=unknown
-  read -r _last _misses _since _name _seq _seen < <(python3 - "$CANARY_STATE" <<'PY' 2>/dev/null
+  # How long the misses have lasted: the canary's own monotonic "missed_for"; from a canary
+  # without it, the misses times the interval (never the wall clock: a step of it would start
+  # or hold back a restart). Stale either way round (a clock stepped back): no verdict.
+  read -r _last _misses _missed_for _name _seq _seen < <(python3 - "$CANARY_STATE" <<'PY' 2>/dev/null
 import json, re, sys, time
 try:
     s = json.load(open(sys.argv[1]))
+    interval = float(s.get("interval", 20))
     age = time.time() - float(s.get("at", 0))
-    if age > max(90, 3 * float(s.get("interval", 20))):
+    if abs(age) > max(90, 3 * interval):
         raise ValueError("stale")
     name = s.get("name") or ""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
         raise ValueError("name")
     seen = [p for p in s.get("peers_seen") or [] if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", str(p))]
-    print(s.get("last") or "unknown", int(s.get("misses_in_row") or 0), int(s.get("missed_since") or 0),
-          name, int(s.get("seq") or 0), ",".join(seen) or "-")
+    misses = max(0, int(s.get("misses_in_row") or 0))
+    f = s.get("missed_for")
+    missed_for = int(f) if type(f) in (int, float) and f >= 0 else int(misses * interval)
+    print(s.get("last") or "unknown", misses, missed_for, name, int(s.get("seq") or 0), ",".join(seen) or "-")
 except Exception:
     print("unknown 0 0 - 0 -")
 PY
@@ -366,25 +482,23 @@ PY
     unconnected) DELIVERY=unconnected ;;
     ok|missed)
       DELIVERY=ok
+      CANARY_MISSES=${_misses:-0}
       if [ "${_misses:-0}" -ge "$DELIVERY_MISSES" ]; then
         DELIVERY=failing
         DELIVERY_OK=false
-        [ "${_since:-0}" -gt 0 ] && DELIVERY_MISSED_FOR=$(( $(date +%s) - _since ))
-        if [ "$DELIVERY_MISSED_FOR" -ge "$DELIVERY_RESTART_SECS" ] && [ "$MAJORITY" = 1 ]; then
+        DELIVERY_MISSED_FOR=${_missed_for:-0}
+        if _most "$PEER_DELIVERY_FAILING" "$PEER_DELIVERY_KNOWN"; then
+          # Most of the others miss their canaries too: a cause they share, which neither a
+          # drain nor a restart of this member mends.
+          DELIVERY_WIDE=true
+          DELIVERY_OK=true
+        elif [ "$DELIVERY_MISSED_FOR" -ge "$DELIVERY_RESTART_SECS" ] && [ "$MAJORITY" = 1 ]; then
           DELIVERY_RESTART=1
         fi
       fi ;;
   esac
   if [ "$DELIVERY" = ok ]; then
-    _expected=$(printf '%s' "$PEER_PAGES" | python3 -c '
-import json, re, sys
-for line in sys.stdin:
-    try:
-        n = json.loads(line).get("canary_name") or ""
-    except Exception:
-        continue
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", n):
-        print(n)' 2>/dev/null)
+    _expected=$PEER_CANARIES
     DELIVERY_PEERS=0
     DELIVERY_PEERS_SEEN=0
     while IFS= read -r _p; do
@@ -411,10 +525,10 @@ _comps_json=$(printf '"%s", ' $TCG_COMPONENTS); _comps_json="[${_comps_json%, }]
 _missing_json="[]"
 [ -n "$MISSING" ] && { _missing_json=$(printf '"%s", ' $MISSING); _missing_json="[${_missing_json%, }]"; }
 _write_state() {
-  printf '{"at": %s, "role": "%s", "components": %s, "members": %s, "reachable": %s, "quorum_enforced": %s, "quorum_ok": %s, "nats_link": "%s", "nats_link_ok": %s, "grid_servers": %s, "grid_ok": %s, "users": "%s", "users_ok": %s, "userfile": "%s", "userfile_peers": %s, "userfile_agree": %s, "subscription_failures": %s, "subscriptions_ok": %s, "delivery": "%s", "delivery_ok": %s, "canary_name": "%s", "canary_seq": %s, "delivery_peers": %s, "delivery_peers_seen": %s, "missing": %s, "draining": %s, "restarting": %s}\n' \
+  printf '{"at": %s, "role": "%s", "components": %s, "members": %s, "reachable": %s, "quorum_enforced": %s, "quorum_ok": %s, "nats_link": "%s", "nats_link_ok": %s, "grid_servers": %s, "grid_ok": %s, "users": "%s", "users_ok": %s, "userfile": "%s", "userfile_peers": %s, "userfile_agree": %s, "subscription_failures": %s, "subscriptions_ok": %s, "subscriptions_failing": %s, "subscriptions_cluster_wide": %s, "delivery": "%s", "delivery_ok": %s, "delivery_cluster_wide": %s, "canary_name": "%s", "canary_seq": %s, "canary_misses": %s, "delivery_peers": %s, "delivery_peers_seen": %s, "missing": %s, "draining": %s, "restarting": %s}\n' \
     "$(date +%s)" "$TCG_ROLE" "$_comps_json" "$MEMBERS" "$REACHABLE" "$QUORUM_ENFORCED" "$QUORUM_OK" \
     "$NATS_LINK" "$NATS_LINK_OK" "$GRID_SERVERS" "$GRID_OK" "$USERS_STATE" "$USERS_OK" "$USERFILE_DIGEST" "$USERS_PEERS" "$USERS_AGREE" \
-    "${SUBS_FAILED:-0}" "$SUBS_OK" "$DELIVERY" "$DELIVERY_OK" "$CANARY_NAME" "$CANARY_SEQ" "$DELIVERY_PEERS" "$DELIVERY_PEERS_SEEN" \
+    "${SUBS_FAILED:-0}" "$SUBS_OK" "$SUBS_FAILING" "$SUBS_WIDE" "$DELIVERY" "$DELIVERY_OK" "$DELIVERY_WIDE" "$CANARY_NAME" "$CANARY_SEQ" "$CANARY_MISSES" "$DELIVERY_PEERS" "$DELIVERY_PEERS_SEEN" \
     "$_missing_json" "$DRAINING" "${1:-false}" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 }
 _write_state
@@ -496,6 +610,38 @@ elif [ "$(cat "$DELIVERY_CROSS_BAD" 2>/dev/null || echo 0)" -eq 0 ]; then
   rm -f "$DELIVERY_CROSS_ALERTED"
 fi
 
+# A fault most members report at once: an alert, neither a drain nor a restart.
+if [ "$DELIVERY_WIDE" = true ] && [ ! -f "$WIDE_DELIVERY_ALERTED" ]; then
+  touch "$WIDE_DELIVERY_ALERTED"
+  tcg_log cluster "CoT not delivered on this member ($_misses canary messages missed in a row), and $PEER_DELIVERY_FAILING of $PEER_DELIVERY_KNOWN other members miss theirs — cluster-wide, not draining, not restarting"
+  tcg_alert "TAK Cluster: CoT is not delivered on most members" "The delivery canary on $TCG_SERVER has missed $_misses messages in a row, and the canaries of $PEER_DELIVERY_FAILING of the $PEER_DELIVERY_KNOWN other members that answered miss theirs too.
+
+Server: $TCG_SERVER
+Time (UTC): $(_tcg_ts)
+
+A cause the members share: the canary's group taken away from the canary user (TAK copies it
+to every member), or the Ignite grid as a whole. Draining every member would leave the load
+balancers nothing, and restarting them all mends neither.
+Action taken: none; /health is not failed for this. Compare \"delivery\" and \"canary_misses\"
+at http://<member>:$TCG_HEALTH_PORT/cluster on every member."
+elif [ "$DELIVERY_WIDE" = false ] && [ -f "$WIDE_DELIVERY_ALERTED" ]; then
+  rm -f "$WIDE_DELIVERY_ALERTED"
+  tcg_log cluster "CoT delivery is no longer failing on most members"
+fi
+if [ "$SUBS_WIDE" = true ] && [ ! -f "$WIDE_SUBS_ALERTED" ]; then
+  touch "$WIDE_SUBS_ALERTED"
+  tcg_alert "TAK Cluster: new clients cannot subscribe on most members" "$SUBS_FAILED new client(s) on $TCG_SERVER could not subscribe (\"Remote exception adding subscription\"), and so did new clients on $PEER_SUBS_FAILING of the $PEER_SUBS_KNOWN other members that answered.
+
+Server: $TCG_SERVER
+Time (UTC): $(_tcg_ts)
+
+A cause the members share, most likely the Ignite grid. Action taken: none; /health is not
+failed for this, so the load balancers keep every member.
+  tail -100 $TAK_HOME/logs/takserver-messaging.log"
+elif [ "$SUBS_FAILING" = false ] && [ -f "$WIDE_SUBS_ALERTED" ]; then
+  rm -f "$WIDE_SUBS_ALERTED"
+fi
+
 # ── Restarts ────────────────────────────────────────────────────────────────
 [ "$DRAINING" = false ] || exit 0      # a planned stop is under way
 [ "$QUORUM_OK" = true ] || exit 0      # a restart does not mend a network split
@@ -527,7 +673,7 @@ if [ "$TAK_SETTLED" = 1 ]; then
     KIND=member
     WHY="8089 has not been listening for $PORT_FAILS checks while messaging's unit is up"
     RESET="$PORT_BAD"
-  elif [ "${NATS_FAILS:-0}" -ge "$NATS_CHECKS" ]; then
+  elif [ "$NATS_LINK" = down ] && [ "$REACHABLE" -gt 0 ] && [ "$NATS_FAILS" -ge "$NATS_CHECKS" ]; then
     KIND=components; ACTION=messaging
     WHY="messaging has had no connection to NATS at $NATS_FAILS checks in a row (about $(( (NATS_FAILS - 1) * CHECK_EVERY )) s) while NATS is reachable"
     RESET="$NATS_BAD"
@@ -538,27 +684,90 @@ elif [ "$START_FAILED" = 1 ] && [ "$UPTIME" -ge "$FAILED_START_UPTIME_SECS" ]; t
   RESET="$STATE_DIR/start_failed"
 fi
 if [ -z "$KIND" ]; then
-  rm -f "$CAP_LOGGED"
+  rm -f "$CAP_LOGGED" "$DEFER_LOGGED"
   exit 0
+fi
+_kind="${RESET##*/}"
+
+# One member at a time: while another reports a restart under way or a drain (a planned stop),
+# this one waits and looks again at the next check.
+if [ -n "$PEER_BUSY" ]; then
+  if [ "$(cat "$DEFER_LOGGED" 2>/dev/null)" != "$_kind" ]; then
+    echo "$_kind" > "$DEFER_LOGGED"
+    tcg_log SKIP "$WHY — another member reports: $PEER_BUSY; restarting once none does"
+  fi
+  exit 0
+fi
+rm -f "$DEFER_LOGGED"
+
+if [ -e "$RESTART_LOCK" ]; then
+  # "<boot id> <seconds since boot>" when it was taken; without them, its file's age.
+  read -r _lb _lu < "$RESTART_LOCK" 2>/dev/null
+  if [[ "$_lu" =~ ^[0-9]{1,12}$ ]] && [ "$_lb" = "$BOOT_ID" ] && [ "$_lu" -le "$UPTIME" ]; then
+    _lage=$((UPTIME - _lu))
+  elif [[ "$_lu" =~ ^[0-9]{1,12}$ ]] && [ -n "$_lb" ]; then
+    _lage=$((RESTART_MAX_SECS + 1))                 # taken in an earlier boot
+  else
+    _lage=$(( NOW - $(stat -c %Y "$RESTART_LOCK" 2>/dev/null || echo 0) ))
+    [ "$_lage" -lt 0 ] && _lage=$(( -_lage ))
+  fi
+  [ "$_lage" -le "$RESTART_MAX_SECS" ] && exit 0
+  tcg_log restart "ignoring a restart lock $_lage s old: no restart runs longer than $RESTART_MAX_SECS s, so the run that took it was cut short"
+  rm -f "$RESTART_LOCK"
 fi
 
-[ -f "$RESTART_LOCK" ] && exit 0
-_last=$(cat "$LAST_RESTART_FILE" 2>/dev/null | tr -cd '0-9')
-if [ -n "$_last" ] && [ $(( $(date +%s) - _last )) -lt "$COOLDOWN_SECS" ]; then
-  exit 0
+# The counters. Unreadable (a write that failed on a full disk truncates them) or from ahead of
+# the clock (stepped back) counts as a restart just made and as the cap reached, never as none:
+# the file is written anew from now, so the cooldown ends 15 minutes later once it can be.
+COUNTERS_BAD=""
+_mark_restart() { echo "$BOOT_ID $UPTIME $NOW" > "$LAST_RESTART_FILE" 2>/dev/null; }
+if [ -e "$LAST_RESTART_FILE" ]; then
+  _since_last=""
+  read -r _a _b _ < "$LAST_RESTART_FILE" 2>/dev/null
+  if [[ "$_b" =~ ^[0-9]{1,12}$ ]] && [ "$_a" = "$BOOT_ID" ] && [ "$_b" -le "$UPTIME" ]; then
+    _since_last=$((UPTIME - _b))                     # this boot: seconds since boot, no clock
+  elif [[ "$_b" =~ ^[0-9]{1,12}$ ]] && [[ "$_a" =~ ^[A-Za-z0-9-]{1,64}$ ]] && [ "$_a" != "$BOOT_ID" ]; then
+    _since_last=none                                 # an earlier boot: its own grace holds
+  elif [[ "$_a" =~ ^[0-9]{1,12}$ ]] && [ -z "$_b" ] && [ "$_a" -le "$NOW" ]; then
+    _since_last=$((NOW - _a))                        # an older guard's wall-clock time
+  fi
+  if [ -z "$_since_last" ]; then
+    if _mark_restart; then
+      tcg_log SKIP "$WHY — last_restart_time could not be read; counted as a restart just made (cooldown from now)"
+      exit 0
+    fi
+    COUNTERS_BAD="last_restart_time cannot be written"
+  elif [ "$_since_last" != none ] && [ "$_since_last" -lt "$COOLDOWN_SECS" ]; then
+    exit 0
+  fi
 fi
-_now=$(date +%s)
-if [ $((_now - $(cat "$DAILY_WINDOW_FILE" 2>/dev/null || echo 0))) -ge 86400 ]; then
-  echo "$_now" > "$DAILY_WINDOW_FILE"
-  echo 0 > "$DAILY_COUNT_FILE"
+# The day's count: a window of 24 hours, measured in seconds since boot within a boot and by the
+# wall clock across one; begun "in the future" (the clock stepped back) it begins again from now
+# and keeps its count.
+read -r _wb _wu _ww < "$DAILY_WINDOW_FILE" 2>/dev/null
+_elapsed=""
+if [[ "$_wu" =~ ^[0-9]{1,12}$ ]] && [ "$_wb" = "$BOOT_ID" ] && [ "$_wu" -le "$UPTIME" ]; then
+  _elapsed=$((UPTIME - _wu))
+elif [[ "$_ww" =~ ^[0-9]{1,12}$ ]]; then
+  _elapsed=$((NOW - _ww))
+elif [[ "$_wb" =~ ^[0-9]{1,12}$ ]] && [ -z "$_wu" ]; then
+  _elapsed=$((NOW - _wb))                            # an older guard's wall-clock time
 fi
-_daily=$(cat "$DAILY_COUNT_FILE" 2>/dev/null || echo 0)
-if [ "$_daily" -ge "$MAX_DAILY_RESTARTS" ]; then
-  _kind="${RESET##*/}"
+if [ ! -e "$DAILY_WINDOW_FILE" ] || { [ -n "$_elapsed" ] && [ "$_elapsed" -ge 86400 ]; }; then
+  echo "$BOOT_ID $UPTIME $NOW" > "$DAILY_WINDOW_FILE" 2>/dev/null
+  echo 0 > "$DAILY_COUNT_FILE" 2>/dev/null
+elif [ -z "$_elapsed" ] || [ "$_elapsed" -lt 0 ]; then
+  echo "$BOOT_ID $UPTIME $NOW" > "$DAILY_WINDOW_FILE" 2>/dev/null
+fi
+_daily=$(cat "$DAILY_COUNT_FILE" 2>/dev/null)
+[[ "$_daily" =~ ^[0-9]{1,6}$ ]] || COUNTERS_BAD="${COUNTERS_BAD:-restart_count_24h cannot be read}"
+if [ -n "$COUNTERS_BAD" ] || [ "$_daily" -ge "$MAX_DAILY_RESTARTS" ]; then
+  _why="daily restart cap ($MAX_DAILY_RESTARTS) reached"
+  [ -n "$COUNTERS_BAD" ] && { _why="the restart counters cannot be kept ($COUNTERS_BAD in $STATE_DIR: a full disk?), so no restart"; _kind="counters"; }
   if [ "$(cat "$CAP_LOGGED" 2>/dev/null)" != "$_kind" ]; then
     echo "$_kind" > "$CAP_LOGGED"
-    tcg_log SKIP "$WHY — daily restart cap ($MAX_DAILY_RESTARTS) reached, manual intervention required"
-    tcg_alert "TAK Cluster: $TCG_SERVER needs a person" "The cluster guard would restart part of this cluster member, but its daily restart cap ($MAX_DAILY_RESTARTS) is reached.
+    tcg_log SKIP "$WHY — $_why, manual intervention required"
+    tcg_alert "TAK Cluster: $TCG_SERVER needs a person" "The cluster guard would restart part of this cluster member, but $_why.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -569,6 +778,13 @@ Problem: $WHY
   exit 0
 fi
 rm -f "$CAP_LOGGED"
+
+# Recorded before it is made: a restart that cannot be counted is not made (a restart every
+# check on a full disk is worse than none).
+if ! { _mark_restart && echo $((_daily + 1)) > "$DAILY_COUNT_FILE"; } 2>/dev/null; then
+  tcg_log SKIP "$WHY — the restart cannot be recorded in $STATE_DIR (a full disk?), so it is not made"
+  exit 0
+fi
 
 case "$KIND" in
   rejoin)     _what="$TCG_IGNITE_UNIT, then takserver-${TCG_COMPONENTS// /, takserver-}" ;;
@@ -590,12 +806,10 @@ Check after the restart:
   tail -100 $TAK_HOME/logs/takserver-messaging.log
   cat $STATE_FILE"
 
-touch "$RESTART_LOCK"
-_write_state true
+echo "$BOOT_ID $UPTIME" > "$RESTART_LOCK"
 trap 'rm -f "$RESTART_LOCK"' EXIT
 trap 'exit 143' TERM INT HUP
-date +%s > "$LAST_RESTART_FILE"
-echo $((_daily + 1)) > "$DAILY_COUNT_FILE"
+_write_state true
 case "$KIND" in
   rejoin)
     # This member's TAK first: its processes are clients of the grid it was left in, and

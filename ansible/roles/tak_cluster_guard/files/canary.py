@@ -19,7 +19,8 @@ Every --interval seconds (20) A sends a position report: a fixed uid per connect
 stale time (TAK keeps one entry per uid, so nothing piles up), and in the remarks this run and a
 sequence number. B must receive it within --deadline seconds (5). The verdict, the misses in
 a row and since when they have lasted go to /var/lib/tak-cluster-guard/canary-state.json, which
-watch.sh reads and acts on.
+watch.sh reads and acts on. How long they have lasted ("missed_for") is measured on the monotonic
+clock, so a step of the wall clock neither starts nor holds back a restart.
 
 It also records the other members' canaries it receives (their certificate's name, from the uid)
 in the last 60 s: delivery between members. A connection that cannot be made is "unconnected",
@@ -149,7 +150,8 @@ class Canary:
         self.seq = 0
         self.pending = None           # (seq, sent at) waiting for B
         self.misses = 0               # local checks missed in a row
-        self.missed_since = None      # when the first of them was sent
+        self.missed_since = None      # when the first of them was sent (wall clock, for people)
+        self.missed_mono = None       # the same on the monotonic clock (for the watch)
         self.last = 'starting'        # ok | missed | unconnected | starting
         self.last_at = None
         self.peers = {}               # other members' canaries -> last seen
@@ -163,7 +165,7 @@ class Canary:
             return
         who = m.group(1).decode()
         if who != self.name:
-            self.peers[who] = time.time()
+            self.peers[who] = time.monotonic()
             return
         if (conn is self.b and self.pending is not None and r.group(1).decode() == self.run
                 and int(r.group(2)) == self.pending[0]):
@@ -176,13 +178,14 @@ class Canary:
             self.misses += 1
             if self.missed_since is None:
                 self.missed_since = self.last_at - self.args.deadline
+                self.missed_mono = time.monotonic() - self.args.deadline
         elif what == 'ok':
-            self.misses, self.missed_since = 0, None
+            self.misses, self.missed_since, self.missed_mono = 0, None, None
         # unconnected: neither a miss nor a success; the run of misses is left as it was
         self.write_state()
 
     def write_state(self):
-        now = time.time()
+        now, mono = time.time(), time.monotonic()
         window = self.args.peer_window
         state = {
             'at': int(now), 'name': self.name, 'run': self.run, 'seq': self.seq,
@@ -190,8 +193,9 @@ class Canary:
             'last': self.last, 'last_at': int(self.last_at) if self.last_at else None,
             'misses_in_row': self.misses,
             'missed_since': int(self.missed_since) if self.missed_since else None,
+            'missed_for': int(mono - self.missed_mono) if self.missed_mono is not None else None,
             'interval': self.args.interval,
-            'peers_seen': sorted(p for p, t in self.peers.items() if now - t <= window),
+            'peers_seen': sorted(p for p, t in self.peers.items() if mono - t <= window),
         }
         tmp = self.args.state + '.tmp'
         try:

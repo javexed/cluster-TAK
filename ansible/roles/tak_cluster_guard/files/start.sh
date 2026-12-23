@@ -7,7 +7,9 @@
 #   start.sh condition        takserver.service's ExecCondition (drop-in tak-cluster-guard.conf):
 #                             exit 1, so systemd skips takserver.service, on a member; 0 on a
 #                             host that is not one (or a member made standalone for TAK's own
-#                             upgrade), where takserver.service starts as usual.
+#                             upgrade), where takserver.service starts as usual. With a
+#                             cluster.json it fails closed: when it cannot tell (lib.sh missing,
+#                             python3 failing, cluster.json or CoreConfig unreadable), exit 1.
 #   start.sh stop             the start unit's ExecStop: when the machine is shutting down,
 #                             drain (below). The unit is ordered after the TAK units, the login
 #                             sessions TAK's init scripts run in and the health endpoint, so
@@ -18,13 +20,21 @@
 #   start.sh undrain          /health answers as the checks say again.
 #   start.sh stop-components  stop this member's components (only TAK's own JVMs, never the
 #                             Ignite server); exit 1 naming any still running.
-# shellcheck source=lib.sh
-. "${TCG_DIR:-/opt/tak-cluster-guard}/lib.sh" || exit 0
-
 if [ "${1:-}" = condition ]; then
-  tcg_member && exit 1
+  # takserver.service started whole beside the guard's start runs a second config service, and
+  # messaging can wait on it forever: on a host with a cluster.json, not knowing skips it.
+  [ -e "${TCG_ETC:-/etc/tak-cluster-guard}/cluster.json" ] || exit 0
+  # shellcheck source=lib.sh
+  . "${TCG_DIR:-/opt/tak-cluster-guard}/lib.sh" 2>/dev/null || exit 1
+  [ "$TCG_CONF_READ" = 1 ] || exit 1
+  [ -n "$TCG_COMPONENTS" ] || exit 0            # a cluster.json without messaging: no member
+  _el=$(tcg_cluster_element) || exit 1          # CoreConfig unreadable, or python3 not running
+  tcg_cluster_mode_of "$_el" && exit 1
   exit 0
 fi
+
+# shellcheck source=lib.sh
+. "${TCG_DIR:-/opt/tak-cluster-guard}/lib.sh" || exit 0
 
 tcg_member || exit 0
 

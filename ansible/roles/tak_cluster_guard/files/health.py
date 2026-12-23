@@ -4,7 +4,11 @@ cluster-TAK (roles/tak_cluster_guard).
 
     GET /health   200 when this member should take clients, 503 when not (JSON: every check)
     GET /cluster  the watch's findings on this member, no secrets, for the other members (the
-                  grid size, the user-file digest, the canary) and for people and monitoring
+                  grid size, the user-file digest, the canary, whether it restarts or drains)
+                  and for people and monitoring. "age" is how old the findings are by this
+                  host's clock. Findings older than STATE_MAX_AGE_S are not published:
+                  the page then says "stale": true and only whether a restart is under way or
+                  a drain has begun, so no member acts on what another found minutes ago.
 
 The load balancers go by /health. It answers 503 when:
 - takserver-messaging is not active, 8089 or 8443 is not listening, or the messaging or API
@@ -12,7 +16,8 @@ The load balancers go by /health. It answers 503 when:
 - a planned stop has begun (start.sh drain);
 - the watch (watch.sh, every 20 s) says: in the minority, messaging off NATS, the Ignite
   server left out of the grid, new clients without subscriptions, CoT not delivered, or the
-  watch is restarting part of the member.
+  watch is restarting part of the member. (A failure the watch finds on most members at once is
+  cluster-wide: it reports it, and does not fail /health for it.)
 A missing or stale watch state never fails it: a watch that stopped running must not take
 every member out of the load balancers at once.
 
@@ -46,8 +51,10 @@ MAX_CONNECTIONS = 64
 PUBLIC = ('at', 'role', 'components', 'members', 'reachable', 'quorum_enforced', 'quorum_ok',
           'nats_link', 'nats_link_ok', 'grid_servers', 'grid_ok', 'users', 'users_ok', 'userfile',
           'userfile_peers', 'userfile_agree', 'subscription_failures', 'subscriptions_ok',
-          'delivery', 'delivery_ok', 'canary_name', 'canary_seq', 'delivery_peers',
-          'delivery_peers_seen', 'missing', 'draining', 'restarting')
+          'subscriptions_failing', 'subscriptions_cluster_wide',
+          'delivery', 'delivery_ok', 'delivery_cluster_wide', 'canary_name', 'canary_seq',
+          'canary_misses', 'delivery_peers', 'delivery_peers_seen', 'missing', 'draining',
+          'restarting')
 
 
 def _run(cmd):
@@ -84,13 +91,12 @@ def watch_checks(now=None):
     state = read_state()
     if state is None:
         return {}
-    try:
-        age = (now or time.time()) - float(state.get('at', 0))
-    except (TypeError, ValueError):
+    age = _age(state, now)
+    if age is None:
         return {}
-    if state.get('restarting') is True and age <= RESTART_MAX_AGE_S:
+    if state.get('restarting') is True and -STATE_MAX_AGE_S <= age <= RESTART_MAX_AGE_S:
         return {'not_restarting': False}
-    if age > STATE_MAX_AGE_S:
+    if abs(age) > STATE_MAX_AGE_S:          # stale, or from ahead of a clock stepped back
         return {}
     return {'quorum': state.get('quorum_ok') is not False,
             'nats_link': state.get('nats_link_ok') is not False,
@@ -113,9 +119,34 @@ def run_checks():
     return checks
 
 
-def public_state():
+def _age(state, now=None):
+    """Seconds since the watch wrote the state, or None when it has no usable time."""
+    try:
+        return (now or time.time()) - float(state['at'])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def public_state(now=None):
+    """The watch's state for /cluster: whole while fresh; when stale only what a peer must still
+    respect (a restart under way, a drain)."""
     state = read_state()
-    return {} if state is None else {k: state[k] for k in PUBLIC if k in state}
+    draining = os.path.exists(DRAIN_FLAG)
+    age = None if state is None else _age(state, now)
+    if age is None or abs(age) > STATE_MAX_AGE_S:
+        page = {'stale': True}
+        if age is not None:
+            page['at'], page['age'] = state['at'], int(age)
+            if state.get('restarting') is True and -STATE_MAX_AGE_S <= age <= RESTART_MAX_AGE_S:
+                page['restarting'] = True
+        if draining:
+            page['draining'] = True
+        return page
+    page = {k: state[k] for k in PUBLIC if k in state}
+    page['age'], page['stale'] = max(0, int(age)), False
+    if draining:
+        page['draining'] = True
+    return page
 
 
 _cache_lock = threading.Lock()

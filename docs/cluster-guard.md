@@ -39,6 +39,7 @@ supports.
 | `/etc/tak-cluster-guard/guard.env` | the port, the canary folder, the alert address |
 | `/etc/tak-cluster-guard/canary/` | the canary's certificate (`cluster-guarddog-canary.yml`), root only |
 | `/var/lib/tak-cluster-guard/` | the watch's state (`cluster-state.json`), counters, the canary's state |
+| `/run/tak-cluster-guard/` | the drain flag, the restart lock (gone after a reboot) |
 | `/var/log/tak-cluster-guard/restarts.log` | every drain, restart and alert, one line each (also in the journal, tag `tak-cluster-guard`) |
 
 Units: `tak-cluster-guard-start.service` (at boot), `tak-cluster-guard-watch.timer`,
@@ -54,31 +55,56 @@ on every member, so on a member it skips itself. The guard's start runs this hos
 first, then config where the member runs it, and the rest once config serves. A member without
 config waits for the primary's 8443. At shutdown the start unit stops first: `/health` answers 503
 and it waits `drain_seconds` (10) while TAK still serves, so the load balancers move the clients
-away.
+away. The skip fails closed: on a host with a `cluster.json`, when it cannot tell whether the host
+is a member (the guard's `lib.sh` missing, `python3` failing, `cluster.json` or CoreConfig
+unreadable), `takserver.service` is skipped too.
 
 **The watch** (every 20 s). It writes `cluster-state.json`; `/health` answers from it.
 
 | Check | Signal | On failure |
 | --- | --- | --- |
 | Components | `takserver-messaging` failed; a component's JVM missing; 8089 not listening; a new heap `OutOfMemoryError` | start again after a failed start (20 min after boot); restart the member after 3 minutes missing (the API alone when only it is missing), 5 minutes without 8089, or at once on a heap OOM |
-| Quorum | how many members' NATS servers accept a connection | under half, 2 checks: `/health` 503 (TAK keeps running), alert. Only with 3 or more members; none at all is a NATS outage, never a split |
-| NATS link | messaging has an ESTABLISHED connection to a NATS server that accepts a new one | 2 checks: 503; 3 minutes: restart messaging |
+| Quorum | how many members' NATS servers accept a connection, this member's own included | under half (reachable × 2 < members), 2 checks: `/health` 503 (TAK keeps running), alert. Only with 3 or more members; none at all is a NATS outage, never a split. An even split (2 of 4) is neither half's minority: both keep serving, and neither restarts (a restart needs a majority) |
+| NATS link | messaging has an ESTABLISHED connection to a NATS server that accepts a new one | 2 checks: 503; 3 minutes: restart messaging. No NATS server at all: alert, never a restart; the count starts again once NATS answers |
 | Ignite grid | this server's grid under half the members while this host reaches a majority and another member reports a bigger grid | 503 at once; 2 minutes: stop TAK here, restart the Ignite server, wait for it to join, start TAK |
 | Users | the user file's digest against the other members' | alert only, after 3 minutes |
-| Subscriptions | a new "Remote exception adding subscription" in messaging's log | 503 for that check |
-| Delivery | the canary's CoT through this member's own 8089 | 2 misses: 503; 3 minutes while in the majority: restart the member. Other members' canaries missing for 3 minutes: alert only |
+| Subscriptions | new "Remote exception adding subscription" lines in messaging's log | in this check and the one before: 503 for that check (one check's lines alone are not enough). On most members at once: cluster-wide (below) |
+| Delivery | the canary's CoT through this member's own 8089 | 2 misses: 503; 3 minutes (the canary's monotonic clock) while in the majority: restart the member. On most members at once: cluster-wide (below). Other members' canaries missing for 3 minutes: alert only |
+
+**Cluster-wide faults.** Some causes are every member's at once: the canary's group taken from the
+canary user (TAK copies users to every member), or an error of the whole Ignite grid. Judged on
+each member alone they fail Subscriptions or Delivery everywhere, every member answers 503 (the
+load balancers have nothing left), and three minutes later all restart, which mends nothing. So
+the members publish what they see (`canary_misses`, `subscriptions_failing`) apart from their
+verdict, and when most of the other members whose `/cluster` is fresh report the same failure, a
+member does not fail `/health` for it and does not restart for it: it sets
+`delivery_cluster_wide` / `subscriptions_cluster_wide` and alerts once. A single broken member,
+whose peers deliver, is drained and restarted as before.
 
 Restarts wait 15 minutes after boot and 10 after TAK started, 15 minutes apart, at most 3 a day,
-and never while the member drains or is in the minority. A unit that is stopped (not failed) is a
-planned stop, and is left alone. Alerts go through infra-TAK's email relay and SMS (Guard Dog's
+and never while the member drains or is in the minority. One member at a time: while another
+member's `/cluster` reports `restarting` or `draining`, a member waits and looks again at the next
+check (logged once). A unit that is stopped (not failed) is a planned stop, and is left alone.
+
+The restart bookkeeping fails safe. The lock is in `/run`, so a hard reset in the middle of a
+restart does not leave it behind, and one older than the longest a restart may run (30 minutes)
+is ignored and logged. The cooldown and the day's window run on seconds since boot (the wall
+clock only across a reboot), so a clock step neither blocks restarts for good nor lets one
+through early; a time "in the future" starts the cooldown or the window again from now. A counter
+that cannot be read (a write that failed on a full disk truncates it) counts as a restart just
+made and as the cap reached, never as none, and a restart that cannot be recorded is not made:
+the guard alerts that it needs a person instead of restarting every check. Alerts go through infra-TAK's email relay and SMS (Guard Dog's
 senders, addressed by the console), and to the journal.
 
 **`/health`** answers 503 when `takserver-messaging` is not active, 8089 or 8443 is not listening,
 the messaging or API JVM is missing, a drain has begun, or the watch reports one of the failures
 above or a restart under way. A missing or stale watch state never fails it: a watch that stopped
 must not take every member out at once. **`/cluster`** publishes the watch's state without
-secrets; the members read each other's (grid size, user-file digest, canary name), and
-`verify.cluster.yml` and the monitoring checks read it too.
+secrets, with its `age` by this host's clock; the members read each other's (grid size,
+user-file digest, canary name, what fails, a restart or a drain), and `verify.cluster.yml` and the
+monitoring checks read it too. A state older than a minute is not published: the page says
+`"stale": true` and only whether a restart is under way or a drain has begun, and the other
+members use nothing else from it.
 
 `tak_cluster_guard: false` stops the watch and the canary. The start and `/health` stay, because
 the cluster needs them.
