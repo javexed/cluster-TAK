@@ -27,10 +27,10 @@ otel_role: >-
      else 'observability' if inventory_hostname in groups['observability'] | default([]) else 'other' }}
 
 # Each role's own services: their whole journal is sent; every other unit's only from
-# warning up. Left out for their volume: Guard Dog's checks (a timer every 20 seconds) and
+# warning up. Left out for their volume: the cluster guard's watch (a timer every 20 seconds) and
 # HAProxy (a line per connection).
 otel_units:
-  tak: [takserver-config, takserver-messaging, takserver-api, takserver-retention, tak-cluster-start]
+  tak: [takserver-config, takserver-messaging, takserver-api, takserver-retention, tak-cluster-guard-start]
   database: [patroni, etcd, vip-manager]
   loadbalancer: [keepalived]
   witness: [etcd]

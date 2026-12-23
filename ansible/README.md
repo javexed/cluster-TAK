@@ -54,6 +54,7 @@ ansible/
     takserver/                console API: provision, test, deploy, verify schema
     certstore/                Azure only: shared Azure Files certificate store
     guarddog/                 deploy, and disable the monitors that do not apply here
+    tak_cluster_guard/        cluster only, TAK members: ordered start, cluster watch, delivery canary, /health (docs/cluster-guard.md)
     appinsights/              optional: Application Insights Java agent
     cluster_ops/              cluster only: runner unit + operations list, management VM
     monitoring/               cluster only, the management VM: checkd and nuthatch, the agents' listener
@@ -82,7 +83,7 @@ ansible-playbook verify.yml --ask-vault-pass
 
 ### Does CoT get through (a cluster)
 
-A member can be up, listening on 8089, in the grid and healthy to Guard Dog and the load
+A member can be up, listening on 8089, in the grid and healthy to its health checks and the load
 balancers, and deliver nothing, not even between two of its own clients. So the last play of
 `verify.cluster.yml` sends CoT. From the management VM it connects one client straight to each
 member's 8089 and two through the cluster address, each sending a position report a second for
@@ -233,10 +234,10 @@ certificates do not expire, and the CA key is deleted once they are made.
 | each VM, its agent | Disk /, Memory, Load | as checkd's defaults |
 | each VM, hourly | Security updates | an update from `-security` is waiting (WARNING) |
 | each VM, hourly | Reboot waiting | `/run/reboot-required` is there (WARNING) |
-| TAK host, its agent | Guard Dog health | `/health` is not 200 |
-| cluster member, its agent | Cluster quorum, NATS link, Ignite grid, users agree, subscriptions | that field of Guard Dog's `/cluster` is not `true` |
+| TAK host, its agent | Cluster guard health (a cluster member, port 8098) or Guard Dog health | `/health` is not 200 |
+| cluster member, its agent | Cluster quorum, NATS link, Ignite grid, users agree, subscriptions | that field of the cluster guard's `/cluster` is not `true` |
 | cluster member, its agent | Cluster every NATS server | it does not reach every member's NATS server |
-| cluster member, its agent | Guard Dog cluster watch | `takclusterguard.timer` is not active |
+| cluster member, its agent | Cluster guard watch | `tak-cluster-guard-watch.timer` is not active |
 | load balancer (`tak_lb`), its agent | haproxy, keepalived | the unit is not active |
 | witness, from outside | `tak-address` (`tak_lb_vip`): CoT, API, enrolment ports | not answering |
 
@@ -255,8 +256,8 @@ read-only token. A rerun redraws it when the inventory changes; a drawing put in
 hand (another file, in draw.io) stays. Needs a Nuthatch with diagram panels (0.4.0 or later);
 `nuthatch_diagram: false` leaves it out.
 
-The cluster checks need `cluster_mode: true` and infra-TAK's Guard Dog cluster watch on the
-members. Every host is pinged from the witness: the role puts checkd's group inside
+The cluster checks need `cluster_mode: true` and the TAK cluster guard on the members
+(`roles/tak_cluster_guard`, docs/cluster-guard.md). Every host is pinged from the witness: the role puts checkd's group inside
 `net.ipv4.ping_group_range` (some images allow no group, and every host then shows DOWN).
 
 Automatic OS upgrades are off (`roles/os_updates`), so these two warnings are how a patch

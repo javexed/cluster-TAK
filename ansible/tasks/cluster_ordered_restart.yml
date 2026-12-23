@@ -2,16 +2,16 @@
 # Restart TAK on every cluster member in TAK's order. Included by a play on tak_hosts after
 # tasks/cluster_member_check.yml, with the play's hosts all running at once (no serial).
 #
-#   1. hold Guard Dog's alerts; stop every member's components (Guard Dog's gd_cluster_stop:
-#      only TAK's own JVMs, never the member's Ignite server). Guard Dog leaves a stopped
+#   1. hold Guard Dog's alerts; stop every member's components (the cluster guard's stop:
+#      only TAK's own JVMs, never the member's Ignite server). The guard leaves a stopped
 #      member alone.
 #   2. cluster_user_store == 'file' (the default): every secondary gets the primary's user
 #      file. Each messaging process reads its own UserAuthenticationFile.xml at start, and the
 #      copies drift.
-#   3. the primary: tak-cluster-start.service (Guard Dog: config first, then the rest), and
+#   3. the primary: tak-cluster-guard-start.service (config first, then the rest), and
 #      wait for its API port, 8443.
 #   4. the secondaries, together: the same unit (each also waits for the primary's 8443).
-#   5. wait until Guard Dog's /health on every member says healthy.
+#   5. wait until the cluster guard's /health on every member says healthy.
 # The units are started without blocking on them, and the waits are on what TAK serves: a
 # D-Bus call held open for minutes breaks when anything re-executes systemd meanwhile (seen:
 # unattended-upgrades), although the start itself carries on.

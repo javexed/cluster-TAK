@@ -1,11 +1,11 @@
 ---
-# Guard Dog's delivery canary on each member (guarddog_canary; on by default): a client
+# The cluster guard's delivery canary on each member (guarddog_canary; on by default): a client
 # certificate of the member's own, issued from the cluster's CA in a TAK group no real user is
-# in, and put in /etc/takguard/canary on that member. Guard Dog (infra-TAK with the cluster
-# delivery check) finds it there, starts takclustercanary.service, and sends CoT from one
-# connection to another through the member's own 8089 every 20 s: a member that is up and
-# listening and delivers nothing then answers 503 at /health, and is restarted in order after
-# 3 minutes. Without the files the check is off; Guard Dog only reads them.
+# in, and put in tak_cluster_guard_canary_dir (/etc/tak-cluster-guard/canary) on that member. The
+# guard (roles/tak_cluster_guard) finds it there, starts tak-cluster-guard-canary.service, and
+# sends CoT from one connection to another through the member's own 8089 every 20 s: a member
+# that is up and listening and delivers nothing then answers 503 at /health, and is restarted in
+# order after 3 minutes. Without the files the check is off; the guard only reads them.
 # site.yml runs this; on a cluster built before it, run it once:
 #
 #   ansible-playbook -i inventory/hosts.cluster.yml cluster-guarddog-canary.yml
@@ -134,13 +134,13 @@
   become: true
   vars:
     canary_on: "{{ cluster_mode | default(false) | bool and guarddog_canary | default(true) | bool }}"
-    canary_dir: /etc/takguard/canary
+    canary_dir: "{{ tak_cluster_guard_canary_dir | default('/etc/tak-cluster-guard/canary') }}"
   tasks:
     - name: Not a cluster
       ansible.builtin.meta: end_play
       when: not cluster_mode | default(false) | bool
 
-    - name: Off - the files go, and Guard Dog stops the canary at its next check
+    - name: Off - the files go, and the guard stops the canary at its next check
       ansible.builtin.file:
         path: "{{ canary_dir }}"
         state: absent
@@ -178,9 +178,9 @@
           get no group and miss every check. Check the member, then run this again.
         quiet: true
 
-    - name: /etc/takguard (root's, as Guard Dog's ownership check expects)
+    - name: The guard's folder
       ansible.builtin.file:
-        path: /etc/takguard
+        path: "{{ canary_dir | dirname }}"
         state: directory
         owner: root
         group: root

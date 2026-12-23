@@ -354,11 +354,25 @@ preflight_check_egress: true
 
 # --- Guard Dog -------------------------------------------------------------
 guarddog_alert_email: ""
-# A cluster's delivery canary (cluster-guarddog-canary.yml): each member gets a client
-# certificate, takguard-canary-<host> in the TAK group below, in /etc/takguard/canary, and
-# Guard Dog sends CoT through the member's own 8089 with it every 20 s (needs infra-TAK with
-# the cluster delivery check; an older Guard Dog ignores the files). Keep the group one that no
-# real user is in: a user in it would see the canary's messages. false: the files go again.
+
+# --- the TAK cluster guard (cluster_mode; roles/tak_cluster_guard) ----------
+# On every member: its components started in TAK's order, and /health on its own port, which
+# the load balancers go by (infra-TAK's Guard Dog stands its TAK checks down on a member: the
+# console marker, /etc/infratak/tak-managed-externally). tak_cluster_guard: the watch (quorum,
+# NATS link, Ignite grid, users, subscriptions, the member's processes, 8089, heap) and the
+# delivery canary, which restart the member when it needs it; false: off (the start and
+# /health stay). See docs/cluster-guard.md.
+tak_cluster_guard: true
+tak_cluster_guard_port: 8098
+tak_cluster_guard_dir: /opt/tak-cluster-guard
+tak_cluster_guard_etc: /etc/tak-cluster-guard
+tak_cluster_guard_canary_dir: /etc/tak-cluster-guard/canary
+# The guard's /health on a member, for the playbooks' own checks.
+tak_cluster_health_url: "http://127.0.0.1:{{ tak_cluster_guard_port | default(8098) }}/health"
+# The delivery canary's certificate (cluster-guarddog-canary.yml): each member gets a client
+# certificate, takguard-canary-<host> in the TAK group below, in tak_cluster_guard_canary_dir,
+# and the guard sends CoT through the member's own 8089 with it every 20 s. Keep the group one
+# that no real user is in: a user in it would see the canary's messages. false: the files go.
 guarddog_canary: true
 guarddog_canary_group: takguard-canary
 

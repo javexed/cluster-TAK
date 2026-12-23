@@ -89,7 +89,7 @@ it to draw the page; only root can change it). Example:
 - `needrestart` is told never to restart the unit: on the lab an unattended zlib update
   restarted a running operation half way through an ordered restart.
 - The operations start member units without blocking on them and wait on what TAK serves
-  (the primary's 8443, then Guard Dog's `/health` on every member): an unattended upgrade that
+  (the primary's 8443, then the cluster guard's `/health` on every member): an unattended upgrade that
   re-executes systemd breaks a D-Bus call held open for minutes, though the start carries on.
 
 Why a unit and not a new broker op: the broker already allows `systemctl start` and `journalctl`,
@@ -107,8 +107,8 @@ management VM. The audit trail is the broker's existing log plus the unit's jour
 - If the file is absent: the routes return 404 and the page is not in the menu. Nothing else
   changes. Tests assert that.
 - The member 409 message from PR #7 gains one sentence: "use Cluster operations on the
-  management VM" (only when the deployment says where that is, e.g. a `management_url` in
-  `/etc/takguard/cluster.json`).
+  management VM" (only when the deployment says where that is: `infratak_managed_marker_text`,
+  the first line of the console's managed-externally marker).
 
 ## Operations (playbooks in this repo, `cluster_mode` only)
 
@@ -150,7 +150,7 @@ offers [three others](#users-of-authentiks) instead.
   restarts. A partial `usermod` keeps what it is not given (a groups change keeps the password and
   role, a new password the groups and role).
 - **Every member healthy first, every file equal after.** A member that is not running misses the
-  change. So every member's Guard Dog `/health` must be 200 before, and every member's file must
+  change. So every member's cluster guard `/health` must be 200 before, and every member's file must
   equal the primary's after (within a minute). Otherwise the run fails, and an Ordered restart
   copies the primary's file to the others.
 - **Passwords are never typed in.** A request's values are stored and listed with the runs, so a
@@ -261,7 +261,7 @@ in the database, or a CA that did not sign the members' certificates, is a broke
 5. Restarts every Ignite server together. A grid that outlived the old database would serve its
    cached rows, and a rolling restart hands them back to each server that rejoins.
 6. Starts TAK in order (the second half of the ordered restart): the secondaries take the
-   primary's restored user file, and every member's Guard Dog `/health` must say healthy.
+   primary's restored user file, and every member's cluster guard `/health` must say healthy.
 
 Lab (four members, Patroni with four database VMs, 103 MB database): backup in about a minute
 while TAK serves; restore 4.5 to 5 minutes from the console to every member healthy. A user and a
@@ -278,7 +278,8 @@ and `roles/tak_lb`, run by `site.yml` (stage 6). Steps: `iac/proxmox/README.md`,
 cluster, and adding or removing a member".
 
 **Adding** is `site.yml` with the new VM in the inventory. A member counts as joined when
-`tak-cluster-start` is enabled and `/etc/takguard/cluster.json` exists; members that have
+`tak-cluster-guard-start` is enabled and `/etc/tak-cluster-guard/cluster.json` exists (on a
+cluster built before the guard, Guard Dog's `tak-cluster-start` and `/etc/takguard/cluster.json`); members that have
 joined skip infra-TAK's install steps. In order:
 
 1. The load balancers first, before infra-TAK installs TAK: the database is reached through
@@ -289,14 +290,14 @@ joined skip infra-TAK's install steps. In order:
    (no restart), reload NATS's routes (HUP), and write the larger `cluster.json`; the new one
    gets the cluster's CA, a server certificate, NATS and an Ignite server. A running Ignite
    server is never restarted.
-4. The running members must be healthy (Guard Dog `/health`); the new member's standalone TAK
+4. The running members must be healthy (the cluster guard's `/health`); the new member's standalone TAK
    stops and it starts as a member.
 5. The load balancers enable it. Then `cluster-ops.yml` (imported) refreshes the runner's
    inventory on the management VM.
 
 **Removing** is `cluster-member-remove.yml -e member=<name>`: refused for the primary, for the
 last secondary and when another member is unhealthy. The load balancers drop it first; it
-drains with Guard Dog's stop; its member start, Ignite server and NATS server are stopped and
+drains with the cluster guard's stop; its member start, watch, canary, Ignite server and NATS server are stopped and
 disabled; the others drop it from their overlay, NATS routes, `cluster.json` and firewall; if it
 ran the second config service, the next secondary takes that over (restarted alone); and every
 remaining member's Guard Dog must see the smaller cluster, healthy. While its Ignite server is
@@ -495,7 +496,7 @@ infra-TAK shows a plan run's output before it offers apply. The runner reaches e
 
 - **plan:** per VM, the upgrades waiting, which are security updates, and whether a reboot is
   expected (a kernel is among them).
-- **apply:** only when the cluster is whole: every TAK host's Guard Dog `/health` is 200, Patroni
+- **apply:** only when the cluster is whole: every TAK host's cluster guard `/health` is 200, Patroni
   has a leader and a synchronous standby, etcd has every member, both load balancers are up. The
   same checks run again after each VM. The first failure stops the run and leaves the VMs not
   yet patched alone.
@@ -510,15 +511,15 @@ One VM at a time, in this order. Each VM's step ends only when that VM serves ag
 | 2 | database leader | Patroni switchover to a patched synchronous standby first, then as 1 | writes pause for seconds; TAK reconnects through the database address |
 | 3 | backup load balancer | as 1 | nothing |
 | 4 | active load balancer | as 1; HAProxy, keepalived or the VM restarted only when needed | when restarted, the address moves (lab: about 4 s, a few CoT messages); clients reconnect |
-| 5 | TAK members, the primary last | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
+| 5 | TAK members, the primary last | Guard Dog's alerts held; the member's components stopped (the load balancers take it out within about 4 s); apt; reboot or restart; started with `tak-cluster-guard-start`; wait for `/health` 200 and the member back in the grid | that member's clients reconnect to another member (lab: about 1 s) |
 | 6 | witness, observability VM | as 1 (the witness: etcd healthy again) | nothing |
 | 7 | management VM | apt and restarts; a reboot, when needed, is the run's last act, after its result is written | nothing |
 
 **Two config services.** TAK's config service is the one component the other members cannot
 do without: with it on the primary only, the other members stop taking new subscriptions while
 the primary is down (lab test N10, 2026-12-01). A cluster therefore runs config on the primary
-and on one secondary (that secondary's `/etc/takguard/cluster.json` lists `config`; Guard Dog
-starts it first there, and does not wait for the primary). Then any one member, the primary
+and on one secondary (that secondary's `/etc/tak-cluster-guard/cluster.json` lists `config`; the
+cluster guard starts it first there, and does not wait for the primary). Then any one member, the primary
 included, can be patched and rebooted while the others serve. Measured on the lab (2026-12-06,
 four TAK hosts, `config-failover-test.sh` and `config-failover-repeat.sh` in the lab tools):
 
@@ -532,7 +533,8 @@ New connections made while a member was down received messages every time, and n
 messaging restarted. The 8 failed API calls were sent to the rebooted member by the load
 balancer: 1 as it went down, and 7 in the 30 s after it came back, when Guard Dog's `/health`
 already said 200 (messaging serves 8089) but the API did not yet listen on 8443. Guard Dog's
-`/health` on a member now requires 8443 as well (infra-TAK's Guard Dog cluster support).
+`/health` on a member now requires 8443 as well (then infra-TAK's Guard Dog cluster support; now
+the cluster guard, docs/cluster-guard.md, which carries these fixes over).
 
 **A member cut off the network** (the primary, three minutes, `net-cut-test.sh`). While cut
 off, the rest served without loss. After the network healed, Guard Dog's grid rejoin restarted
@@ -615,8 +617,10 @@ asked, and get none of this):
 - **Access:** the console's user (`takwerx`) joins the runner's group (`takops`), which may write
   `requests/` and read the list and `out/`; the SSH key, the vault password and the runner's own
   state stay `takops`'s alone.
-- **The members know where it is:** `cluster-ops.yml` writes `management_url` into each member's
-  `/etc/takguard/cluster.json`, which Guard Dog names in what a member refuses.
+- **The members know where it is:** a member's console names its manager from the first line of
+  the managed-externally marker (`infratak_managed_marker_text`). On a cluster built before the
+  cluster guard, `cluster-ops.yml` wrote `management_url` into Guard Dog's copy of cluster.json
+  instead; that copy goes when the guard takes over.
 
 ### Monitoring: Nuthatch and Grafana, each a menu entry
 

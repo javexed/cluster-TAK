@@ -1,0 +1,55 @@
+---
+# This member's cluster.json: its role, the components it runs (in TAK's order), its Ignite
+# unit and every member's NATS server. The guard's scripts read it at each run, so nothing
+# restarts when it changes. Included by roles/tak_cluster (which has the cluster's facts).
+- name: The guard's folder
+  ansible.builtin.file:
+    path: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: This member's part
+  ansible.builtin.copy:
+    dest: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/cluster.json"
+    owner: root
+    group: root
+    mode: '0644'
+    content: "{{ tak_cluster_member | to_nice_json }}\n"
+  vars:
+    is_primary: "{{ inventory_hostname in groups['tak_primary'] }}"
+    # The first secondary that stays: while a member leaves (tak_cluster_leaving), the next one
+    # takes config over from it.
+    runs_config: >-
+      {{ is_primary or (tak_second_config | default(true) | bool
+         and inventory_hostname in (groups['tak_secondary'] | reject('in', tak_cluster_leaving | default([])) | list)[:1]) }}
+    tak_cluster_member: >-
+      {{ ({'role': 'primary', 'components': ['config', 'messaging', 'api', 'retention']
+                                    + (['plugins'] if tak_cluster_plugins | default(false) | bool else [])}
+          if is_primary else
+          {'role': 'secondary', 'components': (['config'] if runs_config | bool else []) + ['messaging', 'api'],
+           'primary': hostvars[groups['tak_primary'][0]].ansible_host})
+         | combine({'ignite_unit': tak_ignite_name | default('tak-ignite'),
+                    'drain_seconds': tak_cluster_guard_drain_seconds | default(10) | int,
+                    'nats': tak_cluster_members | map('extract', hostvars, 'tak_overlay_ip') | map('regex_replace', '$', ':4222') | list}) }}
+
+# Guard Dog in an infra-TAK with the cluster features (the old way) reads its own copy.
+- name: Guard Dog's folder, while it still has the cluster features
+  ansible.builtin.file:
+    path: /etc/takguard
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+  when: tak_cluster_guard_fork | default(false) | bool
+
+- name: The old copy, while infra-TAK's Guard Dog still has the cluster features
+  ansible.builtin.copy:
+    dest: /etc/takguard/cluster.json
+    remote_src: true
+    src: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/cluster.json"
+    owner: root
+    group: root
+    mode: '0600'
+  when: tak_cluster_guard_fork | default(false) | bool

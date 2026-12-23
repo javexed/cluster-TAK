@@ -19,8 +19,8 @@
 - name: TAK's cluster settings
   ansible.builtin.include_tasks: convert.yml
 
-- name: Guard Dog's cluster.json
-  ansible.builtin.include_tasks: guarddog.yml
+- name: The cluster guard's cluster.json
+  ansible.builtin.include_tasks: cluster_json.yml
 
 - name: TAK Server plugins
   ansible.builtin.include_tasks: plugins.yml

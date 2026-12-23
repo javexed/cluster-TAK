@@ -158,16 +158,19 @@
     - role: postgres
       when: local_database | bool
 
-# cluster_mode: which members already run as cluster members (Guard Dog's member start is
-# enabled and cluster.json written). The console steps below (infra-TAK, TAK, Guard Dog) run
+# cluster_mode: which members already run as cluster members (the cluster guard's start is
+# enabled and cluster.json written; or, on a cluster built before the guard, Guard Dog's). The console steps below (infra-TAK, TAK, Guard Dog) run
 # only on the others; a member in the cluster is changed by cluster operations.
 - name: Members already in the cluster
   hosts: tak_hosts
   tags: [always]
   gather_facts: false
   tasks:
-    - name: Guard Dog's member start enabled, and cluster.json written
-      ansible.builtin.shell: systemctl is-enabled --quiet tak-cluster-start && test -f /etc/takguard/cluster.json
+    - name: The member start enabled, and cluster.json written
+      ansible.builtin.shell: >-
+        { systemctl is-enabled --quiet tak-cluster-guard-start
+          && test -f {{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/cluster.json; } ||
+        { systemctl is-enabled --quiet tak-cluster-start && test -f /etc/takguard/cluster.json; }
       register: cluster_member_state
       changed_when: false
       failed_when: false
@@ -177,6 +180,23 @@
     - name: Joined, or joining
       ansible.builtin.set_fact:
         tak_cluster_joined: "{{ cluster_mode | bool and cluster_member_state.rc | default(1) == 0 }}"
+
+    # Where the load balancers ask for this member's health: the cluster guard's /health, or, on a
+    # member of a cluster built before the guard that does not have it yet, Guard Dog's 8080. The
+    # guard is installed later in this run; the load balancers follow on the next.
+    - name: The cluster guard's health endpoint, if the member has it
+      ansible.builtin.command: systemctl is-active --quiet tak-cluster-guard-health.service
+      register: guard_health_state
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: tak_cluster_joined | bool
+
+    - name: Where the load balancers check it
+      ansible.builtin.set_fact:
+        tak_cluster_lb_health_port: >-
+          {{ 8080 if tak_cluster_joined | bool and guard_health_state.rc | default(1) != 0
+             else tak_cluster_guard_port | default(8098) }}
 
     - name: Grouped for the join (stage 6)
       ansible.builtin.group_by:
@@ -240,7 +260,7 @@
         - not tak_cluster_joined | bool
 
 # Stage 6, cluster_mode: the members become one cluster (roles/tak_cluster): the overlay, one
-# CA, NATS, the Ignite servers, TAK's cluster settings and Guard Dog's cluster.json. On a
+# CA, NATS, the Ignite servers, TAK's cluster settings and the cluster guard's cluster.json. On a
 # running cluster it changes nothing a member is using: a new member's peers join the overlay
 # and NATS in place, and a running Ignite server is never restarted.
 - name: The TAK cluster
@@ -248,6 +268,16 @@
   tags: [cluster]
   roles:
     - role: tak_cluster
+      when: cluster_mode | bool
+
+# The TAK cluster guard on every member (roles/tak_cluster_guard): the member's ordered start (and
+# takserver.service skipped), its watch, its delivery canary and /health for the load balancers.
+# Before Guard Dog: takserver.service must already skip itself when Guard Dog's units first start.
+- name: The TAK cluster guard
+  hosts: tak_hosts
+  tags: [cluster, guard]
+  roles:
+    - role: tak_cluster_guard
       when: cluster_mode | bool
 
 - name: Application Insights
@@ -259,7 +289,6 @@
     - role: appinsights
       when: enable_appinsights | default(false) | bool
 
-# On a new cluster member this also writes Guard Dog's cluster units (its member start).
 - name: Deploy Guard Dog
   hosts: tak_hosts
   tags: [guarddog]
@@ -282,9 +311,9 @@
         quiet: true
       run_once: true
 
-    - name: The running members are healthy (Guard Dog)
+    - name: The running members are healthy (the cluster guard)
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
       delegate_to: "{{ item }}"
       loop: "{{ groups['tak_joined'] | default([]) | intersect(groups['tak_hosts']) }}"
       run_once: true
@@ -292,7 +321,7 @@
     - name: The new member's standalone TAK stops
       ansible.builtin.include_tasks: tasks/stop_tak_member.yml
 
-    - name: It is a member Guard Dog recognises
+    - name: It is a member the cluster guard recognises
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
 
     - name: It starts as one (a first build - every member, in order)
@@ -320,11 +349,11 @@
   ansible.builtin.import_playbook: cluster-delivery-check.yml
   tags: [cluster]
 
-# Guard Dog's delivery canary (guarddog_canary; on by default): a certificate of its own on each
-# member, which Guard Dog's cluster delivery check connects with. Off: the files go again.
-- name: Guard Dog's delivery canary
+# The cluster guard's delivery canary (guarddog_canary; on by default): a certificate of its own on
+# each member, which the guard's canary connects with. Off: the files go again.
+- name: The cluster guard's delivery canary
   ansible.builtin.import_playbook: cluster-guarddog-canary.yml
-  tags: [cluster, guarddog]
+  tags: [cluster, guard]
 
 # The OpenTelemetry Java agent in TAK's JVMs (otel_java_agent; off by default): on, or off again.
 # A change restarts a member while the others serve, so one member at a time, once the cluster
