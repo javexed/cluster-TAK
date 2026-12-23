@@ -167,9 +167,11 @@
   gather_facts: false
   tasks:
     - name: The member start enabled, and cluster.json written
+      # One line per alternative, none indented further: a folded scalar keeps the line break
+      # before a more-indented line, and a shell line starting with && is a syntax error (rc 2,
+      # read as "not joined").
       ansible.builtin.shell: >-
-        { systemctl is-enabled --quiet tak-cluster-guard-start
-          && test -f {{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/cluster.json; } ||
+        { systemctl is-enabled --quiet tak-cluster-guard-start && test -f {{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/cluster.json; } ||
         { systemctl is-enabled --quiet tak-cluster-start && test -f /etc/takguard/cluster.json; }
       register: cluster_member_state
       changed_when: false
