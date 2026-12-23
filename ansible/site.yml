@@ -315,6 +315,11 @@
   ansible.builtin.import_playbook: cluster-ops.yml
   tags: [cluster]
 
+# The certificate verify.cluster.yml's delivery check connects with (verify_delivery).
+- name: The delivery check
+  ansible.builtin.import_playbook: cluster-delivery-check.yml
+  tags: [cluster]
+
 # Guard Dog's delivery canary (guarddog_canary; on by default): a certificate of its own on each
 # member, which Guard Dog's cluster delivery check connects with. Off: the files go again.
 - name: Guard Dog's delivery canary

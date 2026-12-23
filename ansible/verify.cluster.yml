@@ -440,3 +440,81 @@
               answered {{ cops_anon.stdout }} without a sign-in (302 or 401 expected): run cluster-ops.yml.
             quiet: true
           when: cops_caddy_active.stdout == 'active'
+
+# A member can be up, listening, in the grid and green on every check above, and deliver no CoT
+# at all, not even between two clients on itself (lab: a member whose Ignite had split off). So
+# position reports go in through every member and through the cluster address, and every client
+# must receive every other's (roles/delivery_check, files/tak-delivery-check.py; about 30 s).
+# From the management VM, with the certificate cluster-delivery-check.yml issues; without it,
+# skipped with what to run.
+- name: CoT is delivered, through every member and the cluster address
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Unless verify_delivery is off
+      ansible.builtin.meta: end_play
+      when: not verify_delivery | default(true) | bool
+
+    - name: The check and its certificate
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')) }}"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/client.pem"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/client.key"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/ca.pem"
+      register: dc_files
+
+    - name: Not set up here - skipped
+      ansible.builtin.debug:
+        msg: >-
+          SKIPPED: no delivery check on {{ inventory_hostname }} (missing
+          {{ dc_files.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}).
+          A cluster built before it: run ansible-playbook cluster-delivery-check.yml once (site.yml
+          runs it), or set verify_delivery: false.
+      when: dc_missing | bool
+      vars:
+        dc_missing: "{{ dc_files.results | rejectattr('stat.exists') | list | length > 0 }}"
+
+    - name: Skipped
+      ansible.builtin.meta: end_play
+      when: dc_files.results | rejectattr('stat.exists') | list | length > 0
+
+    # One client straight to each member's 8089, two through the cluster address (the load
+    # balancers place them). Names: the inventory's, as the report prints them.
+    - name: The clients
+      ansible.builtin.set_fact:
+        dc_clients: >-
+          {{ dc_members | map('regex_replace', '[^A-Za-z0-9._-]', '-') | map('regex_replace', '^(.{32}).*$', '\1')
+             | zip(dc_members | map('extract', hostvars, 'ansible_host'))
+             | map('join', '@') | list
+             + (['vip-1@' ~ dc_vip, 'vip-2@' ~ dc_vip] if dc_vip else []) }}
+      vars:
+        dc_members: "{{ groups['tak_hosts'] | reject('in', groups['tak_joining'] | default([])) | list }}"
+        dc_vip: "{{ (hostvars[groups['tak_lb'][0]].tak_lb_vip | default('')) if groups['tak_lb'] | default([]) else '' }}"
+
+    - name: Send and receive
+      ansible.builtin.command:
+        argv: >-
+          {{ ['timeout', ((delivery_check_seconds | default(20)) | int + 90) | string, (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')),
+              '--cert', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/client.pem', '--key', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/client.key',
+              '--ca', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/ca.pem', '--duration', (delivery_check_seconds | default(20)) | string, '--quiet']
+             + (['--client'] | product(dc_clients) | flatten) }}
+      register: delivery
+      changed_when: false
+      failed_when: false
+
+    - name: The report
+      ansible.builtin.debug:
+        var: delivery.stdout_lines
+
+    - name: Every client received every other's
+      ansible.builtin.assert:
+        that: delivery.rc == 0
+        fail_msg: >-
+          CoT is not delivered (exit {{ delivery.rc }}{{ ', timed out' if delivery.rc == 124 else '' }}):
+          {{ (delivery.stdout_lines | select('match', '^(FAIL|  \S+ -> )') | list + delivery.stderr_lines) | join(' | ') }}.
+          {{ 'A member whose own clients lose messages is not delivering (the ordered restart
+          brings it back); losses only between members point at the grid.' if delivery.rc == 1 else '' }}
+        quiet: true

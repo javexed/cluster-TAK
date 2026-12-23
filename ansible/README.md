@@ -17,7 +17,9 @@ ansible/
   site.yml                    build
   verify.yml                  health and drift check for a single server build, safe any time
   verify.cluster.yml          the same for a cluster build: runs verify.yml, then the members,
-                              the grid and the load balancers
+                              the grid, the load balancers, and CoT delivery through each member
+  cluster-delivery-check.yml  the delivery check's certificate and script on the management VM
+                              (site.yml runs it)
   cluster-restart.yml         cluster operation: ordered restart of every member
   cluster-restart-ignite.yml  cluster operation: the same with a fresh Ignite grid
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
@@ -77,6 +79,33 @@ ansible-playbook site.yml --ask-vault-pass --tags preflight   # checks only
 ansible-playbook site.yml --ask-vault-pass
 ansible-playbook verify.yml --ask-vault-pass
 ```
+
+### Does CoT get through (a cluster)
+
+A member can be up, listening on 8089, in the grid and healthy to Guard Dog and the load
+balancers, and deliver nothing, not even between two of its own clients. So the last play of
+`verify.cluster.yml` sends CoT. From the management VM it connects one client straight to each
+member's 8089 and two through the cluster address, each sending a position report a second for
+`delivery_check_seconds` (20). Every client must receive every other's. It fails if any pair lost
+a message or a client never connected, and prints the pairs and the sequence numbers missing:
+
+```
+FAIL: 4 of 20 pairs lost messages:
+  tak-1@192.0.2.11 -> tak-3@192.0.2.13: lost 20 of 20 (seq 1-20)
+```
+
+Losses on every pair to and from one member: that member delivers nothing (the ordered restart
+brings it back). Losses only between members, each delivering to its own clients: the grid.
+
+The clients connect with a certificate of their own, `tak-delivery-check`, issued from the
+cluster's CA by `cluster-delivery-check.yml` (site.yml runs it) and kept on the management VM in
+`/etc/tak-delivery-check` (root's, the key 0600). It is in a TAK group of its own, so nobody
+else sees its reports, set in the user file with TAK's `UserManager certmod`; TAK reads a
+certificate's groups from the file with either `cluster_user_store`, so with Authentik there is
+no Authentik user for it. Its reports go stale after a minute, under fixed uids
+(`tak-delivery-check-<client>`). On a cluster built before this, `verify.cluster.yml` skips the
+check and says to run `ansible-playbook cluster-delivery-check.yml` once.
+`verify_delivery: false` turns it off.
 
 ### Your own computer, for a cluster on private names
 
