@@ -294,6 +294,16 @@ Verify your SSH path and 5001 survived it before you log out.
 build its Process monitor's expectation of five Java processes on the host is simply correct —
 that was only a problem in the cluster topology.
 
+**On a cluster, the delivery canary.** `site.yml` gives each member a client certificate of its
+own (`cluster-guarddog-canary.yml`; `guarddog_canary`, on by default): `takguard-canary-<host>`,
+in the TAK group `takguard-canary`, written to `/etc/takguard/canary/` (root only). Guard Dog
+from infra-TAK with the cluster delivery check finds it and starts `takclustercanary.service`,
+which sends CoT through the member's own 8089 every 20 s. A member that is up and delivers
+nothing answers 503 at `/health` after two misses and is restarted in order after 3 minutes; the
+other members' canaries missing raise an alert only. Check it at `http://<member>:8080/cluster`:
+`"delivery": "ok"`, a `canary_seq` that climbs, and `delivery_peers_seen` equal to
+`delivery_peers`. No user should be in the `takguard-canary` group.
+
 **Its certificate monitoring does cover the custom certificate** —
 `_caddy_letsencrypt_days_left()` branches on `ssl_mode == 'custom'` and reads the expiry out of
 the uploaded PEM, so the page countdown and Guard Dog's expiry alerting both keep working

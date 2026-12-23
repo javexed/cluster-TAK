@@ -332,6 +332,13 @@ preflight_check_egress: true
 
 # --- Guard Dog -------------------------------------------------------------
 guarddog_alert_email: ""
+# A cluster's delivery canary (cluster-guarddog-canary.yml): each member gets a client
+# certificate, takguard-canary-<host> in the TAK group below, in /etc/takguard/canary, and
+# Guard Dog sends CoT through the member's own 8089 with it every 20 s (needs infra-TAK with
+# the cluster delivery check; an older Guard Dog ignores the files). Keep the group one that no
+# real user is in: a user in it would see the canary's messages. false: the files go again.
+guarddog_canary: true
+guarddog_canary_group: takguard-canary
 
 # --- Authentik on the shared Flexible Server --------------------------------
 # One server, two databases. Ansible creates the database and the role; Bicep does not.
