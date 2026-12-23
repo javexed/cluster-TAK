@@ -1,0 +1,50 @@
+---
+# One cluster operation on the management VM, as the runner's own page starts one, and its end
+# (docs/cluster-ops-design.md). For the deployment's own runs where no console page starts them
+# (a plain infra-TAK console: roles/cluster_ops_site).
+#   vars: cop_op (an operation id in /etc/infratak/cluster-ops.json), cop_vars (a dict)
+# Sets cop_run (the run id) and cop_result (its RESULT line).
+- name: Nothing else running
+  ansible.builtin.shell: |
+    set -o pipefail
+    systemctl list-units --plain --no-legend --all --state=active,activating,deactivating 'infratak-cluster-op@*.service' | wc -l
+  args:
+    executable: /bin/bash
+  register: cop_busy
+  until: cop_busy.stdout | int == 0
+  retries: 120
+  delay: 15
+  changed_when: false
+
+- name: A run id
+  ansible.builtin.set_fact:
+    cop_run: "{{ lookup('ansible.builtin.password', '/dev/null', length=16, chars=['digits', 'abcdef']) }}"
+
+- name: The request
+  ansible.builtin.copy:
+    content: "{{ {'op': cop_op, 'vars': cop_vars | default({})} | to_json }}"
+    dest: "/var/lib/infratak-ops/requests/{{ cop_run }}.json"
+    owner: root
+    group: "{{ cluster_ops_requester_group | default('takops') }}"
+    mode: '0640'
+
+- name: "Start {{ cop_op }}"
+  ansible.builtin.command: systemctl start --no-block infratak-cluster-op@{{ cop_run }}.service
+  changed_when: true
+
+- name: Until it ends
+  ansible.builtin.shell: |
+    set -o pipefail
+    journalctl -u infratak-cluster-op@{{ cop_run }}.service --no-pager -o cat | grep -E '^RESULT (ok|failed)' | tail -1
+  args:
+    executable: /bin/bash
+  register: cop_end
+  until: cop_end.stdout | length > 0
+  retries: 240
+  delay: 15
+  changed_when: false
+  failed_when: false
+
+- name: Its result
+  ansible.builtin.set_fact:
+    cop_result: "{{ cop_end.stdout | default('') }}"

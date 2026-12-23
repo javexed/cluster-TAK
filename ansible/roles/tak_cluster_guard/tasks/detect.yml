@@ -1,0 +1,15 @@
+---
+# Does this member's infra-TAK still carry Guard Dog's own cluster features (the infra-TAK fork
+# cluster-TAK used before the guard)? Then that Guard Dog starts, watches and restarts the member,
+# and the guard installs itself without starting its own start and watch: two of them would act
+# twice. infratak-upgrade.yml moves the console to a release without them, and the guard takes
+# over on the same run. The console's checkout says which it is, not /opt/tak-guarddog: the
+# old scripts may outlive the old console there.
+- name: Guard Dog's cluster features in this member's infra-TAK
+  ansible.builtin.stat:
+    path: /opt/infratak/scripts/guarddog/tak-cluster-watch.sh
+  register: tcg_fork_stat
+
+- name: Remember it
+  ansible.builtin.set_fact:
+    tak_cluster_guard_fork: "{{ tcg_fork_stat.stat.exists }}"

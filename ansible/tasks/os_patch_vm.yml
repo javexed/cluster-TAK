@@ -4,7 +4,7 @@
 # the step ends only when the VM serves again.
 #   tak: Guard Dog's alerts held, the member drained (/health 503, the load balancers take
 #        it out) and its components stopped first (needs cluster_member, from
-#        tasks/cluster_member_check.yml); started again with tak-cluster-start, done when
+#        tasks/cluster_member_check.yml); started again with the cluster guard's start, done when
 #        its /health is 200 (back in the grid).
 #   db:  a standby by now (the leader was switched over); done when Patroni says streaming.
 #   other: the witness and the observability VM: done when the boot is (the witness's etcd is in the
@@ -27,21 +27,16 @@
   when: os_patch_kind != 'management'
 
 - name: Drain this member (/health 503; the load balancers take it out)
-  ansible.builtin.command: /opt/tak-guarddog/tak-cluster-start.sh drain
+  ansible.builtin.command: "{{ tak_cluster_guard_dir | default('/opt/tak-cluster-guard') }}/start.sh drain"
   changed_when: true
   when: os_patch_kind == 'tak'
 
-# As tasks/cluster_ordered_restart.yml. Stopping tak-cluster-start.service also lets the start
+# As tasks/cluster_ordered_restart.yml. Stopping tak-cluster-guard-start.service also lets the start
 # below run again, which ends the drain.
 - name: Stop this member's TAK components
   ansible.builtin.shell: |
-    source /opt/tak-guarddog/_gd-tak-lib.sh || exit 1
-    systemctl stop tak-cluster-start.service
-    gd_cluster_stop {{ cluster_member.components | join(' ') }}
-    for c in {{ cluster_member.components | join(' ') }}; do
-      p=$(gd_tak_component_pattern "$c")
-      if [ -n "$p" ] && pgrep -u tak -f "$p" >/dev/null; then echo "still running: $c"; exit 1; fi
-    done
+    systemctl stop tak-cluster-guard-start.service
+    {{ tak_cluster_guard_dir | default('/opt/tak-cluster-guard') }}/start.sh stop-components
   args:
     executable: /bin/bash
   changed_when: true
@@ -105,7 +100,7 @@
   rescue:
     - name: Start this member's TAK again after the failure
       ansible.builtin.systemd_service:
-        name: tak-cluster-start.service
+        name: tak-cluster-guard-start.service
         state: started
         no_block: true
       when: os_patch_kind == 'tak'
@@ -124,14 +119,14 @@
 
 - name: Start this member's TAK again (takes it out of the drain)
   ansible.builtin.systemd_service:
-    name: tak-cluster-start.service
+    name: tak-cluster-guard-start.service
     state: started
     no_block: true
   when: os_patch_kind == 'tak'
 
-- name: Wait until Guard Dog reports this member healthy
+- name: Wait until the cluster guard reports this member healthy
   ansible.builtin.uri:
-    url: http://127.0.0.1:8080/health
+    url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
   register: os_patch_back
   until: os_patch_back.status == 200
   retries: "{{ os_patch_tak_back_retries }}"

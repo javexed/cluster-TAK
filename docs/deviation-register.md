@@ -58,6 +58,9 @@ Read-only. It reports and fails; it never repairs. Repair is `site.yml`.
 | **D8** | Guard Dog **not installed** on TAK hosts | Guard Dog on every TAK host | Update Now re-deploys it; an operator clicks Deploy | `/opt/tak-guarddog` absent |
 | **D9** | One owner for VACUUM / retention / repack | one host, one database | Guard Dog deploy or Update Now reinstates per-host timers | at most one host has the timers, and it is the nominated owner |
 | **D10** | infra-TAK pinned to v10.3.5-alpha | update whenever the console offers | Update Now | `git describe --tags` equals the pin |
+| **D10a** [cluster] | infra-TAK pinned to a build with the cluster's additions (`infratak_version`) | Update Now to takwerx's newest release | Update Now is refused on a cluster member and the management VM; upgrade with `ansible/infratak-upgrade.yml` | every console's HEAD is `infratak_version`; `/opt/infratak/cluster_ops.py` present |
+| **D10b** [cluster] | `/etc/infratak/tak-managed-externally` on every member (root, 0644), first line `infratak_managed_marker_text` (`cluster-TAK`): the console there refuses single-host TAK changes and Update Now, its CoreConfig self-repairs stand down, and a notice bar names the deployment. `tasks/infratak_update.yml` lifts it for infra-TAK's own TAK update and puts it back | the console manages its host's TAK Server on its own | deleting the file; `infratak_managed_marker: false` | the file is there with that line (`verify.cluster.yml`), or absent when the toggle is off |
+| **D10c** [cluster] | The TAK cluster guard runs each member (`roles/tak_cluster_guard`, docs/cluster-guard.md): its own start (`takserver.service` skips itself by a drop-in, `tak-cluster-guard.conf`), watch, delivery canary and `/health` on 8098, which the load balancers check. Infra-TAK's Guard Dog stays for the host checks and stands its TAK checks down (D10b's marker). This replaces the infra-TAK fork's Guard Dog cluster features: infra-TAK itself is no longer changed for the cluster | Guard Dog runs `takserver.service` and judges TAK by it | removing the drop-in or the guard's units; a Guard Dog that ignores the marker would start `takserver.service` (skipped) and judge TAK on 8080 (the load balancers do not ask it) | the guard's units active, its `/health` 200 and its watch in the majority with CoT delivered (`verify.cluster.yml`) |
 | **D11** | No public IP; FQDN mode on `tak-dev.example.com` | a public, self-detected `server_ip` | `selfheal_ip.py`, every console start | console settings still hold this host's address and the service FQDN |
 | **D12** [cluster] | VXLAN overlay, MTU 1450, `nolearning`, snooping off | a normal VNet NIC | reboot, cloud-init re-run, package update | link properties on `vxlan-tak` / `br-tak` |
 | **D13** | App Insights reachable **only** via private endpoint | public ingestion endpoint | private DNS zone link removed or VNet unlinked | ingestion hostname resolves to a private address |
@@ -75,6 +78,12 @@ automated at the same time the services host is brought under Ansible.
 | **S2** | Local `postgresql` and pgbouncer containers stopped and removed | the same regeneration brings them back |
 | **S3** | Authentik federated to Entra as an OIDC source | survives only as local config; "Update Config & Reconnect" is the risk |
 | **S4** | Guard Dog **kept** here, with the LE certificate timers disabled | an update re-deploys Guard Dog and re-enables them |
+
+## B2. Management VM [cluster] — checked in `verify.cluster.yml`
+
+| ID | Deviation | What puts it back | Check |
+|---|---|---|---|
+| **M1** [cluster] | The Cluster operations site (`roles/cluster_ops_site`): its own app, user (`takopsweb`) and unit on `127.0.0.1:5081`, behind the console's Caddy at `/cluster/` through the include folders (`/etc/caddy/sites.d/<console name>/50-cluster-ops-site.caddy`), with Authentik's check as the console's, or basic auth. With a plain infra-TAK console also `/etc/caddy/snippets.d/50-cluster-tak-sites.caddy` (the cluster's name for the members' 8446, and the monitoring sites) and the hourly `cluster-web-cert-follow.timer`. | Nothing rewrites the files: the console keeps the include folders across every Caddyfile it writes. But one include that breaks the Caddyfile makes the console's next write leave **every** include out, so the role validates before it reloads and puts the old files back if Caddy refuses them. A console Caddy page that loses the imports drops the site until `cluster-ops.yml` runs again. | `cluster-ops-site` active; the app refuses a request that did not come through Caddy; `https://<console name>/cluster/` answers 302 or 401 without a sign-in |
 
 ---
 
@@ -131,6 +140,7 @@ as a whole. Read these paths before raising the pin:
 | Authentik `.env` / compose generation | Written wholesale, not patched — S1, S2. |
 | `_custom_cert_paths` and the ACME issuer block | Our TLS posture depends on `ssl_mode custom` staying a first-class path. |
 | `_AZURE_EXTENSIONS_RECOMMENDED` | Our `azure.extensions` allow-list must still match what SchemaManager drops — P2. |
+| The Caddyfile generator and its include folders (`sites.d`, `snippets.d`) | The Cluster operations site and, with a plain console, the cluster's own sites are includes; the console leaves every include out when one breaks its Caddyfile — M1. |
 | `_tak_install_method` and `_deploy_takserver_container` | The native-vs-container split is what makes external managed PostgreSQL possible at all — D3. |
 
 **Diffing.** Upstream lives in its own repo now — the `infra-TAK` mirror, with all 289

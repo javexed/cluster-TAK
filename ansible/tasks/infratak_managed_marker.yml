@@ -1,0 +1,31 @@
+---
+# The infra-TAK console's marker on a TAK host: /etc/infratak/tak-managed-externally says that
+# this deployment runs TAK Server here, and its first line names it. While it is there the
+# console refuses what would change this host's TAK Server on its own (CA rotation, upgrade,
+# uninstall, restart, CoreConfig rewrites, Update Now), its CoreConfig self-repairs stand down,
+# and a notice bar names the deployment. infratak_managed_marker: false removes it.
+# roles/tak_cluster writes it on every member; infratak-upgrade.yml writes it again.
+- name: infra-TAK's managed-externally marker
+  when: infratak_managed_marker | default(true) | bool
+  block:
+    - name: Its folder
+      ansible.builtin.file:
+        path: "{{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: The marker
+      ansible.builtin.copy:
+        dest: "{{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }}"
+        content: "{{ infratak_managed_marker_text | default('cluster-TAK') }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+- name: No infra-TAK managed-externally marker
+  ansible.builtin.file:
+    path: "{{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }}"
+    state: absent
+  when: not (infratak_managed_marker | default(true) | bool)

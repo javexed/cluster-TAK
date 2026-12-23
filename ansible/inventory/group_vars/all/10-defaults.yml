@@ -36,6 +36,28 @@ cluster_ops_console: true
 # Who may reach that console (port console_port): CIDRs, e.g. ['192.0.2.0/24']. Empty = from
 # anywhere, as infra-TAK's start.sh opens it. configure.sh asks.
 cluster_ops_console_allow_from: []
+# cluster_mode only: this deployment's own Cluster operations site on that VM
+# (roles/cluster_ops_site, at https://<console name>/cluster/). On, infra-TAK needs no Cluster
+# operations page of its own: a plain infra-TAK release with Guard Dog's cluster support will do.
+cluster_ops_site: true
+# cluster_mode only: verify.cluster.yml sends CoT through every member and the cluster address
+# and fails unless every client receives every other's (a member can be up, healthy and
+# delivering nothing). From the management VM, with a certificate of its own in a TAK group of
+# its own (cluster-delivery-check.yml, run by site.yml). false = no such certificate, no check.
+verify_delivery: true
+delivery_check_name: tak-delivery-check     # the certificate's CN
+delivery_check_group: tak-delivery-check    # its TAK group: nobody else sees its reports
+delivery_check_dir: /etc/tak-delivery-check  # on the management VM, root's only
+delivery_check_bin: /usr/local/sbin/tak-delivery-check
+delivery_check_seconds: 20                  # one report a second from each client
+
+# On each TAK cluster member, /etc/infratak/tak-managed-externally (tasks/infratak_managed_marker.yml):
+# the infra-TAK console there then refuses what would change that host's TAK Server on its own
+# (CA rotation, upgrade, uninstall, restart, CoreConfig rewrites, Update Now) and says that
+# infratak_managed_marker_text manages it. Needs an infra-TAK with the marker (older consoles ignore
+# the file). false removes it.
+infratak_managed_marker: true
+infratak_managed_marker_text: cluster-TAK
 
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
@@ -332,6 +354,27 @@ preflight_check_egress: true
 
 # --- Guard Dog -------------------------------------------------------------
 guarddog_alert_email: ""
+
+# --- the TAK cluster guard (cluster_mode; roles/tak_cluster_guard) ----------
+# On every member: its components started in TAK's order, and /health on its own port, which
+# the load balancers go by (infra-TAK's Guard Dog stands its TAK checks down on a member: the
+# console marker, /etc/infratak/tak-managed-externally). tak_cluster_guard: the watch (quorum,
+# NATS link, Ignite grid, users, subscriptions, the member's processes, 8089, heap) and the
+# delivery canary, which restart the member when it needs it; false: off (the start and
+# /health stay). See docs/cluster-guard.md.
+tak_cluster_guard: true
+tak_cluster_guard_port: 8098
+tak_cluster_guard_dir: /opt/tak-cluster-guard
+tak_cluster_guard_etc: /etc/tak-cluster-guard
+tak_cluster_guard_canary_dir: /etc/tak-cluster-guard/canary
+# The guard's /health on a member, for the playbooks' own checks.
+tak_cluster_health_url: "http://127.0.0.1:{{ tak_cluster_guard_port | default(8098) }}/health"
+# The delivery canary's certificate (cluster-guarddog-canary.yml): each member gets a client
+# certificate, takguard-canary-<host> in the TAK group below, in tak_cluster_guard_canary_dir,
+# and the guard sends CoT through the member's own 8089 with it every 20 s. Keep the group one
+# that no real user is in: a user in it would see the canary's messages. false: the files go.
+guarddog_canary: true
+guarddog_canary_group: takguard-canary
 
 # --- Authentik on the shared Flexible Server --------------------------------
 # One server, two databases. Ansible creates the database and the role; Bicep does not.

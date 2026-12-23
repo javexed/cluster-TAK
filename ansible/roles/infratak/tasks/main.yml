@@ -50,23 +50,32 @@
       infratak_version_str.
   when: infratak_enforce_version | bool
 
-# A cluster needs infra-TAK's cluster support: Guard Dog watching the cluster on every member
-# (without it, the load balancers see no healthy member) and the Cluster operations page on the
-# management VM. configure.sh checks the source when it asks; this checks what was cloned.
+# A cluster needs from infra-TAK: with the cluster guard (tak_cluster_guard), Guard Dog standing
+# down on the managed-externally marker; without it, Guard Dog's own cluster check (without it,
+# the load balancers see no healthy member). And the Cluster operations page on the management VM
+# unless this deployment's own site serves it (cluster_ops_site). configure.sh checks the source
+# when it asks; this checks what was cloned.
 - name: Look for infra-TAK's cluster support
-  ansible.builtin.stat:
-    path: "{{ infratak_install_dir }}/{{ item }}"
-  loop: [scripts/guarddog/tak-cluster-watch.sh, cluster_ops.py]
+  ansible.builtin.command:
+    argv: >-
+      {{ ['grep', '-q', 'gd_tak_managed_externally', infratak_install_dir ~ '/scripts/guarddog/_gd-tak-lib.sh']
+         if item == 'marker' else ['test', '-e', infratak_install_dir ~ '/' ~ item] }}
+  loop: >-
+    {{ (['marker'] if tak_cluster_guard | default(true) | bool
+        else ['scripts/guarddog/tak-cluster-watch.sh'])
+       + ([] if cluster_ops_site | default(true) | bool else ['cluster_ops.py']) }}
   register: cluster_support
+  failed_when: false
+  changed_when: false
   when: cluster_mode | bool
 
 - name: Refuse a cluster on an infra-TAK without cluster support
   ansible.builtin.assert:
-    that: cluster_support.results | map(attribute='stat.exists') | min
+    that: cluster_support.results | rejectattr('rc', 'eq', 0) | list | length == 0
     fail_msg: >-
       cluster_mode is on, but infra-TAK {{ infratak_version }} from {{ infratak_repo }} has no
-      cluster support ({{ cluster_support.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}
-      missing). Set infratak_repo, infratak_version and infratak_version_str in 90-site.yml to
+      cluster support ({{ cluster_support.results | rejectattr('rc', 'eq', 0) | map(attribute='item') | join(', ') }}
+      missing; 'marker' = Guard Dog standing down on the managed-externally marker). Set infratak_repo, infratak_version and infratak_version_str in 90-site.yml to
       a source that has it (configure.sh asks), and remove {{ infratak_install_dir }} on this host.
     quiet: true
   when: cluster_mode | bool

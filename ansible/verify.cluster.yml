@@ -20,8 +20,8 @@
   gather_facts: false
   tasks:
 
-    # cluster.json, Guard Dog in cluster mode, and the same role as the inventory.
-    - name: A member Guard Dog recognises
+    # cluster.json, CoreConfig in cluster mode, and the same role as the inventory.
+    - name: A member the cluster guard recognises
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
 
     - name: The members, the other members' addresses, and the cluster's address
@@ -35,28 +35,66 @@
         overlay_mtu: "{{ tak_overlay_mtu | default(1450) }}"
         cluster_address: "{{ (hostvars[groups['tak_lb'][0]].tak_lb_vip | default('')) if groups['tak_lb'] | default([]) else '' }}"
 
-    # Guard Dog's own verdict, the one the load balancers act on: TAK up, 8089 and 8443
-    # listening, the database reachable, NATS linked, this member in the grid.
-    - name: Guard Dog - read this member's health
+    # The cluster guard's own verdict, the one the load balancers act on: TAK up, 8089 and 8443
+    # listening, not draining, in the majority, NATS linked, this member in the grid, CoT
+    # delivered.
+    - name: Cluster guard - its units
+      ansible.builtin.command: >-
+        systemctl is-active tak-cluster-guard-health.service tak-cluster-guard-start.service
+        {{ 'tak-cluster-guard-watch.timer' if tak_cluster_guard | default(true) | bool else '' }}
+      register: guard_units
+      changed_when: false
+      failed_when: false
+
+    - name: Cluster guard - they run
+      ansible.builtin.assert:
+        that: guard_units.rc == 0
+        fail_msg: >-
+          The cluster guard's units on {{ inventory_hostname }} are not all active
+          ({{ guard_units.stdout_lines }}): health, start{{ ' and watch' if tak_cluster_guard | default(true) | bool else '' }}.
+          Run site.yml --tags guard.
+        quiet: true
+
+    - name: Cluster guard - read this member's health
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
       register: health
       failed_when: false
 
-    - name: Guard Dog - this member is healthy
+    - name: Cluster guard - this member is healthy
       ansible.builtin.assert:
         that: health.json.healthy | default(false)
         fail_msg: >-
-          Guard Dog calls {{ inventory_hostname }} unhealthy, so the load balancers send it
+          The cluster guard calls {{ inventory_hostname }} unhealthy, so the load balancers send it
           nothing. Failing: {{ ((health.json | default({})) | dict2items | rejectattr('value') | map(attribute='key') | join(', '))
-          or (health.msg | default('no answer on 8080')) }}.
+          or (health.msg | default('no answer on ' ~ (tak_cluster_guard_port | default(8098)))) }}.
         quiet: true
+
+    - name: Cluster guard - read what its watch found
+      ansible.builtin.uri:
+        url: "{{ (tak_cluster_health_url | default('http://127.0.0.1:8098/health')) | regex_replace('/health$', '/cluster') }}"
+      register: guard_view
+      failed_when: false
+      when: tak_cluster_guard | default(true) | bool
+
+    - name: Cluster guard - in the majority, with CoT delivered
+      ansible.builtin.assert:
+        that:
+          - guard_view.json.quorum_ok | default(false)
+          - guard_view.json.delivery_ok | default(false)
+          - guard_view.json.delivery | default('') in (['ok'] if guarddog_canary | default(true) | bool else ['ok', 'off'])
+        fail_msg: >-
+          The cluster guard's watch on {{ inventory_hostname }} reports quorum_ok={{ guard_view.json.quorum_ok | default('?') }},
+          delivery={{ guard_view.json.delivery | default('?') }} (members reachable {{ guard_view.json.reachable | default('?') }} of
+          {{ guard_view.json.members | default('?') }}; canary seq {{ guard_view.json.canary_seq | default('?') }}).
+        quiet: true
+      when: tak_cluster_guard | default(true) | bool
 
     - name: TAK - this member's components are running
       ansible.builtin.shell: |
-        source /opt/tak-guarddog/_gd-tak-lib.sh
+        . {{ tak_cluster_guard_dir | default('/opt/tak-cluster-guard') }}/lib.sh
         for c in {{ cluster_member.components | join(' ') }}; do
-          pgrep -f "$(gd_tak_component_pattern "$c")" >/dev/null || echo "$c"
+          pgrep -f "$(tcg_component_pattern "$c")" >/dev/null || echo "$c"
         done
       args:
         executable: /bin/bash
@@ -178,23 +216,45 @@
       vars:
         san: "{{ (certs.stdout_lines[1] | default('')) ~ ',' }}"
 
-    # Guard Dog's cluster checks run on takclusterguard.timer: a timer with nothing left to
+    # The cluster guard's checks run on tak-cluster-guard-watch.timer: a timer with nothing left to
     # fire never checks again, and /health keeps the last answer (lab: a member cut off the
-    # overlay stayed in the load balancers).
-    - name: Guard Dog - when its cluster check runs next
-      ansible.builtin.command: systemctl show takclusterguard.timer -p ActiveState -p NextElapseUSecMonotonic
+    # overlay stayed in the load balancers). While a check is running, the timer shows no next
+    # run until the service exits (about a second), so a read can land in that gap: read again
+    # for up to a minute before calling the timer dead.
+    - name: Cluster guard - when its watch runs next
+      ansible.builtin.command: >-
+        systemctl show tak-cluster-guard-watch.timer -p ActiveState -p NextElapseUSecMonotonic
       register: cluster_timer
       changed_when: false
+      retries: 12
+      delay: 5
+      until: >-
+        'ActiveState=active' in cluster_timer.stdout_lines
+        and 'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines
+      failed_when: false
+      when: tak_cluster_guard | default(true) | bool
 
-    - name: Guard Dog - its cluster check is due
+    - name: Cluster guard - what its watch service is doing
+      ansible.builtin.command: systemctl show tak-cluster-guard-watch.service -p ActiveState -p ExecMainStartTimestamp
+      register: cluster_guard_service
+      changed_when: false
+      when:
+        - tak_cluster_guard | default(true) | bool
+        - >-
+          'ActiveState=active' not in cluster_timer.stdout_lines
+          or 'NextElapseUSecMonotonic=infinity' in cluster_timer.stdout_lines
+
+    - name: Cluster guard - its watch is due
       ansible.builtin.assert:
         that:
           - "'ActiveState=active' in cluster_timer.stdout_lines"
           - "'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines"
         fail_msg: >-
-          takclusterguard.timer on {{ inventory_hostname }} has no next run ({{ cluster_timer.stdout_lines }}):
-          Guard Dog no longer checks this member, and its /health is stale.
+          tak-cluster-guard-watch.timer on {{ inventory_hostname }} has had no next run for a minute
+          ({{ cluster_timer.stdout_lines }}; service: {{ cluster_guard_service.stdout_lines | default([]) }}):
+          the cluster guard no longer checks this member, and its /health is stale.
         quiet: true
+      when: tak_cluster_guard | default(true) | bool
 
     # cluster_user_store: directory - TAK signs in through Authentik on the management VM
     # (cluster-ldap.yml); file - through the user file only.
@@ -268,6 +328,25 @@
           redeploys Guard Dog, and site.yml has to put the member's cluster settings back.
         quiet: true
       when: infratak_enforce_version | bool
+
+    - name: infra-TAK - read the managed-externally marker
+      ansible.builtin.slurp:
+        src: "{{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }}"
+      register: infratak_marker
+      failed_when: false
+
+    - name: infra-TAK - the marker there, naming this deployment, unless infratak_managed_marker turns it off
+      ansible.builtin.assert:
+        that: >-
+          ((infratak_marker.content | default('') | b64decode | trim)
+           == (infratak_managed_marker_text | default('cluster-TAK')))
+          if (infratak_managed_marker | default(true) | bool)
+          else (infratak_marker.content is not defined)
+        fail_msg: >-
+          {{ infratak_managed_marker_path | default('/etc/infratak/tak-managed-externally') }} on
+          {{ inventory_hostname }} is not as infratak_managed_marker says: its console would let
+          single-host TAK changes through, or refuse them. site.yml or infratak-upgrade.yml puts it back.
+        quiet: true
 
     # A cluster is patched one VM at a time, by the OS-patch operation.
     - name: OS - automatic upgrades
@@ -354,7 +433,7 @@
           - pg_up | length == 1 or not stats.content is search('^pg_primary,', multiline=true)
         fail_msg: >-
           {{ inventory_hostname }}: TAK servers not UP {{ tak_down }}; pg_primary UP {{ pg_up }}.
-          A member's Guard Dog health says why it is out.
+          A member's cluster guard health (/health) says why it is out.
         quiet: true
       vars:
         rows: "{{ stats.content.splitlines() | reject('match', '#') | map('split', ',') | list }}"
@@ -364,3 +443,139 @@
              | rejectattr('17', 'equalto', 'UP') | map('join', ' ') | list }}
         pg_up: "{{ servers | selectattr('0', 'equalto', 'pg_primary') | selectattr('17', 'equalto', 'UP') | map(attribute='1') | list }}"
       when: tak_lb_stats | default(true) | bool
+
+# The Cluster operations site (roles/cluster_ops_site): running, nothing past it without the
+# sign-in, and the sign-in in front of it at the console's name.
+- name: Cluster operations site
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Is it installed
+      ansible.builtin.stat:
+        path: /etc/systemd/system/cluster-ops-site.service
+      register: cops_unit
+
+    - name: The site's checks
+      when: cops_unit.stat.exists and cluster_ops_site | default(true) | bool
+      block:
+        - name: It runs
+          ansible.builtin.command: systemctl is-active cluster-ops-site
+          changed_when: false
+
+        # Straight to the app, without Caddy's sign-in and secret: refused.
+        - name: Nothing past it without Caddy
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ cluster_ops_site_port | default(5081) }}{{ cluster_ops_site_prefix | default('/cluster') }}/"
+            status_code: 403
+
+        - name: Is Caddy running
+          ansible.builtin.command: systemctl is-active caddy
+          register: cops_caddy_active
+          changed_when: false
+          failed_when: false
+
+        - name: The console's name
+          ansible.builtin.command: >-
+            /usr/local/libexec/cluster-ops-caddy-site {{ console_port }} /etc/caddy/Caddyfile /dev/null /dev/null
+          register: cops_caddy_read
+          changed_when: false
+          when: cops_caddy_active.stdout == 'active'
+
+        # Not signed in: Authentik sends the browser to its login (302), basic auth asks (401).
+        # Asked of this VM's Caddy, whatever the name resolves to here.
+        - name: Asked without signing in
+          ansible.builtin.command: >-
+            curl -sk -o /dev/null -w '%{http_code}' --max-time 10
+            --resolve {{ (cops_caddy_read.stdout | from_json).host }}:443:127.0.0.1
+            https://{{ (cops_caddy_read.stdout | from_json).host }}{{ cluster_ops_site_prefix | default('/cluster') }}/
+          register: cops_anon
+          changed_when: false
+          when: cops_caddy_active.stdout == 'active'
+
+        - name: The sign-in is in front of it
+          ansible.builtin.assert:
+            that: cops_anon.stdout in ['302', '401']
+            fail_msg: >-
+              https://{{ (cops_caddy_read.stdout | from_json).host }}{{ cluster_ops_site_prefix | default('/cluster') }}/
+              answered {{ cops_anon.stdout }} without a sign-in (302 or 401 expected): run cluster-ops.yml.
+            quiet: true
+          when: cops_caddy_active.stdout == 'active'
+
+# A member can be up, listening, in the grid and green on every check above, and deliver no CoT
+# at all, not even between two clients on itself (lab: a member whose Ignite had split off). So
+# position reports go in through every member and through the cluster address, and every client
+# must receive every other's (roles/delivery_check, files/tak-delivery-check.py; about 30 s).
+# From the management VM, with the certificate cluster-delivery-check.yml issues; without it,
+# skipped with what to run.
+- name: CoT is delivered, through every member and the cluster address
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Unless verify_delivery is off
+      ansible.builtin.meta: end_play
+      when: not verify_delivery | default(true) | bool
+
+    - name: The check and its certificate
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')) }}"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/client.pem"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/client.key"
+        - "{{ (delivery_check_dir | default('/etc/tak-delivery-check')) }}/ca.pem"
+      register: dc_files
+
+    - name: Not set up here - skipped
+      ansible.builtin.debug:
+        msg: >-
+          SKIPPED: no delivery check on {{ inventory_hostname }} (missing
+          {{ dc_files.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}).
+          A cluster built before it: run ansible-playbook cluster-delivery-check.yml once (site.yml
+          runs it), or set verify_delivery: false.
+      when: dc_missing | bool
+      vars:
+        dc_missing: "{{ dc_files.results | rejectattr('stat.exists') | list | length > 0 }}"
+
+    - name: Skipped
+      ansible.builtin.meta: end_play
+      when: dc_files.results | rejectattr('stat.exists') | list | length > 0
+
+    # One client straight to each member's 8089, two through the cluster address (the load
+    # balancers place them). Names: the inventory's, as the report prints them.
+    - name: The clients
+      ansible.builtin.set_fact:
+        dc_clients: >-
+          {{ dc_members | map('regex_replace', '[^A-Za-z0-9._-]', '-') | map('regex_replace', '^(.{32}).*$', '\1')
+             | zip(dc_members | map('extract', hostvars, 'ansible_host'))
+             | map('join', '@') | list
+             + (['vip-1@' ~ dc_vip, 'vip-2@' ~ dc_vip] if dc_vip else []) }}
+      vars:
+        dc_members: "{{ groups['tak_hosts'] | reject('in', groups['tak_joining'] | default([])) | list }}"
+        dc_vip: "{{ (hostvars[groups['tak_lb'][0]].tak_lb_vip | default('')) if groups['tak_lb'] | default([]) else '' }}"
+
+    - name: Send and receive
+      ansible.builtin.command:
+        argv: >-
+          {{ ['timeout', ((delivery_check_seconds | default(20)) | int + 90) | string, (delivery_check_bin | default('/usr/local/sbin/tak-delivery-check')),
+              '--cert', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/client.pem', '--key', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/client.key',
+              '--ca', (delivery_check_dir | default('/etc/tak-delivery-check')) ~ '/ca.pem', '--duration', (delivery_check_seconds | default(20)) | string, '--quiet']
+             + (['--client'] | product(dc_clients) | flatten) }}
+      register: delivery
+      changed_when: false
+      failed_when: false
+
+    - name: The report
+      ansible.builtin.debug:
+        var: delivery.stdout_lines
+
+    - name: Every client received every other's
+      ansible.builtin.assert:
+        that: delivery.rc == 0
+        fail_msg: >-
+          CoT is not delivered (exit {{ delivery.rc }}{{ ', timed out' if delivery.rc == 124 else '' }}):
+          {{ (delivery.stdout_lines | select('match', '^(FAIL|  \S+ -> )') | list + delivery.stderr_lines) | join(' | ') }}.
+          {{ 'A member whose own clients lose messages is not delivering (the ordered restart
+          brings it back); losses only between members point at the grid.' if delivery.rc == 1 else '' }}
+        quiet: true

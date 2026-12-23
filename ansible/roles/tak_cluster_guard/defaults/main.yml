@@ -1,0 +1,12 @@
+---
+# The TAK cluster guard on every member (cluster_mode): its ordered start, its watch, its
+# delivery canary and its health endpoint, which the load balancers go by. The shared settings
+# (tak_cluster_guard, its port and folders) are in inventory/group_vars/all/10-defaults.yml,
+# where the other playbooks read them too.
+
+# Alerts go through infra-TAK's email relay (Guard Dog's sender, which the console addresses);
+# empty: the console's own recipient.
+tak_cluster_guard_alert_email: "{{ guarddog_alert_email | default('') }}"
+# How long a planned stop waits after /health turns 503 (0-60 s): long enough for the load
+# balancers' checks (every 2 s, 2 in a row) to take the member out.
+tak_cluster_guard_drain_seconds: 10

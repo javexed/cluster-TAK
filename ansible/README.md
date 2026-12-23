@@ -17,11 +17,16 @@ ansible/
   site.yml                    build
   verify.yml                  health and drift check for a single server build, safe any time
   verify.cluster.yml          the same for a cluster build: runs verify.yml, then the members,
-                              the grid and the load balancers
+                              the grid, the load balancers, and CoT delivery through each member
+  cluster-delivery-check.yml  the delivery check's certificate and script on the management VM
+                              (site.yml runs it)
   cluster-restart.yml         cluster operation: ordered restart of every member
+  cluster-restart-ignite.yml  cluster operation: the same with a fresh Ignite grid
   cluster-heap.yml            cluster operation: TAK heap on every member, then restart
   cluster-client-cert.yml     cluster operation: a client certificate from the shared CA
   cluster-os-patch.yml        cluster operation: OS patches, plan or apply, one VM at a time
+  infratak-upgrade.yml        a cluster's infra-TAK to infratak_version, one host at a time
+                              (the console's Update Now is refused on a cluster)
   cluster-ca-signer.yml       cluster operation: server certificates signed by the root or the intermediate
   cluster-ca-rotate.yml       cluster operation: a new intermediate CA, the old one trusted for 30 days
   cluster-ca-revoke-old.yml   cluster operation: the old intermediate out of the truststore
@@ -49,6 +54,7 @@ ansible/
     takserver/                console API: provision, test, deploy, verify schema
     certstore/                Azure only: shared Azure Files certificate store
     guarddog/                 deploy, and disable the monitors that do not apply here
+    tak_cluster_guard/        cluster only, TAK members: ordered start, cluster watch, delivery canary, /health (docs/cluster-guard.md)
     appinsights/              optional: Application Insights Java agent
     cluster_ops/              cluster only: runner unit + operations list, management VM
     monitoring/               cluster only, the management VM: checkd and nuthatch, the agents' listener
@@ -74,6 +80,33 @@ ansible-playbook site.yml --ask-vault-pass --tags preflight   # checks only
 ansible-playbook site.yml --ask-vault-pass
 ansible-playbook verify.yml --ask-vault-pass
 ```
+
+### Does CoT get through (a cluster)
+
+A member can be up, listening on 8089, in the grid and healthy to its health checks and the load
+balancers, and deliver nothing, not even between two of its own clients. So the last play of
+`verify.cluster.yml` sends CoT. From the management VM it connects one client straight to each
+member's 8089 and two through the cluster address, each sending a position report a second for
+`delivery_check_seconds` (20). Every client must receive every other's. It fails if any pair lost
+a message or a client never connected, and prints the pairs and the sequence numbers missing:
+
+```
+FAIL: 4 of 20 pairs lost messages:
+  tak-1@192.0.2.11 -> tak-3@192.0.2.13: lost 20 of 20 (seq 1-20)
+```
+
+Losses on every pair to and from one member: that member delivers nothing (the ordered restart
+brings it back). Losses only between members, each delivering to its own clients: the grid.
+
+The clients connect with a certificate of their own, `tak-delivery-check`, issued from the
+cluster's CA by `cluster-delivery-check.yml` (site.yml runs it) and kept on the management VM in
+`/etc/tak-delivery-check` (root's, the key 0600). It is in a TAK group of its own, so nobody
+else sees its reports, set in the user file with TAK's `UserManager certmod`; TAK reads a
+certificate's groups from the file with either `cluster_user_store`, so with Authentik there is
+no Authentik user for it. Its reports go stale after a minute, under fixed uids
+(`tak-delivery-check-<client>`). On a cluster built before this, `verify.cluster.yml` skips the
+check and says to run `ansible-playbook cluster-delivery-check.yml` once.
+`verify_delivery: false` turns it off.
 
 ### Your own computer, for a cluster on private names
 
@@ -201,10 +234,10 @@ certificates do not expire, and the CA key is deleted once they are made.
 | each VM, its agent | Disk /, Memory, Load | as checkd's defaults |
 | each VM, hourly | Security updates | an update from `-security` is waiting (WARNING) |
 | each VM, hourly | Reboot waiting | `/run/reboot-required` is there (WARNING) |
-| TAK host, its agent | Guard Dog health | `/health` is not 200 |
-| cluster member, its agent | Cluster quorum, NATS link, Ignite grid, users agree, subscriptions | that field of Guard Dog's `/cluster` is not `true` |
+| TAK host, its agent | Cluster guard health (a cluster member, port 8098) or Guard Dog health | `/health` is not 200 |
+| cluster member, its agent | Cluster quorum, NATS link, Ignite grid, users agree, subscriptions | that field of the cluster guard's `/cluster` is not `true` |
 | cluster member, its agent | Cluster every NATS server | it does not reach every member's NATS server |
-| cluster member, its agent | Guard Dog cluster watch | `takclusterguard.timer` is not active |
+| cluster member, its agent | Cluster guard watch | `tak-cluster-guard-watch.timer` is not active |
 | load balancer (`tak_lb`), its agent | haproxy, keepalived | the unit is not active |
 | witness, from outside | `tak-address` (`tak_lb_vip`): CoT, API, enrolment ports | not answering |
 
@@ -223,8 +256,8 @@ read-only token. A rerun redraws it when the inventory changes; a drawing put in
 hand (another file, in draw.io) stays. Needs a Nuthatch with diagram panels (0.4.0 or later);
 `nuthatch_diagram: false` leaves it out.
 
-The cluster checks need `cluster_mode: true` and infra-TAK's Guard Dog cluster watch on the
-members. Every host is pinged from the witness: the role puts checkd's group inside
+The cluster checks need `cluster_mode: true` and the TAK cluster guard on the members
+(`roles/tak_cluster_guard`, docs/cluster-guard.md). Every host is pinged from the witness: the role puts checkd's group inside
 `net.ipv4.ping_group_range` (some images allow no group, and every host then shows DOWN).
 
 Automatic OS upgrades are off (`roles/os_updates`), so these two warnings are how a patch

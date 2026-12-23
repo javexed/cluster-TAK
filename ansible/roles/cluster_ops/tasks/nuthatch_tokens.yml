@@ -1,7 +1,8 @@
 ---
 # Nuthatch's API tokens (main.yml), when Nuthatch runs on this VM with the operations' login (the
-# monitoring role's nuthatch_service_user): a read-only one for the infra-TAK console (root's, its
-# group may read: the console checks that), and one that may set downtimes for the operations
+# monitoring role's nuthatch_service_user): a read-only one for the Cluster operations site and
+# the infra-TAK console of the cluster build (root's, the requesters' group may read: both check
+# that), and one that may set downtimes for the operations
 # (the runner's user's alone). Kept while Nuthatch takes them; made again when it does not.
 - name: Is Nuthatch here, with the operations' login
   ansible.builtin.stat:
@@ -18,11 +19,6 @@
         owner: root
         group: root
         mode: '0755'
-
-    - name: The console's group
-      ansible.builtin.command: id -gn {{ (cluster_ops_requesters | default([]) + ['root']) | first }}
-      register: cluster_ops_console_group
-      changed_when: false
 
     - name: Nuthatch answers
       ansible.builtin.uri:
@@ -42,7 +38,7 @@
         {{ item.name | quote }} {{ item.out }} {{ item.perms }} {{ item.flag }}
       loop:
         - {name: infra-TAK console, out: "{{ cluster_ops_nuthatch_console_token }}",
-           perms: "root:{{ cluster_ops_console_group.stdout | trim }}:0640", flag: --read-only}
+           perms: "root:{{ cluster_ops_requester_group }}:0640", flag: --read-only}
         - {name: cluster operations, out: "{{ cluster_ops_nuthatch_ops_token }}",
            perms: "{{ cluster_ops_user }}:{{ cluster_ops_user }}:0400", flag: ''}
       loop_control:

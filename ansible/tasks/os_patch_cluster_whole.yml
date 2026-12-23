@@ -1,14 +1,14 @@
 ---
 # Is the cluster whole? Before cluster-os-patch.yml touches anything, and again after each VM.
 # Run once, from any host of the play; every check runs on the VM it asks about.
-#   - each TAK member: Guard Dog's /health 200 (members, quorum, grid, NATS link, API);
+#   - each TAK member: the cluster guard's /health 200 (members, quorum, grid, NATS link, API);
 #   - Patroni (pg_ha patroni): one leader, a synchronous standby, every member
 #     running or streaming;
 #   - etcd: every member healthy;
 #   - the load balancers (tak_lb): HAProxy and keepalived running, the address on one of them.
 - name: Every TAK member serves
   ansible.builtin.uri:
-    url: http://127.0.0.1:8080/health
+    url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
   delegate_to: "{{ item }}"
   loop: "{{ groups['tak_hosts'] }}"
   register: os_patch_tak_health

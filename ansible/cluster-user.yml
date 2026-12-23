@@ -63,7 +63,7 @@
 
     - name: Every member is healthy (one that is not would miss the change)
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
         status_code: 200
       changed_when: false
 

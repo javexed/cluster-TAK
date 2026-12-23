@@ -1,0 +1,186 @@
+---
+# Move this host's infra-TAK console to infratak_version, for infratak-upgrade.yml. The same
+# steps as the console's Update Now, but to the pinned build instead of takwerx's newest release
+# (which would drop a cluster's additions): read the new tree first, install the libraries it
+# pins into the console's venv, then check it out and restart the console. TAK Server is not
+# touched. The deployment's own clone (infratak_install_dir) is moved too: the version assert in
+# roles/infratak reads it.
+- name: Find the console
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+
+- name: The console's git, as the user it runs as
+  ansible.builtin.set_fact:
+    _itup_git: [git, -c, "safe.directory={{ infratak_console_dir }}", -C, "{{ infratak_console_dir }}"]
+
+- name: What the console runs now
+  ansible.builtin.command:
+    argv: "{{ _itup_git + ['rev-parse', 'HEAD'] }}"
+  become_user: "{{ infratak_console_user }}"
+  register: _itup_before
+  changed_when: false
+
+- name: Fetch the pinned build
+  ansible.builtin.command:
+    argv: "{{ _itup_git + ['fetch', '--quiet', infratak_repo, '+' ~ infratak_version ~ ':refs/infratak-upgrade/target'] }}"
+  become_user: "{{ infratak_console_user }}"
+  register: _itup_fetch
+  retries: 3
+  delay: 10
+  until: _itup_fetch.rc == 0
+  changed_when: false
+
+- name: Its commit
+  ansible.builtin.command:
+    argv: "{{ _itup_git + ['rev-parse', 'refs/infratak-upgrade/target^{commit}'] }}"
+  become_user: "{{ infratak_console_user }}"
+  register: _itup_target
+  changed_when: false
+
+- name: Record both
+  ansible.builtin.set_fact:
+    infratak_upgrade_from: "{{ _itup_before.stdout | trim }}"
+    infratak_upgrade_to: "{{ _itup_target.stdout | trim }}"
+    infratak_upgrade_needed: "{{ (_itup_before.stdout | trim) != (_itup_target.stdout | trim) }}"
+
+- name: Move the console
+  when: infratak_upgrade_needed | bool
+  block:
+    - name: The new build's version line
+      ansible.builtin.shell:
+        cmd: >-
+          {{ _itup_git | map('quote') | join(' ') }} show {{ infratak_upgrade_to }}:app.py
+          | grep -m1 '^VERSION'
+        executable: /bin/bash
+      become_user: "{{ infratak_console_user }}"
+      register: _itup_version
+      changed_when: false
+
+    - name: Refuse a build this deployment was not written against
+      ansible.builtin.assert:
+        that: infratak_version_str in _itup_version.stdout
+        fail_msg: >-
+          {{ infratak_version }} reports {{ _itup_version.stdout | trim }}, not
+          {{ infratak_version_str }}. Set infratak_version_str to the version the build says,
+          after reading what changed in it. Nothing was changed on {{ inventory_hostname }}.
+        quiet: true
+      when: infratak_enforce_version | bool
+
+    # The same files roles/infratak looks for. With the cluster guard (tak_cluster_guard), Guard
+    # Dog only has to stand down on the managed-externally marker (gd_tak_managed_externally);
+    # without the guard, the build needs Guard Dog's own cluster check (the load balancers go by
+    # it). Unless the deployment's own Cluster operations site serves it (cluster_ops_site), the
+    # build also needs Cluster operations.
+    - name: The new build has what this cluster needs
+      ansible.builtin.command:
+        argv: >-
+          {{ _itup_git + (['grep', '-q', 'gd_tak_managed_externally', infratak_upgrade_to, '--',
+                           'scripts/guarddog/_gd-tak-lib.sh']
+                          if item == 'marker' else
+                          ['cat-file', '-e', infratak_upgrade_to ~ ':' ~ item]) }}
+      become_user: "{{ infratak_console_user }}"
+      loop: >-
+        {{ (['marker'] if tak_cluster_guard | default(true) | bool
+            else ['scripts/guarddog/tak-cluster-watch.sh'])
+           + ([] if cluster_ops_site | default(false) | bool else ['cluster_ops.py']) }}
+      register: _itup_cluster_files
+      failed_when: false
+      changed_when: false
+
+    - name: Refuse a build without them
+      ansible.builtin.assert:
+        that: _itup_cluster_files.results | rejectattr('rc', 'eq', 0) | list | length == 0
+        fail_msg: >-
+          {{ infratak_version }} lacks {{ _itup_cluster_files.results | rejectattr('rc', 'eq', 0)
+          | map(attribute='item') | join(', ') }}: it is not a build this cluster can run ('marker' = Guard Dog standing down on the managed-externally marker).
+          Nothing was changed on {{ inventory_hostname }}.
+        quiet: true
+
+    - name: Its pinned libraries
+      ansible.builtin.shell:
+        cmd: >-
+          {{ _itup_git | map('quote') | join(' ') }} show {{ infratak_upgrade_to }}:requirements.txt
+          > /tmp/infratak-upgrade-requirements.txt
+        executable: /bin/bash
+      become_user: "{{ infratak_console_user }}"
+      changed_when: false
+
+    # Before HEAD moves, as Update Now does: a library that will not install stops here with the
+    # console unchanged.
+    - name: Install them into the console's venv
+      ansible.builtin.command:
+        argv:
+          - "{{ infratak_console_dir }}/.venv/bin/pip"
+          - install
+          - --quiet
+          - --disable-pip-version-check
+          - -r
+          - /tmp/infratak-upgrade-requirements.txt
+      become_user: "{{ infratak_console_user }}"
+      register: _itup_pip
+      changed_when: "'Successfully installed' in _itup_pip.stdout"
+      timeout: 600
+
+    - name: Check out the new build
+      ansible.builtin.command:
+        argv: "{{ _itup_git + ['checkout', '--quiet', '--force', '--detach', infratak_upgrade_to] }}"
+      become_user: "{{ infratak_console_user }}"
+
+    - name: Restart the console
+      ansible.builtin.systemd:
+        name: takwerx-console
+        state: restarted
+
+  always:
+    - name: Remove the requirements copy
+      ansible.builtin.file:
+        path: /tmp/infratak-upgrade-requirements.txt
+        state: absent
+
+- name: The console answers
+  ansible.builtin.uri:
+    url: "https://127.0.0.1:{{ console_port }}/login"
+    validate_certs: false
+  register: _itup_up
+  until: _itup_up.status == 200
+  retries: 60
+  delay: 5
+
+- name: It runs the new build
+  ansible.builtin.command:
+    argv: [grep, -m1, '^VERSION', "{{ infratak_console_dir }}/app.py"]
+  register: _itup_running
+  changed_when: false
+
+- name: Refuse if it does not
+  ansible.builtin.assert:
+    that: infratak_version_str in _itup_running.stdout
+    fail_msg: "{{ inventory_hostname }}'s console runs {{ _itup_running.stdout | trim }}"
+    quiet: true
+  when: infratak_enforce_version | bool
+
+- name: The deployment's own clone
+  when: infratak_install_dir != infratak_console_dir
+  block:
+    - name: Fetch the pinned build into it
+      ansible.builtin.command:
+        argv: [git, -C, "{{ infratak_install_dir }}", fetch, --quiet, "{{ infratak_repo }}",
+               "+{{ infratak_version }}:refs/infratak-upgrade/target"]
+      register: _itup_clone_fetch
+      retries: 3
+      delay: 10
+      until: _itup_clone_fetch.rc == 0
+      changed_when: false
+
+    - name: Check it out
+      ansible.builtin.command:
+        argv: [git, -C, "{{ infratak_install_dir }}", checkout, --quiet, --force, --detach,
+               "refs/infratak-upgrade/target^{commit}"]
+      changed_when: false
+
+- name: The way back
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ infratak_upgrade_from[:12] }} ->
+      {{ infratak_upgrade_to[:12] }}{{ '' if infratak_upgrade_needed | bool else ' (already there)' }}.
+      Back: as {{ infratak_console_user }}, git -C {{ infratak_console_dir }} checkout --force
+      {{ infratak_upgrade_from[:12] }}, then systemctl restart takwerx-console.

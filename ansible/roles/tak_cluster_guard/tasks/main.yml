@@ -1,0 +1,230 @@
+---
+# The TAK cluster guard on a member (see docs/cluster-guard.md). Always: its ordered start (and
+# takserver.service skipped), its scripts and its health endpoint. tak_cluster_guard: its watch
+# and delivery canary; false stops them (the start and /health stay: the cluster needs them).
+- name: Which Guard Dog this member has
+  ansible.builtin.include_tasks: detect.yml
+
+- name: Paths
+  ansible.builtin.set_fact:
+    tcg_dir: "{{ tak_cluster_guard_dir | default('/opt/tak-cluster-guard') }}"
+    tcg_etc: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}"
+    tcg_on: "{{ tak_cluster_guard | default(true) | bool }}"
+
+# A cluster that ran the old way has its cluster.json in Guard Dog's folder; roles/tak_cluster
+# writes the guard's own from then on.
+- name: The member's cluster.json (the guard's own)
+  ansible.builtin.stat:
+    path: "{{ tcg_etc }}/cluster.json"
+  register: tcg_conf
+
+- name: The guard's folder
+  ansible.builtin.file:
+    path: "{{ tcg_etc }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Taken over from Guard Dog's folder, where an older cluster-TAK wrote it
+  ansible.builtin.copy:
+    src: /etc/takguard/cluster.json
+    dest: "{{ tcg_etc }}/cluster.json"
+    remote_src: true
+    owner: root
+    group: root
+    mode: '0644'
+  when: not tcg_conf.stat.exists
+
+- name: The member has a cluster.json
+  ansible.builtin.stat:
+    path: "{{ tcg_etc }}/cluster.json"
+  register: tcg_conf
+
+- name: Refuse a member without one
+  ansible.builtin.assert:
+    that: tcg_conf.stat.exists
+    fail_msg: >-
+      {{ inventory_hostname }} has no {{ tcg_etc }}/cluster.json: run site.yml --tags cluster
+      (roles/tak_cluster writes it) before the guard.
+    quiet: true
+
+- name: Its folders
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ tcg_dir }}", mode: '0755'}
+    - {path: /var/lib/tak-cluster-guard, mode: '0750'}
+    - {path: /var/log/tak-cluster-guard, mode: '0750'}
+
+- name: Its scripts
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "{{ tcg_dir }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "{{ '0644' if item == 'lib.sh' else '0755' }}"
+  loop: [lib.sh, start.sh, watch.sh, canary.py, health.py]
+  notify: Restart the cluster guard's health endpoint
+
+- name: Its settings
+  ansible.builtin.copy:
+    dest: "{{ tcg_etc }}/guard.env"
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by cluster-TAK (roles/tak_cluster_guard).
+      TCG_HEALTH_PORT={{ tak_cluster_guard_port | default(8098) | int }}
+      TCG_CANARY_DIR={{ tak_cluster_guard_canary_dir | default(tcg_etc ~ '/canary') }}
+      TCG_ALERT_EMAIL={{ tak_cluster_guard_alert_email | regex_replace('[^A-Za-z0-9@._+-]', '') }}
+      TCG_SERVER={{ inventory_hostname | regex_replace('[^A-Za-z0-9._-]', '') }}
+  notify: Restart the cluster guard's health endpoint
+
+- name: Its units
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ item.name }}"
+    owner: root
+    group: root
+    mode: '0644'
+    content: "# Managed by cluster-TAK (roles/tak_cluster_guard).\n{{ item.content }}"
+  loop_control:
+    label: "{{ item.name }}"
+  loop:
+    # The member's components in TAK's order at boot. After the TAK units, the health endpoint
+    # and (by the drop-in below) the login sessions TAK's init scripts run in: at shutdown
+    # systemd stops this first, and its ExecStop drains while TAK still serves.
+    - name: tak-cluster-guard-start.service
+      content: |
+        [Unit]
+        Description=TAK cluster guard: this member's components in order
+        Wants=network-online.target
+        After=network-online.target docker.service takserver-config.service takserver-messaging.service takserver-api.service takserver-retention.service takserver-plugins.service tak-cluster-guard-health.service
+
+        [Service]
+        Type=oneshot
+        RemainAfterExit=yes
+        TimeoutStartSec=1200
+        ExecStart={{ tcg_dir }}/start.sh
+        ExecStop={{ tcg_dir }}/start.sh stop
+
+        [Install]
+        WantedBy=multi-user.target
+    - name: tak-cluster-guard-watch.service
+      content: |
+        [Unit]
+        Description=TAK cluster guard: check this member against the cluster
+        After=network-online.target tak-cluster-guard-start.service
+
+        [Service]
+        Type=oneshot
+        TimeoutStartSec=1800
+        ExecStart={{ tcg_dir }}/watch.sh
+    - name: tak-cluster-guard-watch.timer
+      content: |
+        [Unit]
+        Description=TAK cluster guard: every 20 seconds
+
+        [Timer]
+        OnActiveSec=2min
+        OnUnitActiveSec=20s
+        AccuracySec=1s
+        Unit=tak-cluster-guard-watch.service
+
+        [Install]
+        WantedBy=timers.target
+    # Skipped until the member has a canary certificate; the watch starts it once one arrives.
+    # Root: the key is root's only.
+    - name: tak-cluster-guard-canary.service
+      content: |
+        [Unit]
+        Description=TAK cluster guard: the delivery canary
+        After=network-online.target tak-cluster-guard-start.service
+        ConditionPathExists={{ tak_cluster_guard_canary_dir | default(tcg_etc ~ '/canary') }}/client.pem
+
+        [Service]
+        Type=simple
+        EnvironmentFile={{ tcg_etc }}/guard.env
+        ExecStart=/usr/bin/python3 {{ tcg_dir }}/canary.py
+        Restart=on-failure
+        RestartSec=10
+
+        [Install]
+        WantedBy=multi-user.target
+    - name: tak-cluster-guard-health.service
+      content: |
+        [Unit]
+        Description=TAK cluster guard: /health for the load balancers
+        After=network-online.target
+
+        [Service]
+        Type=simple
+        EnvironmentFile={{ tcg_etc }}/guard.env
+        ExecStart=/usr/bin/python3 {{ tcg_dir }}/health.py
+        Restart=always
+        RestartSec=3
+
+        [Install]
+        WantedBy=multi-user.target
+  register: tcg_units
+
+# takserver.service starts config, messaging and api at once (and a config service on every
+# member); infra-TAK's Guard Dog Wants= it at boot. On a member it skips itself (skipped, not
+# failed) and the guard's start runs the components in order.
+- name: takserver.service skips itself on a member
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/takserver.service.d/tak-cluster-guard.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by cluster-TAK (roles/tak_cluster_guard).
+      [Service]
+      ExecCondition=+{{ tcg_dir }}/start.sh condition
+  register: tcg_skip
+
+# TAK's init scripts start each component with su, so its processes live in a login session
+# (session-cN.scope), not in its takserver-* unit, and at shutdown systemd stops sessions at once.
+# Ordered before the guard's start, they stop after its drain (a member's reboot: 1 to 3 API
+# calls through the load balancer failed without this, none with it).
+- name: Login sessions stop after the drain
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/session-.scope.d/tak-cluster-guard-drain.conf
+    owner: root
+    group: root
+    mode: '0644'
+    content: |
+      # Managed by cluster-TAK (roles/tak_cluster_guard).
+      [Unit]
+      Before=tak-cluster-guard-start.service
+  register: tcg_sessions
+
+- name: systemd reads them
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: tcg_units is changed or tcg_skip is changed or tcg_sessions is changed
+
+- name: Its firewall rule
+  ansible.builtin.include_tasks: firewall.yml
+
+- name: The health endpoint runs
+  ansible.builtin.systemd_service:
+    name: tak-cluster-guard-health.service
+    enabled: true
+    state: started
+
+- name: The old way's leftovers go, and the guard takes over
+  ansible.builtin.include_tasks: takeover.yml
+  when: not tak_cluster_guard_fork | bool
+
+- name: While infra-TAK's Guard Dog still has the cluster features
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}'s infra-TAK still has Guard Dog's cluster features, which start,
+      watch and restart the member. The guard is installed and its /health answers, but its own
+      start and watch wait: run infratak-upgrade.yml with an infra-TAK release without them.
+  when: tak_cluster_guard_fork | bool

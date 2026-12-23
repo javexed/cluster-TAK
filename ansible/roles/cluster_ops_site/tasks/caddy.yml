@@ -1,0 +1,191 @@
+---
+# The site behind the infra-TAK console's Caddy, through the include folders the console keeps
+# across every Caddyfile it writes (infra-TAK GH #176): /etc/caddy/sites.d/<site>/*.caddy is
+# imported first inside that site, /etc/caddy/snippets.d/*.caddy at the top of the Caddyfile.
+# cluster-sso.yml includes this too, after it gives Caddy Nuthatch's secret.
+- name: Is Caddy running
+  ansible.builtin.command: systemctl is-active caddy
+  register: cops_caddy_active
+  changed_when: false
+  failed_when: false
+
+- name: Without Caddy, no site
+  ansible.builtin.debug:
+    msg: >-
+      Caddy does not run on {{ inventory_hostname }} (web_cert_mode self-signed, or no domain):
+      Cluster operations has no page. Run an operation by hand as cluster-ops.yml's header says,
+      or set web_cert_mode and web_domain (configure.sh) and run cluster-ops.yml again.
+  when: cops_caddy_active.stdout != 'active'
+
+- name: The site in Caddy
+  when: cops_caddy_active.stdout == 'active'
+  block:
+    - name: Caddy's account
+      ansible.builtin.getent:
+        database: passwd
+        key: caddy
+
+    - name: Caddy's home
+      ansible.builtin.set_fact:
+        cops_caddy_home: "{{ getent_passwd.caddy[4] | default('/var/lib/caddy', true) }}"
+
+    - name: The Caddyfile reader
+      ansible.builtin.copy:
+        src: caddy-console-site
+        dest: /usr/local/libexec/cluster-ops-caddy-site
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: What the console's Caddyfile has
+      ansible.builtin.command: >-
+        /usr/local/libexec/cluster-ops-caddy-site {{ console_port }} /etc/caddy/Caddyfile
+        /etc/infratak/cluster-ops.json {{ cops_caddy_home }}
+      register: cops_caddy_read
+      changed_when: false
+
+    - name: The console's site
+      ansible.builtin.set_fact:
+        cops_caddy: "{{ cops_caddy_read.stdout | from_json }}"
+
+    - name: A console site to put it in
+      ansible.builtin.assert:
+        that: cops_caddy.host | length > 0
+        fail_msg: >-
+          The Caddyfile has no site for the console (reverse_proxy 127.0.0.1:{{ console_port }}):
+          deploy Caddy from the console with a domain first.
+        quiet: true
+
+    - name: Caddy's copy of the proxy secret
+      ansible.builtin.slurp:
+        src: "{{ cluster_ops_site_conf_dir }}/proxy-secret"
+      register: cops_proxy_secret
+      no_log: true
+
+    - name: Read by Caddy only
+      ansible.builtin.copy:
+        content: "{{ cops_proxy_secret.content | b64decode | trim }}"
+        dest: "{{ cops_caddy_home }}/cluster-ops-site-proxy-auth"
+        owner: caddy
+        group: caddy
+        mode: '0400'
+      no_log: true
+
+    # Without Authentik on the console: Caddy's basic auth. The password is made here once,
+    # root's, and its hash with it (a new hash every time would rewrite the site every run).
+    - name: Basic auth
+      when: not cops_caddy.authentik
+      block:
+        - name: The password, made once
+          ansible.builtin.shell: |
+            set -o pipefail
+            umask 077
+            openssl rand -base64 24 | tr -d '/+=' > {{ cluster_ops_site_conf_dir }}/{{ cluster_ops_site_basic_user }}.password
+            caddy hash-password --plaintext "$(cat {{ cluster_ops_site_conf_dir }}/{{ cluster_ops_site_basic_user }}.password)" \
+              > {{ cluster_ops_site_conf_dir }}/{{ cluster_ops_site_basic_user }}.hash
+          args:
+            executable: /bin/bash
+            creates: "{{ cluster_ops_site_conf_dir }}/{{ cluster_ops_site_basic_user }}.hash"
+          no_log: true
+
+        - name: Its hash
+          ansible.builtin.slurp:
+            src: "{{ cluster_ops_site_conf_dir }}/{{ cluster_ops_site_basic_user }}.hash"
+          register: cops_basic_hash_file
+          no_log: true
+
+        - name: For the site
+          ansible.builtin.set_fact:
+            cops_basic_hash: "{{ cops_basic_hash_file.content | b64decode | trim }}"
+          no_log: true
+
+    - name: The console site's include folder
+      ansible.builtin.file:
+        path: "/etc/caddy/sites.d/{{ cops_caddy.host }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Caddy's files, checked before Caddy takes them
+      block:
+        - name: Cluster operations on the console's name
+          ansible.builtin.template:
+            src: caddy-console.caddy.j2
+            dest: "/etc/caddy/sites.d/{{ cops_caddy.host }}/50-cluster-ops-site.caddy"
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+          register: cops_caddy_console
+
+        - name: The cluster's sites
+          ansible.builtin.template:
+            src: caddy-sites.caddy.j2
+            dest: /etc/caddy/snippets.d/50-cluster-tak-sites.caddy
+            owner: root
+            group: root
+            mode: '0644'
+            backup: true
+          vars:
+            cops_sites: "{{ cops_caddy.cluster_sites }}"
+          register: cops_caddy_sites
+          when: cops_cluster_sites | bool
+
+        - name: None where the console writes them
+          ansible.builtin.file:
+            path: /etc/caddy/snippets.d/50-cluster-tak-sites.caddy
+            state: absent
+          register: cops_caddy_sites_gone
+          when: not cops_cluster_sites | bool
+
+        # A file that breaks the Caddyfile would leave every include out at the console's next
+        # write: check the whole configuration now, and put the old files back if it fails.
+        - name: Caddy takes the whole configuration
+          # As Caddy runs (its user and storage), so that the check provisions nothing of root's.
+          ansible.builtin.command: >-
+            runuser -u caddy -- env HOME={{ cops_caddy_home }}
+            caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+          changed_when: false
+          when: cops_caddy_console is changed or cops_caddy_sites is changed or cops_caddy_sites_gone is changed
+      rescue:
+        - name: The files as they were
+          ansible.builtin.shell: |
+            set -e
+            restore() {  # restore <file> <backup or empty>
+              if [ -n "$2" ] && [ -f "$2" ]; then mv -f "$2" "$1"; else rm -f "$1"; fi
+            }
+            {% if cops_caddy_console is changed %}restore {{ ('/etc/caddy/sites.d/' ~ cops_caddy.host ~ '/50-cluster-ops-site.caddy') | quote }} {{ cops_caddy_console.backup_file | default('') | quote }}{% endif %}
+
+            {% if cops_caddy_sites is changed %}restore /etc/caddy/snippets.d/50-cluster-tak-sites.caddy {{ cops_caddy_sites.backup_file | default('') | quote }}{% endif %}
+
+          args:
+            executable: /bin/bash
+          changed_when: true
+
+        - name: Refused
+          ansible.builtin.fail:
+            msg: >-
+              Caddy refused the Cluster operations site's files, so the old ones are back and
+              Caddy was not reloaded. caddy validate said: {{ ansible_failed_result.stderr | default(ansible_failed_result.msg | default('')) }}
+
+    - name: Backups of Caddy's files are not left in its include folders
+      ansible.builtin.shell: |
+        rm -f /etc/caddy/sites.d/{{ cops_caddy.host | quote }}/50-cluster-ops-site.caddy.*~ \
+              /etc/caddy/snippets.d/50-cluster-tak-sites.caddy.*~
+      changed_when: false
+      when: cops_caddy_console is changed or cops_caddy_sites is changed
+
+    - name: Caddy reloaded
+      ansible.builtin.systemd_service:
+        name: caddy
+        state: reloaded
+      when: cops_caddy_console is changed or cops_caddy_sites is changed or cops_caddy_sites_gone is changed
+
+    - name: Where it is
+      ansible.builtin.debug:
+        msg: >-
+          Cluster operations: https://{{ cops_caddy.host }}{{ cluster_ops_site_prefix }}/
+          ({{ 'signed in through Authentik, as the console' if cops_caddy.authentik else
+              'user ' ~ cluster_ops_site_basic_user ~ ', its password in ' ~ cluster_ops_site_conf_dir ~ '/'
+              ~ cluster_ops_site_basic_user ~ '.password on ' ~ inventory_hostname }})
