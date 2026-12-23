@@ -1,14 +1,15 @@
 ---
 # Install the cluster-operation runner on the management VM (docs/cluster-ops-design.md), and
-# with cluster_ops_console the infra-TAK console there, whose Cluster operations page starts
-# them. cluster_mode only. Needs the cluster's VMs reachable, as the cluster playbooks do.
+# with cluster_ops_console the infra-TAK console there and, with cluster_ops_site, the Cluster
+# operations site behind its Caddy (roles/cluster_ops_site), whose page starts them.
+# cluster_mode only. Needs the cluster's VMs reachable, as the cluster playbooks do.
 #
 #   ansible-playbook -i inventory/hosts.cluster.yml cluster-ops.yml
 #
 # The console listens on the VM's own address (console_port); the TAK members' consoles name
 # it in their refusals when /etc/takguard/cluster.json carries management_url.
 #
-# Then, on the management VM, an operation by hand (the infra-TAK console does the same):
+# Then, on the management VM, an operation by hand (the Cluster operations site does the same):
 #   id=$(openssl rand -hex 8)
 #   echo '{"op": "restart"}' | sudo tee /var/lib/infratak-ops/requests/$id.json
 #   sudo systemctl start infratak-cluster-op@$id; journalctl -fu infratak-cluster-op@$id
@@ -36,6 +37,17 @@
         name: cluster_ops
       vars:
         cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
+
+    # The operations and the monitoring tools as a site behind the console's Caddy. With a plain
+    # infra-TAK console it also writes the cluster's sites, which the console of the infra-TAK
+    # cluster build wrote itself (tasks/web_cert_console.yml writes them again once Caddy runs
+    # in its mode).
+    - name: The Cluster operations site
+      ansible.builtin.include_role:
+        name: cluster_ops_site
+      when:
+        - cluster_ops_console | default(true) | bool
+        - cluster_ops_site | default(true) | bool
 
     # web_cert_mode: the console's Caddy, then the members' 8446 (operation 13). Before the
     # console's rules below: infra-TAK's Caddy deploy opens the console's port to every address.

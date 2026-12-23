@@ -76,6 +76,12 @@ automated at the same time the services host is brought under Ansible.
 | **S3** | Authentik federated to Entra as an OIDC source | survives only as local config; "Update Config & Reconnect" is the risk |
 | **S4** | Guard Dog **kept** here, with the LE certificate timers disabled | an update re-deploys Guard Dog and re-enables them |
 
+## B2. Management VM [cluster] — checked in `verify.cluster.yml`
+
+| ID | Deviation | What puts it back | Check |
+|---|---|---|---|
+| **M1** [cluster] | The Cluster operations site (`roles/cluster_ops_site`): its own app, user (`takopsweb`) and unit on `127.0.0.1:5081`, behind the console's Caddy at `/cluster/` through the include folders (`/etc/caddy/sites.d/<console name>/50-cluster-ops-site.caddy`), with Authentik's check as the console's, or basic auth. With a plain infra-TAK console also `/etc/caddy/snippets.d/50-cluster-tak-sites.caddy` (the cluster's name for the members' 8446, and the monitoring sites) and the hourly `cluster-web-cert-follow.timer`. | Nothing rewrites the files: the console keeps the include folders across every Caddyfile it writes. But one include that breaks the Caddyfile makes the console's next write leave **every** include out, so the role validates before it reloads and puts the old files back if Caddy refuses them. A console Caddy page that loses the imports drops the site until `cluster-ops.yml` runs again. | `cluster-ops-site` active; the app refuses a request that did not come through Caddy; `https://<console name>/cluster/` answers 302 or 401 without a sign-in |
+
 ---
 
 ## C. Platform — asserted by Bicep, confirmed with `what-if`
@@ -131,6 +137,7 @@ as a whole. Read these paths before raising the pin:
 | Authentik `.env` / compose generation | Written wholesale, not patched — S1, S2. |
 | `_custom_cert_paths` and the ACME issuer block | Our TLS posture depends on `ssl_mode custom` staying a first-class path. |
 | `_AZURE_EXTENSIONS_RECOMMENDED` | Our `azure.extensions` allow-list must still match what SchemaManager drops — P2. |
+| The Caddyfile generator and its include folders (`sites.d`, `snippets.d`) | The Cluster operations site and, with a plain console, the cluster's own sites are includes; the console leaves every include out when one breaks its Caddyfile — M1. |
 | `_tak_install_method` and `_deploy_takserver_container` | The native-vs-container split is what makes external managed PostgreSQL possible at all — D3. |
 
 **Diffing.** Upstream lives in its own repo now — the `infra-TAK` mirror, with all 289

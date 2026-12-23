@@ -382,3 +382,61 @@
              | rejectattr('17', 'equalto', 'UP') | map('join', ' ') | list }}
         pg_up: "{{ servers | selectattr('0', 'equalto', 'pg_primary') | selectattr('17', 'equalto', 'UP') | map(attribute='1') | list }}"
       when: tak_lb_stats | default(true) | bool
+
+# The Cluster operations site (roles/cluster_ops_site): running, nothing past it without the
+# sign-in, and the sign-in in front of it at the console's name.
+- name: Cluster operations site
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Is it installed
+      ansible.builtin.stat:
+        path: /etc/systemd/system/cluster-ops-site.service
+      register: cops_unit
+
+    - name: The site's checks
+      when: cops_unit.stat.exists and cluster_ops_site | default(true) | bool
+      block:
+        - name: It runs
+          ansible.builtin.command: systemctl is-active cluster-ops-site
+          changed_when: false
+
+        # Straight to the app, without Caddy's sign-in and secret: refused.
+        - name: Nothing past it without Caddy
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ cluster_ops_site_port | default(5081) }}{{ cluster_ops_site_prefix | default('/cluster') }}/"
+            status_code: 403
+
+        - name: Is Caddy running
+          ansible.builtin.command: systemctl is-active caddy
+          register: cops_caddy_active
+          changed_when: false
+          failed_when: false
+
+        - name: The console's name
+          ansible.builtin.command: >-
+            /usr/local/libexec/cluster-ops-caddy-site {{ console_port }} /etc/caddy/Caddyfile /dev/null /dev/null
+          register: cops_caddy_read
+          changed_when: false
+          when: cops_caddy_active.stdout == 'active'
+
+        # Not signed in: Authentik sends the browser to its login (302), basic auth asks (401).
+        # Asked of this VM's Caddy, whatever the name resolves to here.
+        - name: Asked without signing in
+          ansible.builtin.command: >-
+            curl -sk -o /dev/null -w '%{http_code}' --max-time 10
+            --resolve {{ (cops_caddy_read.stdout | from_json).host }}:443:127.0.0.1
+            https://{{ (cops_caddy_read.stdout | from_json).host }}{{ cluster_ops_site_prefix | default('/cluster') }}/
+          register: cops_anon
+          changed_when: false
+          when: cops_caddy_active.stdout == 'active'
+
+        - name: The sign-in is in front of it
+          ansible.builtin.assert:
+            that: cops_anon.stdout in ['302', '401']
+            fail_msg: >-
+              https://{{ (cops_caddy_read.stdout | from_json).host }}{{ cluster_ops_site_prefix | default('/cluster') }}/
+              answered {{ cops_anon.stdout }} without a sign-in (302 or 401 expected): run cluster-ops.yml.
+            quiet: true
+          when: cops_caddy_active.stdout == 'active'

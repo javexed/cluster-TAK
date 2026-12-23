@@ -1,0 +1,9 @@
+# Managed by cluster-TAK (roles/cluster_ops_site): a renewed or uploaded web certificate for
+# the cluster's name goes to the members' 8446 (web_cert_follow.py).
+[Unit]
+Description=Send a new cluster web certificate to the members (cluster-TAK)
+
+[Service]
+Type=oneshot
+WorkingDirectory={{ cluster_ops_site_dir }}
+ExecStart=/usr/bin/python3 -s {{ cluster_ops_site_dir }}/web_cert_follow.py {{ infratak_console_dir }}
