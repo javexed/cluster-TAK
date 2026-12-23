@@ -1,0 +1,31 @@
+# Managed by cluster-TAK (roles/cluster_ops_site, tasks/alert_relay.yml): the cluster members'
+# alerts, from their forwarders, to this VM's infra-TAK console (files/site/alert_relay.py).
+[Unit]
+Description=Cluster alert relay: the members' alerts to this VM's console (cluster-TAK)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User={{ cluster_ops_site_user }}
+Group={{ cluster_ops_site_user }}
+WorkingDirectory={{ cluster_ops_site_dir }}
+Environment=ALERT_RELAY_BIND={{ cluster_alert_relay_bind | default('0.0.0.0') }}
+Environment=ALERT_RELAY_PORT={{ car_port }}
+Environment=ALERT_RELAY_CERT={{ car_crt }}
+Environment=ALERT_RELAY_KEY={{ car_key }}
+Environment=ALERT_RELAY_MEMBERS={{ car_members_file }}
+Environment=ALERT_RELAY_CONSOLE_PORT={{ console_port | default(5001) }}
+Environment=ALERT_RELAY_BURST={{ cluster_alert_relay_burst | default(20) | int }}
+Environment=ALERT_RELAY_REFILL={{ cluster_alert_relay_refill | default(30) | int }}
+ExecStart=/usr/bin/python3 -s {{ cluster_ops_site_dir }}/alert_relay.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

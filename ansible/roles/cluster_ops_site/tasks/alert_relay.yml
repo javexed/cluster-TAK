@@ -1,0 +1,232 @@
+---
+# The members' alert relay on the management VM (cluster_alert_relay; cluster-alert-relay.yml,
+# files/site/alert_relay.py, docs/cluster-guard.md "Alerts"). Run as the Cluster operations
+# site's user, from its folder; its own TLS port, open to the members' addresses only: the
+# console's Caddy (where the site's pages are) runs only with a web domain, and a member needs
+# the relay in every build.
+#
+# Members are not on the TAK overlay's network with this VM (it is the members' own): they reach
+# it at its inventory address, as the monitoring agents do.
+- name: The relay's settings
+  ansible.builtin.set_fact:
+    car_on: "{{ cluster_alert_relay | default(false) | bool }}"
+    car_port: "{{ cluster_alert_relay_port | default(5012) | int }}"
+    car_address: "{{ cluster_alert_relay_address | default(ansible_host) }}"
+    car_members: "{{ groups['tak_hosts'] | default([]) }}"
+    car_secret_file: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/alert-relay.secret"
+    car_crt: "{{ cluster_ops_site_conf_dir }}/alert-relay.crt"
+    car_key: "{{ cluster_ops_site_conf_dir }}/alert-relay.key"
+    car_members_file: "{{ cluster_ops_site_conf_dir }}/alert-relay-members.json"
+
+- name: The relay
+  when: car_on | bool
+  block:
+    - name: The site's user
+      ansible.builtin.user:
+        name: "{{ cluster_ops_site_user }}"
+        system: true
+        home: "{{ cluster_ops_site_dir }}"
+        create_home: false
+        shell: /usr/sbin/nologin
+
+    - name: Its folders
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "{{ cluster_ops_site_dir }}", group: root, mode: '0755'}
+        - {path: "{{ cluster_ops_site_conf_dir }}", group: "{{ cluster_ops_site_user }}", mode: '0750'}
+
+    - name: The relay's program
+      ansible.builtin.copy:
+        src: site/alert_relay.py
+        dest: "{{ cluster_ops_site_dir }}/alert_relay.py"
+        owner: root
+        group: root
+        mode: '0644'
+      register: car_program
+
+    # Its own certificate, which the members pin: for this VM's address, made once (again only
+    # when the address changes). Not the console's: that one is renewed or replaced by the console,
+    # and every member would stop trusting the relay until the next run.
+    - name: The relay's certificate
+      ansible.builtin.shell: |
+        set -eu
+        umask 027
+        crt={{ car_crt | quote }}; key={{ car_key | quote }}
+        if [ -f "$crt" ] && [ -f "$key" ] &&
+           openssl x509 -in "$crt" -noout {{ car_check }} {{ car_address | quote }} 2>/dev/null | grep -q 'does match'; then
+          echo unchanged; exit 0
+        fi
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+          -subj '/CN=cluster-TAK alert relay' -addext "subjectAltName={{ car_san }}:{{ car_address }}" \
+          -keyout "$key.new" -out "$crt.new" 2>/dev/null
+        chgrp {{ cluster_ops_site_user | quote }} "$key.new" "$crt.new"
+        chmod 0640 "$key.new"; chmod 0644 "$crt.new"
+        mv -f "$key.new" "$key"; mv -f "$crt.new" "$crt"
+        echo changed
+      args:
+        executable: /bin/bash
+      vars:
+        car_is_ip: "{{ car_address is match('^[0-9.]+$') or ':' in car_address }}"
+        car_check: "{{ '-checkip' if car_is_ip | bool else '-checkhost' }}"
+        car_san: "{{ 'IP' if car_is_ip | bool else 'DNS' }}"
+      register: car_cert
+      changed_when: car_cert.stdout == 'changed'
+
+    # Only each secret's SHA-256 leaves the member; the relay compares against it.
+    - name: Each member's secret, as its hash
+      ansible.builtin.command: sha256sum {{ car_secret_file }}
+      delegate_to: "{{ item }}"
+      loop: "{{ car_members }}"
+      register: car_hashes
+      changed_when: false
+      failed_when: false
+      ignore_unreachable: true
+      no_log: true
+
+    # A member that cannot be reached now keeps the hash it had, so its alerts still go. Each
+    # entry carries the member's address (an IP; a name is not checked), which the relay holds
+    # its requests to.
+    - name: The members file as it was
+      ansible.builtin.slurp:
+        src: "{{ car_members_file }}"
+      register: car_prev_file
+      failed_when: false
+      no_log: true
+
+    - name: Each member's entry
+      ansible.builtin.set_fact:
+        car_entries: >-
+          {%- set prev = (car_prev_file.content | b64decode | from_json) if car_prev_file.content is defined else {} -%}
+          {%- set m = {} -%}
+          {%- for r in car_hashes.results -%}
+          {%-   set name = r.item | regex_replace('[^A-Za-z0-9._-]', '') -%}
+          {%-   set addr = hostvars[r.item].ansible_host | default('') -%}
+          {%-   set addr = addr if addr is match('^[0-9.]+$') or ':' in addr else '' -%}
+          {%-   if r.rc | default(1) == 0 and r.stdout | default('') | length >= 64 -%}
+          {%-     set _ = m.update({name: {'sha256': r.stdout.split()[0], 'addr': addr}}) -%}
+          {%-   elif name in prev -%}
+          {%-     set _ = m.update({name: prev[name] | combine({'addr': addr})}) -%}
+          {%-   endif -%}
+          {%- endfor -%}
+          {{ m }}
+      no_log: true
+
+    - name: Members without a secret yet
+      ansible.builtin.debug:
+        msg: >-
+          No alert relay secret from {{ car_missing | join(', ') }}: their alerts are refused until
+          cluster-alert-relay.yml runs on them.
+      vars:
+        car_missing: >-
+          {{ car_members | reject('in', car_entries.keys() | list) | list }}
+      when: car_missing | length > 0
+
+    - name: The members file
+      ansible.builtin.copy:
+        dest: "{{ car_members_file }}"
+        owner: root
+        group: "{{ cluster_ops_site_user }}"
+        mode: '0640'
+        content: "{{ car_entries | to_nice_json }}\n"
+      no_log: true
+
+    - name: The relay's unit
+      ansible.builtin.template:
+        src: cluster-alert-relay.service.j2
+        dest: /etc/systemd/system/cluster-alert-relay.service
+        owner: root
+        group: root
+        mode: '0644'
+      register: car_unit
+
+    - name: Its rules now
+      ansible.builtin.command: ufw status
+      register: car_ufw
+      changed_when: false
+
+    - name: Members no longer in the inventory lose access
+      community.general.ufw:
+        rule: allow
+        src: "{{ item }}"
+        port: "{{ car_port | string }}"
+        proto: tcp
+        delete: true
+      loop: >-
+        {{ car_ufw.stdout_lines | select('search', '# cluster alert relay')
+           | map('split') | map(attribute=2) | unique
+           | difference(car_members | map('extract', hostvars, 'ansible_host') | list) }}
+
+    - name: The members, and nobody else, reach it
+      community.general.ufw:
+        rule: allow
+        src: "{{ hostvars[item].ansible_host }}"
+        port: "{{ car_port | string }}"
+        proto: tcp
+        comment: cluster alert relay
+      loop: "{{ car_members }}"
+
+    - name: It runs
+      ansible.builtin.systemd_service:
+        name: cluster-alert-relay
+        enabled: true
+        state: "{{ 'restarted' if car_program is changed or car_cert is changed or car_unit is changed else 'started' }}"
+        daemon_reload: "{{ car_unit is changed }}"
+
+    - name: It answers
+      ansible.builtin.uri:
+        url: "https://127.0.0.1:{{ car_port }}/"
+        validate_certs: false
+        status_code: 404
+      register: car_up
+      until: car_up.status == 404
+      retries: 10
+      delay: 2
+
+- name: No relay (cluster_alert_relay false)
+  when: not car_on | bool
+  block:
+    - name: Stopped
+      ansible.builtin.systemd_service:
+        name: cluster-alert-relay
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Its files go
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/cluster-alert-relay.service
+        - "{{ car_members_file }}"
+        - "{{ car_crt }}"
+        - "{{ car_key }}"
+        - "{{ cluster_ops_site_dir }}/alert_relay.py"
+      register: car_gone
+
+    - name: systemd forgets it
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: car_gone is changed
+
+    - name: Its rules now
+      ansible.builtin.command: ufw status
+      register: car_ufw
+      changed_when: false
+      failed_when: false
+
+    - name: Its rules go
+      community.general.ufw:
+        rule: allow
+        src: "{{ item }}"
+        port: "{{ car_port | string }}"
+        proto: tcp
+        delete: true
+      loop: >-
+        {{ car_ufw.stdout_lines | default([]) | select('search', '# cluster alert relay')
+           | map('split') | map(attribute=2) | unique | list }}
