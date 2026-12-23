@@ -1,0 +1,12 @@
+---
+# The member's part for the TAK cluster guard (roles/tak_cluster_guard): its role, the components
+# it runs, its Ignite unit and every member's NATS server, in /etc/tak-cluster-guard/cluster.json.
+- name: Which Guard Dog this member has
+  ansible.builtin.include_role:
+    name: tak_cluster_guard
+    tasks_from: detect
+
+- name: Its cluster.json
+  ansible.builtin.include_role:
+    name: tak_cluster_guard
+    tasks_from: config

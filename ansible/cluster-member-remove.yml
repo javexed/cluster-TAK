@@ -6,13 +6,13 @@
 #
 # 1. refused: the primary, the last secondary, or any other member not healthy
 # 2. the load balancers drop its backends: no new client goes to it
-# 3. the member drains (Guard Dog's stop: its clients reconnect to the others through the
+# 3. the member drains (the cluster guard's stop: its clients reconnect to the others through the
 #    cluster address), its Ignite server stops (the grid carries on with the others), and its
 #    NATS server, Ignite server and member start are disabled: a reboot does not bring it back
 # 4. the other members stop counting it: overlay peers, NATS routes (reloaded), cluster.json,
 #    firewall rules
 # 5. if it ran the second config service, the next secondary takes that over (restarted alone)
-# 6. every remaining member's Guard Dog sees the smaller cluster, healthy
+# 6. every remaining member's cluster guard sees the smaller cluster, healthy
 #
 # Then remove its VM (tofu: its address from tak_secondary_ips), regenerate the inventory
 # (inventory-from-outputs.sh) and run site.yml: the database's access list, Nuthatch, the
@@ -38,9 +38,9 @@
   gather_facts: false
   become: true
   tasks:
-    - name: Guard Dog says so
+    - name: The cluster guard says so
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
       changed_when: false
 
 # First, so no new client is sent to it; HAProxy's reload keeps its open sessions until the
@@ -63,18 +63,19 @@
     - name: Its part (cluster.json)
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
 
-    - name: Stop its TAK (Guard Dog's stop; the load balancers move its clients)
+    - name: Stop its TAK (the cluster guard's stop; the load balancers move its clients)
       ansible.builtin.include_tasks: tasks/cluster_stop.yml
 
-    - name: Its member start, Ignite server and NATS server do not come back
+    - name: Its member start, watch, canary, Ignite server and NATS server do not come back
       ansible.builtin.systemd_service:
         name: "{{ item }}"
         state: stopped
         enabled: false
       loop:
-        - tak-cluster-start.service
+        - tak-cluster-guard-start.service
+        - tak-cluster-guard-watch.timer
+        - tak-cluster-guard-canary.service
         - "{{ cluster_member.ignite_unit }}.service"
-        - takclusterguard.timer
 
     - name: Its NATS server goes
       ansible.builtin.command: docker rm -f {{ tak_nats_name | default('tak-nats') }}
@@ -106,7 +107,7 @@
     - name: cluster.json
       ansible.builtin.include_role:
         name: tak_cluster
-        tasks_from: guarddog
+        tasks_from: cluster_json
 
     - name: Firewall
       ansible.builtin.include_role:
@@ -163,9 +164,9 @@
   gather_facts: false
   become: true
   tasks:
-    - name: Guard Dog counts the members left, and calls them healthy
+    - name: The cluster guard counts the members left, and calls them healthy
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/cluster
+        url: "{{ (tak_cluster_health_url | default('http://127.0.0.1:8098/health')) | regex_replace('/health$', '/cluster') }}"
         return_content: true
       register: cluster_view
       until:

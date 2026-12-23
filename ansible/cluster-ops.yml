@@ -6,8 +6,9 @@
 #
 #   ansible-playbook -i inventory/hosts.cluster.yml cluster-ops.yml
 #
-# The console listens on the VM's own address (console_port); the TAK members' consoles name
-# it in their refusals when /etc/takguard/cluster.json carries management_url.
+# The console listens on the VM's own address (console_port). A member's console refuses changes
+# to its TAK Server while infra-TAK's managed-externally marker is there (tasks/
+# infratak_managed_marker.yml; infratak_managed_marker_text can name this console).
 #
 # Then, on the management VM, an operation by hand (the Cluster operations site does the same):
 #   id=$(openssl rand -hex 8)
@@ -102,8 +103,10 @@
     - name: The firewall
       ansible.builtin.include_tasks: tasks/firewall_on.yml
 
-# Each member's Guard Dog names the console in what it refuses ("use Cluster operations at
-# ..."): management_url in /etc/takguard/cluster.json, where the member has one.
+# Only while a member's infra-TAK still has Guard Dog's cluster features (before the cluster
+# guard took over): that console names this one in what it refuses ("use Cluster operations at
+# ..."), from management_url in Guard Dog's copy of cluster.json. Once the guard has taken over,
+# that copy is gone and this does nothing.
 - name: The members know where the console is
   hosts: tak_hosts
   gather_facts: false

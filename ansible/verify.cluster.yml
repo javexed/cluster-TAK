@@ -20,8 +20,8 @@
   gather_facts: false
   tasks:
 
-    # cluster.json, Guard Dog in cluster mode, and the same role as the inventory.
-    - name: A member Guard Dog recognises
+    # cluster.json, CoreConfig in cluster mode, and the same role as the inventory.
+    - name: A member the cluster guard recognises
       ansible.builtin.include_tasks: tasks/cluster_member_check.yml
 
     - name: The members, the other members' addresses, and the cluster's address
@@ -35,28 +35,66 @@
         overlay_mtu: "{{ tak_overlay_mtu | default(1450) }}"
         cluster_address: "{{ (hostvars[groups['tak_lb'][0]].tak_lb_vip | default('')) if groups['tak_lb'] | default([]) else '' }}"
 
-    # Guard Dog's own verdict, the one the load balancers act on: TAK up, 8089 and 8443
-    # listening, the database reachable, NATS linked, this member in the grid.
-    - name: Guard Dog - read this member's health
+    # The cluster guard's own verdict, the one the load balancers act on: TAK up, 8089 and 8443
+    # listening, not draining, in the majority, NATS linked, this member in the grid, CoT
+    # delivered.
+    - name: Cluster guard - its units
+      ansible.builtin.command: >-
+        systemctl is-active tak-cluster-guard-health.service tak-cluster-guard-start.service
+        {{ 'tak-cluster-guard-watch.timer' if tak_cluster_guard | default(true) | bool else '' }}
+      register: guard_units
+      changed_when: false
+      failed_when: false
+
+    - name: Cluster guard - they run
+      ansible.builtin.assert:
+        that: guard_units.rc == 0
+        fail_msg: >-
+          The cluster guard's units on {{ inventory_hostname }} are not all active
+          ({{ guard_units.stdout_lines }}): health, start{{ ' and watch' if tak_cluster_guard | default(true) | bool else '' }}.
+          Run site.yml --tags guard.
+        quiet: true
+
+    - name: Cluster guard - read this member's health
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
       register: health
       failed_when: false
 
-    - name: Guard Dog - this member is healthy
+    - name: Cluster guard - this member is healthy
       ansible.builtin.assert:
         that: health.json.healthy | default(false)
         fail_msg: >-
-          Guard Dog calls {{ inventory_hostname }} unhealthy, so the load balancers send it
+          The cluster guard calls {{ inventory_hostname }} unhealthy, so the load balancers send it
           nothing. Failing: {{ ((health.json | default({})) | dict2items | rejectattr('value') | map(attribute='key') | join(', '))
-          or (health.msg | default('no answer on 8080')) }}.
+          or (health.msg | default('no answer on ' ~ (tak_cluster_guard_port | default(8098)))) }}.
         quiet: true
+
+    - name: Cluster guard - read what its watch found
+      ansible.builtin.uri:
+        url: "{{ (tak_cluster_health_url | default('http://127.0.0.1:8098/health')) | regex_replace('/health$', '/cluster') }}"
+      register: guard_view
+      failed_when: false
+      when: tak_cluster_guard | default(true) | bool
+
+    - name: Cluster guard - in the majority, with CoT delivered
+      ansible.builtin.assert:
+        that:
+          - guard_view.json.quorum_ok | default(false)
+          - guard_view.json.delivery_ok | default(false)
+          - guard_view.json.delivery | default('') in (['ok'] if guarddog_canary | default(true) | bool else ['ok', 'off'])
+        fail_msg: >-
+          The cluster guard's watch on {{ inventory_hostname }} reports quorum_ok={{ guard_view.json.quorum_ok | default('?') }},
+          delivery={{ guard_view.json.delivery | default('?') }} (members reachable {{ guard_view.json.reachable | default('?') }} of
+          {{ guard_view.json.members | default('?') }}; canary seq {{ guard_view.json.canary_seq | default('?') }}).
+        quiet: true
+      when: tak_cluster_guard | default(true) | bool
 
     - name: TAK - this member's components are running
       ansible.builtin.shell: |
-        source /opt/tak-guarddog/_gd-tak-lib.sh
+        . {{ tak_cluster_guard_dir | default('/opt/tak-cluster-guard') }}/lib.sh
         for c in {{ cluster_member.components | join(' ') }}; do
-          pgrep -f "$(gd_tak_component_pattern "$c")" >/dev/null || echo "$c"
+          pgrep -f "$(tcg_component_pattern "$c")" >/dev/null || echo "$c"
         done
       args:
         executable: /bin/bash
@@ -178,14 +216,14 @@
       vars:
         san: "{{ (certs.stdout_lines[1] | default('')) ~ ',' }}"
 
-    # Guard Dog's cluster checks run on takclusterguard.timer: a timer with nothing left to
+    # The cluster guard's checks run on tak-cluster-guard-watch.timer: a timer with nothing left to
     # fire never checks again, and /health keeps the last answer (lab: a member cut off the
     # overlay stayed in the load balancers). While a check is running, the timer shows no next
     # run until the service exits (about a second), so a read can land in that gap: read again
     # for up to a minute before calling the timer dead.
-    - name: Guard Dog - when its cluster check runs next
+    - name: Cluster guard - when its watch runs next
       ansible.builtin.command: >-
-        systemctl show takclusterguard.timer -p ActiveState -p NextElapseUSecMonotonic
+        systemctl show tak-cluster-guard-watch.timer -p ActiveState -p NextElapseUSecMonotonic
       register: cluster_timer
       changed_when: false
       retries: 12
@@ -194,25 +232,29 @@
         'ActiveState=active' in cluster_timer.stdout_lines
         and 'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines
       failed_when: false
+      when: tak_cluster_guard | default(true) | bool
 
-    - name: Guard Dog - what its check service is doing
-      ansible.builtin.command: systemctl show takclusterguard.service -p ActiveState -p ExecMainStartTimestamp
+    - name: Cluster guard - what its watch service is doing
+      ansible.builtin.command: systemctl show tak-cluster-guard-watch.service -p ActiveState -p ExecMainStartTimestamp
       register: cluster_guard_service
       changed_when: false
-      when: >-
-        'ActiveState=active' not in cluster_timer.stdout_lines
-        or 'NextElapseUSecMonotonic=infinity' in cluster_timer.stdout_lines
+      when:
+        - tak_cluster_guard | default(true) | bool
+        - >-
+          'ActiveState=active' not in cluster_timer.stdout_lines
+          or 'NextElapseUSecMonotonic=infinity' in cluster_timer.stdout_lines
 
-    - name: Guard Dog - its cluster check is due
+    - name: Cluster guard - its watch is due
       ansible.builtin.assert:
         that:
           - "'ActiveState=active' in cluster_timer.stdout_lines"
           - "'NextElapseUSecMonotonic=infinity' not in cluster_timer.stdout_lines"
         fail_msg: >-
-          takclusterguard.timer on {{ inventory_hostname }} has had no next run for a minute
+          tak-cluster-guard-watch.timer on {{ inventory_hostname }} has had no next run for a minute
           ({{ cluster_timer.stdout_lines }}; service: {{ cluster_guard_service.stdout_lines | default([]) }}):
-          Guard Dog no longer checks this member, and its /health is stale.
+          the cluster guard no longer checks this member, and its /health is stale.
         quiet: true
+      when: tak_cluster_guard | default(true) | bool
 
     # cluster_user_store: directory - TAK signs in through Authentik on the management VM
     # (cluster-ldap.yml); file - through the user file only.
@@ -391,7 +433,7 @@
           - pg_up | length == 1 or not stats.content is search('^pg_primary,', multiline=true)
         fail_msg: >-
           {{ inventory_hostname }}: TAK servers not UP {{ tak_down }}; pg_primary UP {{ pg_up }}.
-          A member's Guard Dog health says why it is out.
+          A member's cluster guard health (/health) says why it is out.
         quiet: true
       vars:
         rows: "{{ stats.content.splitlines() | reject('match', '#') | map('split', ',') | list }}"

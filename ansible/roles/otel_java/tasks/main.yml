@@ -122,9 +122,9 @@
       retries: 18
       delay: 10
 
-    - name: Guard Dog's health
+    - name: The cluster guard's health
       ansible.builtin.uri:
-        url: http://127.0.0.1:8080/health
+        url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
       register: otel_java_health
       until: otel_java_health.status == 200
       retries: 30

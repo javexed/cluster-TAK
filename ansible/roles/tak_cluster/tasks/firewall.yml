@@ -1,6 +1,6 @@
 ---
-# A member's firewall rules and fail2ban. (Its infra-TAK console stays: with cluster support it
-# refuses what would break the cluster and names the management VM's console instead.)
+# A member's firewall rules and fail2ban. (Its infra-TAK console stays: the managed-externally
+# marker makes it refuse what would change this host's TAK Server on its own.)
 - name: Firewall - what a member serves
   community.general.ufw:
     rule: allow
@@ -12,11 +12,13 @@
     {{ [{'port': '22', 'proto': 'tcp', 'why': 'ssh'},
         {'port': '8089', 'proto': 'tcp', 'why': 'TAK clients (TLS)'},
         {'port': '8443', 'proto': 'tcp', 'why': 'TAK web/API'},
-        {'port': '8446', 'proto': 'tcp', 'why': 'TAK cert enrolment'}]
-       + (tak_health_from | map('community.general.dict_kv', 'src')
-          | map('combine', {'port': '8080', 'proto': 'tcp', 'why': 'Guard Dog health for the load balancers'}) | list) }}
+        {'port': '8446', 'proto': 'tcp', 'why': 'TAK cert enrolment'}] }}
   loop_control:
     label: "{{ item.why }} {{ item.src | default('') }}"
+
+# The load balancers' health check goes to the cluster guard (roles/tak_cluster_guard opens its
+# port). Earlier versions opened Guard Dog's 8080 to them; that rule is left as it was (Guard Dog
+# still answers there), and removing it is safe once every load balancer checks the guard.
 
 # Every client connection reaches a member through a load balancer, so a TAK jail would see
 # a load balancer as the client: one ban there cuts off every client behind it. infra-TAK

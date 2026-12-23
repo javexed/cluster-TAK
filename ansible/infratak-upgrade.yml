@@ -1,10 +1,9 @@
 ---
 # Upgrade infra-TAK on a TAK Server cluster, one host at a time.
 #
-# A cluster's consoles run infra-TAK with the cluster's additions (Guard Dog's cluster check,
-# which the load balancers go by; Cluster operations on the management VM). The console's own
-# Update Now installs takwerx's newest release without them, so on a cluster it is refused;
-# this is the way to upgrade instead.
+# A member's console refuses its own Update Now (infra-TAK's managed-externally marker,
+# tasks/infratak_managed_marker.yml): infra-TAK moves on every member together, pinned, and this
+# is the way to do it.
 #
 #   1. Snapshot the TAK members and the management VM (this playbook cannot).
 #   2. Point infratak_version (and infratak_version_str) in 90-site.yml at the new build.
@@ -14,8 +13,13 @@
 # Only when the cluster is whole, then: the TAK secondaries one by one, the primary, and the
 # management VM last. On each: the console moves to the pinned build (tasks/infratak_upgrade_host.yml:
 # its libraries first, then the checkout and a console restart); on a member Guard Dog is then
-# deployed again from the new console, and the cluster must be whole before the next host.
-# TAK Server itself is not restarted. The first failure stops the run, the hosts not yet upgraded
+# deployed again from the new console, the TAK cluster guard (roles/tak_cluster_guard) installed
+# again, and the cluster must be whole before the next host. TAK Server itself is not restarted.
+#
+# A cluster built before the guard, on an infra-TAK whose Guard Dog had the cluster features: the
+# first play installs the guard on every member (its /health only; that Guard Dog still runs the
+# member), each member's guard takes over once its console has moved to a release without those
+# features, and the load balancers switch their health check to the guard at the end. The first failure stops the run, the hosts not yet upgraded
 # left as they were; each host prints its way back.
 
 - name: infra-TAK upgrade - is the cluster whole
@@ -32,6 +36,10 @@
           the console's Update Now.
         quiet: true
       run_once: true
+
+    - name: The TAK cluster guard (its /health first, on a cluster built before it)
+      ansible.builtin.include_role:
+        name: tak_cluster_guard
 
     - name: The cluster is whole
       ansible.builtin.include_tasks: tasks/os_patch_cluster_whole.yml
@@ -68,6 +76,12 @@
     - name: infra-TAK's managed-externally marker
       ansible.builtin.include_tasks: tasks/infratak_managed_marker.yml
 
+    # After the console moved: where its Guard Dog no longer has the cluster features, the
+    # guard's start and watch take over here.
+    - name: The TAK cluster guard
+      ansible.builtin.include_role:
+        name: tak_cluster_guard
+
     - name: The cluster is whole again
       ansible.builtin.include_tasks: tasks/os_patch_cluster_whole.yml
 
@@ -88,3 +102,11 @@
     - name: Move the console
       ansible.builtin.include_tasks: tasks/infratak_upgrade_host.yml
 
+# Every member has the guard now: the load balancers check its /health (a cluster built before
+# the guard checked Guard Dog's 8080 until here).
+- name: infra-TAK upgrade - the load balancers check the cluster guard
+  hosts: tak_lb
+  become: true
+  roles:
+    - role: tak_lb
+      when: cluster_mode | default(false) | bool
