@@ -50,20 +50,18 @@
       infratak_version_str.
   when: infratak_enforce_version | bool
 
-# A cluster needs from infra-TAK: with the cluster guard (tak_cluster_guard), Guard Dog standing
-# down on the managed-externally marker; without it, Guard Dog's own cluster check (without it,
-# the load balancers see no healthy member). And the Cluster operations page on the management VM
-# unless this deployment's own site serves it (cluster_ops_site). configure.sh checks the source
-# when it asks; this checks what was cloned.
+# A cluster needs from infra-TAK: Guard Dog standing down on the managed-externally marker (the
+# cluster guard starts and judges the member, with or without its watch: tak_cluster_guard). And
+# the Cluster operations page on the management VM unless this deployment's own site serves it
+# (cluster_ops_site). configure.sh, tasks/infratak_upgrade_host.yml and this check the same
+# things: configure.sh the source when it asks, this what was cloned.
 - name: Look for infra-TAK's cluster support
   ansible.builtin.command:
     argv: >-
       {{ ['grep', '-q', 'gd_tak_managed_externally', infratak_install_dir ~ '/scripts/guarddog/_gd-tak-lib.sh']
          if item == 'marker' else ['test', '-e', infratak_install_dir ~ '/' ~ item] }}
   loop: >-
-    {{ (['marker'] if tak_cluster_guard | default(true) | bool
-        else ['scripts/guarddog/tak-cluster-watch.sh'])
-       + ([] if cluster_ops_site | default(true) | bool else ['cluster_ops.py']) }}
+    {{ ['marker'] + ([] if cluster_ops_site | default(true) | bool else ['cluster_ops.py']) }}
   register: cluster_support
   failed_when: false
   changed_when: false

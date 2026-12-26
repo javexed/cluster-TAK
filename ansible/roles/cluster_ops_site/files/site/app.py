@@ -161,7 +161,9 @@ def monitoring_page(tool_id):
     if tool is None:
         abort(404)
     return render_template('monitoring.html', base=PREFIX, cluster=conf['cluster'], user=_user(),
-                           tools=conf['monitoring'], tool=tool, about=ABOUT[tool['id']])
+                           tools=conf['monitoring'], tool=tool,
+                           # A tool the list names that this site has no words for.
+                           about=ABOUT.get(tool['id'], f"{tool.get('label') or tool['id']}, a monitoring tool of the cluster."))
 
 
 # --- API -------------------------------------------------------------------------------------

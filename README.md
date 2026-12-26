@@ -11,9 +11,10 @@ behind two load balancers, a management VM with the Cluster operations site, and
 Proxmox a Patroni database and an observability VM. On Proxmox the scripts build the cluster
 end to end (`iac/proxmox/README.md`, "Building a cluster"); its parts are lab-tested (design and
 results in `docs/cluster-ops-design.md`). It needs infra-TAK with cluster support, which
-`configure.sh` asks for: branch
-[`cluster/v10.4.15`](https://github.com/javexed/infra-TAK/tree/cluster/v10.4.15) of
-`javexed/infra-TAK`, the cluster work on infra-TAK v10.4.15-alpha, until upstream has it. The Azure cluster (`main.cluster.example.bicepparam`) is written but
+`configure.sh` asks for: Guard Dog standing down on the managed-externally marker
+(`gd_tak_managed_externally`). It offers branch
+[`upstream/tak-managed-externally-dev`](https://github.com/javexed/infra-TAK/tree/upstream/tak-managed-externally-dev)
+of `javexed/infra-TAK`, that one change on a current infra-TAK, until upstream has it. The Azure cluster (`main.cluster.example.bicepparam`) is written but
 has not been built.
 
 ## Layout
@@ -255,7 +256,8 @@ only thing standing between you and a schemaless server.
   sites, and sends a renewed web certificate to the members hourly: what the console of the
   infra-TAK cluster build did itself. It needs Caddy on the management VM (`web_cert_mode` not
   `self-signed`); without it there is no page, and operations are started by hand
-  (`cluster-ops.yml`'s header).
+  (`cluster-ops.yml`'s header). Anyone Authentik lets into the console can run every cluster
+  operation: limit who that is in Authentik.
 - **`cluster_alert_relay` (Ansible, cluster builds)** — `true` while the members' infra-TAK
   consoles are stopped (`infratak_member_console: false`): Guard Dog's and the cluster guard's
   alerts on each member go to a small forwarder on `127.0.0.1:5011` (systemd drop-ins set

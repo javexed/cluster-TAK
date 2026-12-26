@@ -70,11 +70,20 @@
           or (health.msg | default('no answer on ' ~ (tak_cluster_guard_port | default(8098)))) }}.
         quiet: true
 
+    # Right after a build the canary has only just got its certificate: the watch starts it on a
+    # later run, and delivery reads off or unknown until it has sent and seen its own messages.
+    # Read again for up to three minutes before calling it a failure.
     - name: Cluster guard - read what its watch found
       ansible.builtin.uri:
         url: "{{ (tak_cluster_health_url | default('http://127.0.0.1:8098/health')) | regex_replace('/health$', '/cluster') }}"
       register: guard_view
       failed_when: false
+      retries: 18
+      delay: 10
+      until: >-
+        (guard_view.json | default({})).quorum_ok | default(false)
+        and (guard_view.json | default({})).delivery_ok | default(false)
+        and (guard_view.json | default({})).delivery | default('') in (['ok'] if guarddog_canary | default(true) | bool else ['ok', 'off'])
       when: tak_cluster_guard | default(true) | bool
 
     - name: Cluster guard - in the majority, with CoT delivered

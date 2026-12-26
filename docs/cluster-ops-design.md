@@ -300,9 +300,9 @@ last secondary and when another member is unhealthy. The load balancers drop it 
 drains with the cluster guard's stop; its member start, watch, canary, Ignite server and NATS server are stopped and
 disabled; the others drop it from their overlay, NATS routes, `cluster.json` and firewall; if it
 ran the second config service, the next secondary takes that over (restarted alone); and every
-remaining member's Guard Dog must see the smaller cluster, healthy. While its Ignite server is
-gone but the others still count it, nothing drains: Guard Dog fails the grid check only on a
-strict minority.
+remaining member's cluster guard must count the smaller cluster, reach all of it, and see its
+Ignite grid and NATS link healthy. While its Ignite server is gone but the others still count it,
+nothing drains: the guard fails the grid check only on a strict minority.
 
 **Lab (2026-12-07):** a fifth member added to the running four and removed again, with the
 cluster's address answering on every 2-second sample and no TAK, Ignite or NATS process on the
