@@ -10,3 +10,37 @@ tak_cluster_guard_alert_email: "{{ guarddog_alert_email | default('') }}"
 # How long a planned stop waits after /health turns 503 (0-60 s): long enough for the load
 # balancers' checks (every 2 s, 2 in a row) to take the member out.
 tak_cluster_guard_drain_seconds: 10
+
+# With the cluster alert relay (cluster_alert_relay, cluster-alert-relay.yml): Guard Dog's units
+# whose scripts send alerts (send-alert-email.sh, sms_send.py), from infra-TAK's Guard Dog deploy
+# (app.py run_guarddog_deploy). Each gets a drop-in pointing CONSOLE_PORT at the member's
+# forwarder; one for a unit this member does not have is harmless.
+tak_cluster_guard_alert_units:
+  - tak8089guard.service
+  - takoomguard.service
+  - takdiskguard.service
+  - takdiskioguard.service
+  - takswapreclaim.service
+  - taknetguard.service
+  - takrelayguard.service
+  - takprocessguard.service
+  - takcertguard.service
+  - takintcaguard.service
+  - takjvmguard.service
+  - taksessionguard.service
+  - takrestartwatch.service
+  - tak-post-start.service
+  - takremotedbguard.service
+  - takremotedbauthguard.service
+  - takcotdbguard.service
+  - takautovacuum.service
+  - takdbrepack.service
+  - takretentionguard.service
+  - takdbguard.service
+  - takauthentikguard.service
+  - takmediamtxguard.service
+  - taknoderedguard.service
+  - takfeedsourceguard.service
+  - takcloudtakguard.service
+  - taktakportalguard.service
+  - takfedhubguard.service

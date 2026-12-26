@@ -65,11 +65,9 @@
         quiet: true
       when: infratak_enforce_version | bool
 
-    # The same files roles/infratak looks for. With the cluster guard (tak_cluster_guard), Guard
-    # Dog only has to stand down on the managed-externally marker (gd_tak_managed_externally);
-    # without the guard, the build needs Guard Dog's own cluster check (the load balancers go by
-    # it). Unless the deployment's own Cluster operations site serves it (cluster_ops_site), the
-    # build also needs Cluster operations.
+    # The same files roles/infratak looks for: Guard Dog standing down on the managed-externally
+    # marker (gd_tak_managed_externally), and, unless the deployment's own Cluster operations
+    # site serves it (cluster_ops_site), Cluster operations.
     - name: The new build has what this cluster needs
       ansible.builtin.command:
         argv: >-
@@ -79,9 +77,7 @@
                           ['cat-file', '-e', infratak_upgrade_to ~ ':' ~ item]) }}
       become_user: "{{ infratak_console_user }}"
       loop: >-
-        {{ (['marker'] if tak_cluster_guard | default(true) | bool
-            else ['scripts/guarddog/tak-cluster-watch.sh'])
-           + ([] if cluster_ops_site | default(false) | bool else ['cluster_ops.py']) }}
+        {{ ['marker'] + ([] if cluster_ops_site | default(true) | bool else ['cluster_ops.py']) }}
       register: _itup_cluster_files
       failed_when: false
       changed_when: false

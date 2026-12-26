@@ -24,7 +24,10 @@ jobs:
           set -e
           apt-get update -qq && apt-get install -y -qq shellcheck unzip >/dev/null
           pip install -q ansible-core
-          ansible-galaxy collection install -r ansible/requirements.yml >/dev/null
+          for i in 1 2 3 4 5; do   # Galaxy answers 503 now and then
+            ansible-galaxy collection install -r ansible/requirements.yml >/dev/null && break
+            [ $i -lt 5 ] && sleep 30 || exit 1
+          done
           curl -fsSL -o /tmp/tofu.zip "https://github.com/opentofu/opentofu/releases/download/v${TOFU_VERSION}/tofu_${TOFU_VERSION}_linux_amd64.zip"
           unzip -q -o /tmp/tofu.zip tofu -d /usr/local/bin
           curl -fsSL -o /usr/local/bin/bicep "https://github.com/Azure/bicep/releases/download/${BICEP_VERSION}/bicep-linux-x64"

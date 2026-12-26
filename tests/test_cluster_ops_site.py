@@ -312,6 +312,13 @@ class App(unittest.TestCase):
                                 headers=dict(self.ok, **{'X-Cluster-Ops': '1'}))
             self.assertEqual(r.status_code, 409)
 
+    def test_a_monitoring_tool_without_its_own_words_still_has_a_page(self):
+        conf = dict(self.conf(), monitoring=[{'id': 'other', 'label': 'Other', 'url': 'https://other.example.com/'}])
+        with mock.patch.object(cluster_ops, 'load', return_value=conf):
+            page = self.c.get('/cluster/monitoring/other', headers=self.ok)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn(b'Other, a monitoring tool of the cluster.', page.data)
+
     def test_no_list_no_page(self):
         with mock.patch.object(cluster_ops, 'load', return_value=None):
             self.assertEqual(self.c.get('/cluster/', headers=self.ok).status_code, 404)

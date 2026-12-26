@@ -441,28 +441,30 @@ ask_lab_dns() {
 # ask_infratak_source
 #
 # Where a cluster's infra-TAK comes from. A cluster needs one with cluster support: Guard Dog
-# watching the cluster on every member, and the Cluster operations page on the management VM.
-# The release 10-defaults.yml pins has neither yet, so this asks for a repository and a branch
-# or tag, and checks them now with a shallow clone rather than halfway through the build.
+# standing down on the managed-externally marker (gd_tak_managed_externally), so the cluster
+# guard alone starts and judges each member. (The Cluster operations page is this repository's
+# own site, cluster_ops_site.) The release 10-defaults.yml pins does not have it yet, so this
+# asks for a repository and a branch or tag, and checks them now with a shallow clone rather
+# than halfway through the build: the same check as roles/infratak and
+# tasks/infratak_upgrade_host.yml.
 # Sets INFRATAK_REPO, INFRATAK_REF and INFRATAK_VERSION_STR for the caller to save and to
 # write with
 #   set_site_var infratak_repo "\"$INFRATAK_REPO\""   (and infratak_version, infratak_version_str)
 # A single server keeps the pinned release: the caller does not ask, and unsets the three.
-# Offered when there is no earlier answer: the public branch with the cluster work on
-# infra-TAK v10.4.15-alpha (the series offered upstream), the one this repository's cluster
-# was tested on.
+# Offered when there is no earlier answer: the public branch with the marker on a current
+# infra-TAK (the change offered upstream), without the old fork's Guard Dog cluster features.
 INFRATAK_CLUSTER_REPO_DEFAULT="https://github.com/javexed/infra-TAK.git"
-INFRATAK_CLUSTER_REF_DEFAULT="cluster/v10.4.15"
+INFRATAK_CLUSTER_REF_DEFAULT="upstream/tak-managed-externally-dev"
 ask_infratak_source() {
   local root="${REPO_ROOT:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}"
   local defaults="$root/ansible/inventory/group_vars/all/10-defaults.yml" tmp version keep
   local pinned_repo pinned_ref
   pinned_repo="$(sed -nE 's/^infratak_repo:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
   pinned_ref="$(sed -nE 's/^infratak_version:[[:space:]]*"?([^"]*)"?.*/\1/p' "$defaults" 2>/dev/null || true)"
-  note "A cluster needs infra-TAK with cluster support: Guard Dog watching the cluster on every"
-  note "member, and the Cluster operations page. The pinned release ($pinned_ref) has neither"
-  note "yet: give a repository and branch or tag that does. Offered: $INFRATAK_CLUSTER_REF_DEFAULT"
-  note "of $INFRATAK_CLUSTER_REPO_DEFAULT, the cluster work on infra-TAK v10.4.15-alpha."
+  note "A cluster needs infra-TAK with cluster support: Guard Dog standing down on the"
+  note "managed-externally marker, so the cluster guard runs each member. The pinned release"
+  note "($pinned_ref) does not have it yet: give a repository and branch or tag that does."
+  note "Offered: $INFRATAK_CLUSTER_REF_DEFAULT of $INFRATAK_CLUSTER_REPO_DEFAULT."
   while true; do
     ask INFRATAK_REPO "infra-TAK repository (git URL)" "${INFRATAK_REPO:-$INFRATAK_CLUSTER_REPO_DEFAULT}"
     ask INFRATAK_REF "Branch or tag" "${INFRATAK_REF:-$INFRATAK_CLUSTER_REF_DEFAULT}"
@@ -477,7 +479,13 @@ ask_infratak_source() {
       return 0
     fi
     version="$(sed -nE 's/^VERSION[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$tmp/infra-TAK/app.py" | head -1)"
-    if [[ -f "$tmp/infra-TAK/scripts/guarddog/tak-cluster-watch.sh" && -f "$tmp/infra-TAK/cluster_ops.py" ]]; then
+    if grep -q gd_tak_managed_externally "$tmp/infra-TAK/scripts/guarddog/_gd-tak-lib.sh" 2>/dev/null; then
+      # The old fork's Guard Dog would start and watch the members itself: the guard then waits
+      # (roles/tak_cluster_guard, detect.yml) until infratak-upgrade.yml moves to a build without it.
+      if [[ -f "$tmp/infra-TAK/scripts/guarddog/tak-cluster-watch.sh" ]]; then
+        note "It still has the old fork's Guard Dog cluster features: the cluster guard waits until"
+        note "infratak-upgrade.yml moves the members to a build without them."
+      fi
       rm -rf -- "$tmp"
       INFRATAK_VERSION_STR="$version"
       good "infra-TAK ${version:-of unknown version}, with cluster support."

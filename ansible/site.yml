@@ -363,6 +363,12 @@
   ansible.builtin.import_playbook: cluster-ops.yml
   tags: [cluster]
 
+# The members' alerts through the management VM's console (cluster_alert_relay): their own
+# consoles are stopped (above). After the console and its firewall on the management VM.
+- name: The members' alert relay
+  ansible.builtin.import_playbook: cluster-alert-relay.yml
+  tags: [cluster]
+
 # The certificate verify.cluster.yml's delivery check connects with (verify_delivery).
 - name: The delivery check
   ansible.builtin.import_playbook: cluster-delivery-check.yml
