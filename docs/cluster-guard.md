@@ -96,7 +96,7 @@ move.
 `infratak-upgrade.yml` does it on a running cluster, a member at a time:
 
 1. The first play installs the guard on every member. While the member's infra-TAK still has
-   Guard Dog's cluster features (`/opt/infratak/scripts/guarddog/tak-cluster-watch.sh`), only the
+   Guard Dog's cluster features (`scripts/guarddog/tak-cluster-watch.sh` in the console's folder), only the
    guard's `/health` runs (it reads Guard Dog's watch state meanwhile); that Guard Dog keeps
    starting and watching the member.
 2. Each member's console moves to the pinned infra-TAK, Guard Dog is deployed from it, the marker
