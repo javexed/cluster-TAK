@@ -94,7 +94,10 @@ def watch_checks(now=None):
     age = _age(state, now)
     if age is None:
         return {}
-    if state.get('restarting') is True and -STATE_MAX_AGE_S <= age <= RESTART_MAX_AGE_S:
+    # One only about to (claiming) still serves, and may give way to another: all of them at 503 for
+    # those seconds would leave the load balancers nothing.
+    if (state.get('restarting') is True and state.get('claiming') is not True
+            and -STATE_MAX_AGE_S <= age <= RESTART_MAX_AGE_S):
         return {'not_restarting': False}
     if abs(age) > STATE_MAX_AGE_S:          # stale, or from ahead of a clock stepped back
         return {}

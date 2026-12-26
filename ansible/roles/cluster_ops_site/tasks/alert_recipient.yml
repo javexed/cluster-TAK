@@ -29,6 +29,7 @@
     - car_recipient_save | default(true) | bool
     - not car_recipient_set | bool
     - guarddog_alert_email | default('', true) | length > 0
+    - not ansible_check_mode
   block:
     - name: Log in to the management console
       ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
@@ -43,10 +44,18 @@
           alert_email: "{{ guarddog_alert_email }}"
           server_nickname: "{{ car_nickname }}"
         validate_certs: false
+        status_code: [200, 400]
       register: car_saved
-      changed_when: true
-      failed_when: not ((car_saved.json | default({})).success | default(false))
-      no_log: true
+      changed_when: (car_saved.json | default({})).success | default(false)
+      no_log: true                 # the request carries the session
+
+    - name: The console took it
+      ansible.builtin.assert:
+        that: (car_saved.json | default({})).success | default(false)
+        fail_msg: >-
+          The management console did not take guarddog_alert_email as its Guard Dog recipient:
+          {{ (car_saved.json | default({})).error | default('no reason given') }}
+        quiet: true
 
     - name: It has one now
       ansible.builtin.set_fact:

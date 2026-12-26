@@ -160,6 +160,7 @@
       delay: 3
 
     - name: It does
+      when: not ansible_check_mode
       ansible.builtin.assert:
         that:
           - (caf_check.json | default({})).error | default('') == 'no subject'

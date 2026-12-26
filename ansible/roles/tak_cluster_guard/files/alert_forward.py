@@ -204,7 +204,7 @@ class Server(ThreadingHTTPServer):
 
 
 def send_sms_cli(subject, body_file, port):
-    """The cluster guard's text, through the running forwarder (exit 0 sent, 3 not)."""
+    """The cluster guard's text, through the running forwarder (exit 0 sent, 3 not or held)."""
     try:
         with open(body_file, encoding='utf-8', errors='replace') as f:
             body = f.read()
@@ -215,8 +215,9 @@ def send_sms_cli(subject, body_file, port):
                                  headers={'Content-Type': 'application/json'}, method='POST')
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return 0 if resp.status == 200 else 3
-    except (urllib.error.URLError, OSError):
+            held = json.loads(resp.read(65536) or b'{}').get('held')
+            return 0 if resp.status == 200 and not held else 3
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
         return 3
 
 

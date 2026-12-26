@@ -254,7 +254,8 @@ def make_handler(relay):
             if length < 0 or length > MAX_BODY:
                 return self._send(413, {'error': 'too large'})
             raw = self.rfile.read(length)
-            status, body = relay.handle(self.path, self.headers, raw, self.client_address[0])
+            status, body = relay.handle(self.path, self.headers, raw,
+                                        self.client_address[0].removeprefix('::ffff:'))    # bound to ::
             self._send(status, body)
 
         def do_GET(self):

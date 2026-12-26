@@ -521,8 +521,6 @@
         pg_up: "{{ servers | selectattr('0', 'equalto', 'pg_primary') | selectattr('17', 'equalto', 'UP') | map(attribute='1') | list }}"
       when: tak_lb_stats | default(true) | bool
 
-# The Cluster operations site (roles/cluster_ops_site): running, nothing past it without the
-# sign-in, and the sign-in in front of it at the console's name.
 - name: Who gets the members' alerts
   hosts: "{{ cluster_ops_host_group | default('management') }}"
   gather_facts: false
@@ -547,6 +545,8 @@
         - cluster_alert_relay | default(false) | bool
         - guarddog_alert_email | default('', true) | length > 0
 
+# The Cluster operations site (roles/cluster_ops_site): running, nothing past it without the
+# sign-in, and the sign-in in front of it at the console's name.
 - name: Cluster operations site
   hosts: "{{ cluster_ops_host_group | default('management') }}"
   gather_facts: false

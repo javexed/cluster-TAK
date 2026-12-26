@@ -96,7 +96,8 @@ check (logged once; an alert after 10 minutes of waiting). A drain older than an
 it was never put back. Two members due at the same moment do not both go: each publishes that it is
 about to restart (`claiming`), looks at the others again 6 seconds later (longer than a page may
 take), and gives way to one already restarting, or to one also about to that `cluster.json` lists
-before it. A heap OOM whose restart had to wait is not forgotten. A unit that is stopped (not failed) is a planned stop, and is left alone.
+before it; `/health` does not fail for a member that is only about to. A heap OOM whose restart had
+to wait is remembered for 90 minutes. A unit that is stopped (not failed) is a planned stop, and is left alone.
 
 The restart bookkeeping fails safe. The lock is in `/run`, so a hard reset in the middle of a
 restart does not leave it behind, and one older than the longest a restart may run (30 minutes)
@@ -134,8 +135,9 @@ Guard Dog unit / tcg_alert ──POST 127.0.0.1:5011──▶ tak-cluster-alert-
   listed in `tak_cluster_guard_alert_units`); infra-TAK's files are not changed. A quiet window open
   on the member (`gd-quiet.sh`, which every planned restart, patch and upgrade here opens) holds its
   alerts in the forwarder, answered "held" as the console would: the management console knows only
-  its own window. There is no closing check of what was held as the console makes for its own; a
-  watcher whose alert was held raises it again if the fault is still there. Its senders try
+  its own window. There is no closing check of what was held as the console makes for its own. The guard, and
+  Guard Dog's watchers that keep an episode open until its alert got out, raise theirs again if the
+  fault is still there (the guard every 5 minutes, also when the relay does not answer). Its senders try
   HTTPS first: the forwarder closes a TLS hello at once, so they fall back to HTTP straight away.
   `/etc/tak-cluster-guard/alert-relay.env` points `tcg_alert` there too, for the email and the text.
 - **The member's secret**: `/etc/tak-cluster-guard/alert-relay.secret` (root, 0600), made once on
@@ -166,7 +168,9 @@ Guard Dog unit / tcg_alert ──POST 127.0.0.1:5011──▶ tak-cluster-alert-
   each a 502 with the reason: logged as "NOT SENT" and recorded as a failure (a 4xx would tell Guard
   Dog's text sender that SMS is not set up, and it records nothing). The waits nest inside Guard
   Dog's own (an email: 12 s for the console, 14 s for the relay, 15 s; a text: 7, 9, 10), and an
-  alert the other end may already have is never sent again.
+  alert the other end may already have is never sent again. When the relay comes up late in that wait
+  and the console is slow, an alert can be recorded as not sent although it went; a watcher that
+  retries then sends it twice.
 
 The management console's recipient, Email Relay, SMS settings, pause and quiet windows decide for
 every member's alerts. While that console has no recipient, `cluster-alert-relay.yml` saves

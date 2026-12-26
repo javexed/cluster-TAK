@@ -647,6 +647,65 @@ class TestWatch(GuardTest):
         self.box.run(PAGE_1=page(restarting=True))
         self.assertEqual(restarted(self.box.run(MONO='900000000')), [])
 
+    def test_what_a_dying_jvm_logs_makes_no_second_restart(self):
+        log = 'tak/logs/takserver-messaging.log'
+        self.box.write(log, 'ok\n')
+        self.box.run()
+        with open(os.path.join(self.box.stubs, 'pkill'), 'w') as f:
+            f.write('#!/bin/sh\necho "java.lang.OutOfMemoryError: Java heap space" >> "$TAK_HOME/logs/takserver-messaging.log"\n')
+        self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
+        self.assertNotEqual(restarted(self.box.run()), [])
+        for up in (5700, 6100, 7000):
+            self.assertEqual(restarted(self.box.run(uptime=up, MONO='5010000000')), [], up)
+        # A new one still counts.
+        self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
+        self.assertNotEqual(restarted(self.box.run(uptime=7100, MONO='5010000000')), [])
+
+    def test_a_heap_oom_is_not_acted_on_hours_later(self):
+        self.box.write('state/oom_bad', '%s 100 1000 api\n' % BOOT)
+        self.assertNotEqual(restarted(self.box.run(uptime=6300)), [])
+        os.unlink(os.path.join(self.box.state, 'last_restart_time'))
+        self.box.write('state/oom_bad', '%s 100 1000 api\n' % BOOT)
+        self.assertEqual(restarted(self.box.run(uptime=6500)), [])
+
+    def test_a_restart_is_announced_before_its_alert(self):
+        with open(os.path.join(self.box.gd, 'send-alert-email.sh'), 'w') as f:
+            f.write('#!/bin/sh\ncp %s/cluster-state.json %s/at-alert.json\n' % (self.box.state, self.box.root))
+        self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging')
+        with open(os.path.join(self.box.root, 'at-alert.json')) as f:
+            s = json.load(f)
+        self.assertEqual((s['restarting'], s['claiming']), (True, False))
+
+    def test_an_alert_that_did_not_get_out_is_raised_again_while_the_fault_lasts(self):
+        sender = os.path.join(self.box.gd, 'send-alert-email.sh')
+        with open(sender) as f:
+            works = f.read()
+        with open(sender, 'w') as f:
+            f.write('#!/bin/sh\necho "tried" >> %s/tried\nexit 3\n' % self.box.root)      # held, or no relay
+        cut = {'REACH': '192.0.2.3/4222'}
+        for _ in range(12):
+            self.box.run(**cut)
+        with open(os.path.join(self.box.root, 'tried')) as f:
+            self.assertEqual(f.read().count('tried'), 1)                    # not at every check
+        with open(sender, 'w') as f:
+            f.write(works)
+        for _ in range(20):
+            self.box.run(**cut)
+        self.assertEqual(self.box.alerted().count('is cut off from the cluster'), 1)
+        self.assertEqual(self.box.restarts().count('minority: reaches'), 1)
+        self.box.run()
+        self.assertEqual(self.box.alerted().count('rejoined the cluster'), 1)
+        # Over before its alert got out: nothing is said of either.
+        with open(sender, 'w') as f:
+            f.write('#!/bin/sh\nexit 3\n')
+        for _ in range(3):
+            self.box.run(**cut)
+        with open(sender, 'w') as f:
+            f.write(works)
+        for _ in range(3):
+            self.box.run()
+        self.assertEqual(self.box.alerted().count('Subject:'), 2)
+
     def test_a_file_that_is_not_there_prints_no_error(self):
         self.box.run()
         self.assertEqual(self.box.last.stderr, '')
@@ -704,10 +763,12 @@ trap "" XFSZ
 ( ulimit -f 0; bash "$TCG_DIR/watch.sh" )
 exec 9>&-; wait $catpid
 ''')
+        said = ''
         for _ in range(4):
             calls = self.box.run('full.sh', rc=None, ACTIVE='tak-ignite', FAILED='takserver-messaging')
             self.assertEqual(restarted(calls), [])
-        self.assertIn('cannot be', calls)                           # said so, in the journal
+            said += calls
+        self.assertIn('cannot be', said)                            # said so, in the journal
 
     def test_the_clock_stepped_back_holds_a_restart_for_one_cooldown_only(self):
         self.box.write('state/last_restart_time', str(int(time.time()) + 365 * 86400))
@@ -879,6 +940,12 @@ class TestHealth(unittest.TestCase):
             with self.subTest(age=age):
                 self.state(at=time.time() - age, restarting=True)
                 self.assertEqual(self.mod.run_checks()['healthy'], healthy)
+
+    def test_a_member_only_about_to_restart_still_serves(self):
+        self.state(restarting=True, claiming=True)
+        self.assertTrue(self.mod.run_checks()['healthy'])
+        self.state(restarting=True, claiming=False)
+        self.assertFalse(self.mod.run_checks()['healthy'])
 
     def test_cluster_publishes_only_its_own_fields(self):
         self.state(canary_name='takguard-canary-member-3')
