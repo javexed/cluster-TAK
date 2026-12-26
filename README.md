@@ -264,7 +264,8 @@ only thing standing between you and a schemaless server.
   Guard Dog's `CONSOLE_PORT`; infra-TAK's files are unchanged) and on, with the member's own
   secret, over TLS to a relay on the management VM (port 5012, open to the members only), which
   sends them through the management console's Email Relay and SMS, each subject prefixed with
-  the member's name. Set Guard Dog's alert recipient on the management console. See
+  the member's name. `guarddog_alert_email` becomes that console's alert recipient when
+  it has none; without either, nobody gets the alerts. See
   `docs/cluster-guard.md`, "Alerts".
 - **No load balancer, no Private Link Service.** Field devices reach the spoke directly.
   The LB only ever existed because a PLS requires a Standard LB frontend; `enableLoadBalancer`

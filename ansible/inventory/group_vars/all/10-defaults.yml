@@ -72,7 +72,8 @@ infratak_member_console: false
 # that Guard Dog's alert units are pointed at, and it sends them, with the member's own secret,
 # to the relay on the management VM (cluster_alert_relay_port, TLS, open to the members only),
 # which sends them on through the management console's Email Relay and SMS. Needs that console
-# (cluster_ops_console) and its Guard Dog alert recipient. false: the forwarders, the drop-ins
+# (cluster_ops_console); guarddog_alert_email becomes its Guard Dog alert recipient when it has
+# none. false: the forwarders, the drop-ins
 # and the relay go again.
 cluster_alert_relay: >-
   {{ cluster_mode | bool and not (infratak_member_console | bool)

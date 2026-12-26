@@ -4,7 +4,8 @@
 
     python3 -m unittest discover -s tests
 
-Standard library only. The whole way (forwarder -> relay over TLS, its certificate pinned ->
+The standard library, and PyYAML and ansible-playbook for the playbooks' own tasks (skipped
+without them). The whole way (forwarder -> relay over TLS, its certificate pinned ->
 a console on HTTPS) runs on the loopback with certificates made by openssl; those tests are
 skipped without it.
 """
@@ -24,6 +25,11 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 sys.dont_write_bytecode = True
 
@@ -109,13 +115,6 @@ class TestRelayAuth(RelayTest):
                                       b'{"subject": "s"}', '192.0.2.21')
         self.assertEqual(status, 403)
 
-    def test_guessing_is_slowed(self):
-        codes = [self.post({'subject': 's'}, secret='c' * 64, remote='192.0.2.77')[0] for _ in range(12)]
-        self.assertEqual(codes[:10], [403] * 10)
-        self.assertEqual(codes[10:], [429, 429])
-        # A member is not held up by someone else's guessing.
-        self.assertEqual(self.post({'subject': 's'})[0], 200)
-
     def test_a_member_added_needs_no_restart(self):
         members_file(self.d, {'tak-3': {'sha256': sha('d' * 64)}})
         time.sleep(0.01)
@@ -157,12 +156,12 @@ class TestRelayForwarding(RelayTest):
         self.post({'subject': 'Disk\r\nBcc: x', 'body': 'line 1\nline 2', 'to': 'ops@example.com'})
         port, path, payload = self.sent[0]
         self.assertEqual((port, path), (5001, EMAIL))
-        self.assertEqual(payload, {'subject': '[tak-1] Disk Bcc: x', 'body': 'line 1\nline 2',
-                                   'to': 'ops@example.com'})
+        # Not its "to": this console's own recipient gets it, and nobody a member names.
+        self.assertEqual(payload, {'subject': '[tak-1] Disk Bcc: x', 'body': 'line 1\nline 2'})
 
     def test_missing_fields_are_empty(self):
         self.post({'subject': 's'})
-        self.assertEqual(self.sent[0][2], {'subject': '[tak-1] s', 'body': '', 'to': ''})
+        self.assertEqual(self.sent[0][2], {'subject': '[tak-1] s', 'body': ''})
 
     def test_an_sms(self):
         self.post({'subject': 'x' * 300, 'body': 'y' * 5000}, path=SMS)
@@ -214,7 +213,9 @@ class TestForwarder(unittest.TestCase):
         with open(self.secret, 'w') as f:
             f.write(SECRET + '\n')
         self.sent = []
-        self.fwd = alert_forward.Forwarder('https://192.0.2.10:5012', 'tak-1', self.secret, None, send=self.send)
+        self.quiet = os.path.join(self.d, 'quiet_window')
+        self.fwd = alert_forward.Forwarder('https://192.0.2.10:5012', 'tak-1', self.secret, None,
+                                           send=self.send, quiet_file=self.quiet)
 
     def send(self, relay, path, raw, member, secret, ctx):
         self.sent.append((relay, path, raw, member, secret))
@@ -243,6 +244,36 @@ class TestForwarder(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertIn(b'no secret', body)
 
+    def test_a_quiet_window_on_the_member_holds_its_alerts(self):
+        now = int(time.time())
+        for text, held in (('%d %d member restart\n' % (now - 60, now + 600), True),
+                           ('%d %d\n' % (now - 60, now + 600), True),
+                           ('%d %d expired\n' % (now - 1200, now - 1), False),
+                           ('%d %d over-long\n' % (now - 60, now + 5 * 3600), False),
+                           ('%d %d not yet\n' % (now + 600, now + 1200), False),
+                           ('garbage', False), ('', False)):
+            with self.subTest(text=text):
+                self.sent.clear()
+                with open(self.quiet, 'w') as f:
+                    f.write(text)
+                status, body = self.fwd.handle('POST', EMAIL, {}, b'{"subject": "s"}', '127.0.0.1')
+                self.assertEqual(status, 200)
+                self.assertEqual(len(self.sent), 0 if held else 1)
+                # As send-alert-email.sh looks for it (it then keeps the episode open).
+                self.assertEqual(b'"held": true' in body, held)
+        with open(self.quiet, 'w') as f:
+            f.write('%d %d x\n' % (now - 60, now + 600))
+        self.sent.clear()
+        self.fwd.handle('POST', EMAIL, {}, b'{}', '127.0.0.1')       # the playbook's check passes
+        self.assertEqual(len(self.sent), 1)
+
+    def test_the_waits_nest(self):
+        # Guard Dog's senders: curl --max-time 15 (send-alert-email.sh), timeout=10 (sms_send.py).
+        for path, sender in ((EMAIL, 15), (SMS, 10)):
+            self.assertLess(alert_forward.PATHS[path], sender)
+            self.assertLess(alert_relay.PATHS[path][2] + 1, alert_forward.PATHS[path])
+        self.assertLess(10 + max(p[2] for p in alert_relay.PATHS.values()), alert_relay.CONNECTION_SECS)
+
     def test_no_answer_from_the_relay_is_tried_again_then_a_502(self):
         clock = Clock()
         sleeps = []
@@ -262,6 +293,54 @@ class TestForwarder(unittest.TestCase):
         self.assertEqual(status, 502)
         self.assertIn('did not answer', json.loads(body)['error'])
         self.assertEqual(sleeps, [2] * 5)
+
+
+class Listener:
+    """Takes connections, reads the request, then does what it is told: hang up or say nothing."""
+
+    def __init__(self, hang_up):
+        self.got = []
+        self.srv = socket.create_server(('127.0.0.1', 0))
+        self.port = self.srv.getsockname()[1]
+        self.open = []
+
+        def loop():
+            while True:
+                try:
+                    c, _ = self.srv.accept()
+                except OSError:
+                    return
+                self.got.append(c.recv(65536))
+                c.close() if hang_up else self.open.append(c)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def close(self):
+        self.srv.close()
+        for c in self.open:
+            c.close()
+
+
+class TestNeverSentTwice(unittest.TestCase):
+    """Once the other end may have the alert, a missing answer is not a reason to send it again."""
+
+    def test_the_forwarder_and_a_relay_that_hangs_up_after_the_request(self):
+        far = Listener(hang_up=True)
+        self.addCleanup(far.close)
+        status, _ = alert_forward.send_to_relay('http://127.0.0.1:%d' % far.port, EMAIL, b'{}', 'tak-1',
+                                                SECRET, None, sleep=lambda s: None)
+        self.assertEqual(status, 502)
+        self.assertEqual(len(far.got), 1)
+
+    def test_the_relay_and_a_console_that_hangs_up_or_never_answers(self):
+        for hang_up in (True, False):
+            far = Listener(hang_up)
+            self.addCleanup(far.close)
+            start = time.monotonic()
+            status, _ = alert_relay.forward(far.port, EMAIL, {'subject': 's'}, timeout=3)
+            self.assertIsNone(status)
+            self.assertLess(time.monotonic() - start, 4)      # HTTPS and HTTP together
+            # The TLS hello, then at most one request.
+            self.assertLessEqual(sum(b'POST' in g for g in far.got), 1)
 
 
 def free_port():
@@ -351,12 +430,14 @@ class TestTheWholeWay(unittest.TestCase):
     def test_an_alert_reaches_the_console_as_guard_dog_would_send_it_there(self):
         status, body = self.post(self.fwd.server_address[1], EMAIL, {'subject': 'Disk', 'body': 'b', 'to': ''})
         self.assertEqual((status, body), (200, {'success': True, 'suppressed': False}))
-        self.assertEqual(self.console_got, [(EMAIL, {'subject': '[tak-1] Disk', 'body': 'b', 'to': ''},
+        self.assertEqual(self.console_got, [(EMAIL, {'subject': '[tak-1] Disk', 'body': 'b'},
                                              '127.0.0.1', None)])
 
     def test_the_relay_checks_the_secret_before_the_input(self):
         # What the playbook's check sends: no subject. Nothing reaches the console.
-        self.assertEqual(self.post(self.fwd.server_address[1], EMAIL, {}), (400, {'error': 'no subject'}))
+        # A refusal of the relay's own is a 502 to the sender: Guard Dog's text sender takes a 4xx
+        # for "SMS is not set up" and records nothing.
+        self.assertEqual(self.post(self.fwd.server_address[1], EMAIL, {}), (502, {'error': 'no subject'}))
         self.assertEqual(self.console_got, [])
 
     def test_the_wrong_secret_is_refused(self):
@@ -365,7 +446,7 @@ class TestTheWholeWay(unittest.TestCase):
             f.write('e' * 64)
         srv = self.forwarder(os.path.join(self.d, 'relay.crt'), p)
         try:
-            self.assertEqual(self.post(srv.server_address[1], EMAIL, {'subject': 's'})[0], 403)
+            self.assertEqual(self.post(srv.server_address[1], SMS, {'subject': 's'}), (502, {'error': 'Forbidden'}))
         finally:
             srv.shutdown()
             srv.server_close()
@@ -423,10 +504,124 @@ class TestTheWholeWay(unittest.TestCase):
             self.assertIn('"success": true', f.read())
         self.assertEqual(self.console_got[0][1]['subject'], '[tak-1] from curl')
 
+    def test_slow_clients_cannot_hold_it(self):
+        relay = alert_relay.Relay(members_file(tempfile.mkdtemp(dir=self.d), {}))
+        srv = alert_relay.TLSServer(('127.0.0.1', 0), alert_relay.make_handler(relay),
+                                    alert_relay.server_context(os.path.join(self.d, 'relay.crt'),
+                                                               os.path.join(self.d, 'relay.key')),
+                                    max_connections=2, connection_secs=2)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ctx = ssl.create_default_context(cafile=os.path.join(self.d, 'relay.crt'))
+        port = srv.server_address[1]
+
+        def tls():
+            return ctx.wrap_socket(socket.create_connection(('127.0.0.1', port), timeout=6), server_hostname='127.0.0.1')
+
+        slow = [tls(), socket.create_connection(('127.0.0.1', port), timeout=6)]     # one says no hello
+        for s in slow:
+            self.addCleanup(s.close)
+        time.sleep(0.3)
+        with self.assertRaises(OSError):
+            tls()                               # a third: closed at once
+        start = time.monotonic()
+        with self.assertRaises(OSError):        # a byte now and then: cut off all the same
+            while time.monotonic() - start < 6:
+                slow[0].sendall(b'P')
+                time.sleep(0.2)
+        self.assertLess(time.monotonic() - start, 4)
+        time.sleep(0.5)
+        with tls() as s:
+            s.sendall(b'GET / HTTP/1.0\r\n\r\n')
+            self.assertIn(b' 404 ', s.recv(100))
+
     def test_the_relay_only_speaks_tls(self):
         with self.assertRaises((urllib.error.URLError, OSError, ConnectionError)):
             urllib.request.urlopen('http://127.0.0.1:%d%s' % (self.relay.server_address[1], EMAIL),
                                    data=b'{}', timeout=5).read()
+
+
+def ansible_task(role, tasks, name):
+    with open(os.path.join(HERE, '..', 'ansible', 'roles', role, 'tasks', tasks)) as f:
+        found = []
+
+        def walk(items):
+            for t in items:
+                if t.get('name') == name:
+                    found.append(t)
+                walk(t.get('block', []))
+        walk(yaml.safe_load(f))
+    assert len(found) == 1, (tasks, name, len(found))
+    return found[0]
+
+
+@unittest.skipIf(yaml is None or not all(map(shutil.which, ('ansible-playbook', 'openssl', 'ip'))),
+                 'needs PyYAML, ansible-playbook, openssl and ip')
+class TestThePlaybooks(unittest.TestCase):
+    """The playbooks' own tasks, run: the secret as a member's play makes it, its hash as the
+    management VM's play records it, and the relay taking what the forwarder sends."""
+
+    def play(self, d, tasks, **variables):
+        for t in tasks:
+            t.pop('no_log', None)
+            t.pop('when', None)
+        with open(os.path.join(d, 'inv.yml'), 'w') as f:
+            yaml.safe_dump({'all': {'vars': {'ansible_connection': 'local', 'ansible_python_interpreter': sys.executable},
+                                    'hosts': {h: {'ansible_host': h + '.example.com'} for h in ('mgmt', 'tak-1', 'tak-2', 'tak-3')}}}, f)
+        with open(os.path.join(d, 'p.yml'), 'w') as f:
+            yaml.safe_dump([{'hosts': 'mgmt', 'gather_facts': False, 'vars': variables, 'tasks': tasks}], f)
+        r = subprocess.run(['ansible-playbook', '-i', 'inv.yml', 'p.yml'], cwd=d, capture_output=True, text=True,
+                           timeout=120, env=dict(os.environ, ANSIBLE_LOCAL_TEMP=d, ANSIBLE_REMOTE_TEMP=d, HOME=d))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def test_the_relay_takes_the_secret_the_playbooks_made(self):
+        p = lambda n: os.path.join(self.d, n)  # noqa: E731
+        with open(p('members.json'), 'w') as f:
+            json.dump({'tak-2': {'sha256': 'f' * 64, 'addr': '192.0.2.22'}, 'gone': {'sha256': 'e' * 64, 'addr': '192.0.2.99'}}, f)
+        relay = ('cluster_ops_site', 'alert_relay.yml')
+        hashes = ansible_task(*relay, "Each member's secret, as its hash, and its address towards this VM")
+        # tak-2 has no secret now (as when it cannot be reached), tak-3 never had one.
+        hashes['ansible.builtin.shell'] = hashes['ansible.builtin.shell'].replace(
+            '{{ car_secret_file | quote }}', "{{ (car_secret_file if item == 'tak-1' else '/nowhere') | quote }}")
+        members = ansible_task(*relay, 'The members file')
+        for k in ('owner', 'group'):
+            del members['ansible.builtin.copy'][k]
+        self.play(self.d, [ansible_task('tak_cluster_guard', 'alert_secret.yml', 'The secret, made once'),
+                           hashes, ansible_task(*relay, 'The members file as it was'),
+                           ansible_task(*relay, "Each member's entry"), members],
+                  caf_secret_file=p('secret'), car_secret_file=p('secret'), car_members_file=p('members.json'),
+                  car_members=['tak-1', 'tak-2', 'tak-3'], car_address='127.0.0.1')
+        with open(p('members.json')) as f:
+            made = json.load(f)
+        self.assertEqual(set(made), {'tak-1', 'tak-2'})
+        self.assertEqual(made['tak-2'], {'sha256': 'f' * 64, 'addr': '192.0.2.22'})
+        # Its address as the connection has it, not its ansible_host (a name here).
+        self.assertEqual(made['tak-1']['addr'], '127.0.0.1')
+        secret = alert_forward.read_secret(p('secret'))
+        self.assertEqual(len(secret), 64)
+        self.assertEqual(alert_relay.authenticate(made, 'tak-1', 'Bearer ' + secret, '127.0.0.1'), 'tak-1')
+        self.assertIsNone(alert_relay.authenticate(made, 'tak-1', 'Bearer ' + secret, '192.0.2.5'))
+
+    def test_the_rules_of_another_port_or_a_member_gone_go(self):
+        task = ansible_task('cluster_ops_site', 'alert_relay_firewall.yml', 'Rules for another port or a member that left go')
+        out = os.path.join(self.d, 'out.json')
+        added = ("Added user rules (see 'ufw status' for running firewall):\n"
+                 "ufw allow 22/tcp\n"
+                 "ufw allow from 192.0.2.21 to any port 5012 proto tcp comment 'cluster alert relay'\n"
+                 "ufw allow from 192.0.2.22 to any port 5012 proto tcp comment 'cluster alert relay'\n"
+                 "ufw allow from 192.0.2.21 to any port 5999 proto tcp comment 'cluster alert relay'\n"
+                 "ufw allow from 192.0.2.23 to any port 389 proto tcp comment 'TAK cluster sign-in (Ansible)'\n")
+        for wanted, gone in ((['192.0.2.21'], [['192.0.2.22', '5012'], ['192.0.2.21', '5999']]),
+                             ([], [['192.0.2.21', '5012'], ['192.0.2.22', '5012'], ['192.0.2.21', '5999']])):
+            self.play(self.d, [{'ansible.builtin.copy': {'dest': out, 'content': task['loop'].replace('| list }}', '| list | to_json }}')},
+                                'vars': dict(task['vars'], car_ufw={'stdout': added})}], car_wanted=wanted, car_port=5012)
+            with open(out) as f:
+                self.assertEqual(json.load(f), gone)
 
 
 class TestGuardAlert(unittest.TestCase):

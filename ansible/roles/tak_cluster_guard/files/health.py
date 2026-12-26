@@ -54,7 +54,7 @@ PUBLIC = ('at', 'role', 'components', 'members', 'reachable', 'quorum_enforced',
           'subscriptions_failing', 'subscriptions_cluster_wide',
           'delivery', 'delivery_ok', 'delivery_cluster_wide', 'canary_name', 'canary_seq',
           'canary_misses', 'delivery_peers', 'delivery_peers_seen', 'missing', 'draining',
-          'restarting')
+          'restarting', 'claiming')
 
 
 def _run(cmd):
@@ -127,11 +127,20 @@ def _age(state, now=None):
         return None
 
 
+def _drain(now=None):
+    """What /cluster says of a drain: how long it has lasted, so the others stop waiting for one
+    somebody forgot."""
+    try:
+        since = os.stat(DRAIN_FLAG).st_mtime
+    except OSError:
+        return {}
+    return {'draining': True, 'draining_for': max(0, int((now or time.time()) - since))}
+
+
 def public_state(now=None):
     """The watch's state for /cluster: whole while fresh; when stale only what a peer must still
     respect (a restart under way, a drain)."""
     state = read_state()
-    draining = os.path.exists(DRAIN_FLAG)
     age = None if state is None else _age(state, now)
     if age is None or abs(age) > STATE_MAX_AGE_S:
         page = {'stale': True}
@@ -139,14 +148,12 @@ def public_state(now=None):
             page['at'], page['age'] = state['at'], int(age)
             if state.get('restarting') is True and -STATE_MAX_AGE_S <= age <= RESTART_MAX_AGE_S:
                 page['restarting'] = True
-        if draining:
-            page['draining'] = True
-        return page
+                if state.get('claiming') is True:
+                    page['claiming'] = True
+        return page | _drain(now)
     page = {k: state[k] for k in PUBLIC if k in state}
     page['age'], page['stale'] = max(0, int(age)), False
-    if draining:
-        page['draining'] = True
-    return page
+    return page | _drain(now)
 
 
 _cache_lock = threading.Lock()

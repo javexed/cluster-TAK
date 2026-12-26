@@ -381,6 +381,50 @@
           site.yml --tags infratak puts it right.
         quiet: true
 
+    # An alert without a subject through this member's forwarder: the relay checks the member and
+    # refuses it before anything is sent (docs/cluster-guard.md, "Alerts").
+    - name: Alerts - this member's way to the management VM
+      when: cluster_alert_relay | default(false) | bool
+      block:
+        - name: Alerts - Guard Dog's units that do not send to the forwarder
+          ansible.builtin.shell: |
+            for u in {{ tak_guarddog_units | map('quote') | join(' ') }}; do
+              [ -f "/etc/systemd/system/$u" ] || continue
+              systemctl show -p Environment --value "$u" \
+                | grep -qw 'CONSOLE_PORT={{ cluster_alert_forward_port | default(5011) | int }}' || echo "$u"
+            done
+          vars:
+            tak_guarddog_units: >-
+              {{ (lookup('ansible.builtin.file', playbook_dir ~ '/roles/tak_cluster_guard/defaults/main.yml')
+                  | from_yaml).tak_cluster_guard_alert_units }}
+          register: alert_units
+          changed_when: false
+
+        - name: Alerts - asked through the forwarder
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ cluster_alert_forward_port | default(5011) | int }}/api/guarddog/send-alert-email"
+            method: POST
+            body_format: json
+            body: {}
+            status_code: [502]
+          register: alert_way
+          until: (alert_way.json | default({})).error | default('did not answer') is not search('did not answer')
+          retries: 3
+          delay: 3
+          failed_when: false
+
+        - name: Alerts - they reach the relay
+          ansible.builtin.assert:
+            that:
+              - alert_units.stdout_lines | length == 0
+              - (alert_way.json | default({})).error | default('') == 'no subject'
+            fail_msg: >-
+              {{ inventory_hostname }}'s alerts do not all reach the management VM: units not sent to
+              the forwarder {{ alert_units.stdout_lines }}, the forwarder's answer
+              "{{ (alert_way.json | default({})).error | default(alert_way.msg | default('none')) }}"
+              ("no subject" expected). cluster-alert-relay.yml puts it right.
+            quiet: true
+
     # A cluster is patched one VM at a time, by the OS-patch operation.
     - name: OS - automatic upgrades
       ansible.builtin.command: systemctl is-enabled unattended-upgrades.service apt-daily-upgrade.timer
@@ -479,6 +523,30 @@
 
 # The Cluster operations site (roles/cluster_ops_site): running, nothing past it without the
 # sign-in, and the sign-in in front of it at the console's name.
+- name: Who gets the members' alerts
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The management console's recipient
+      ansible.builtin.include_role:
+        name: cluster_ops_site
+        tasks_from: alert_recipient.yml
+      vars:
+        car_recipient_save: false
+      when: cluster_alert_relay | default(false) | bool
+
+    - name: There is one, when guarddog_alert_email names one
+      ansible.builtin.assert:
+        that: car_recipient_set | bool
+        fail_msg: >-
+          guarddog_alert_email is set, but the management console has no Guard Dog recipient, so it
+          suppresses every member's alerts. cluster-alert-relay.yml saves it there.
+        quiet: true
+      when:
+        - cluster_alert_relay | default(false) | bool
+        - guarddog_alert_email | default('', true) | length > 0
+
 - name: Cluster operations site
   hosts: "{{ cluster_ops_host_group | default('management') }}"
   gather_facts: false

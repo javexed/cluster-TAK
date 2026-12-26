@@ -463,7 +463,12 @@ class TestWatch(GuardTest):
             s = self.box.cstate()
             self.assertEqual((s['subscriptions_ok'], s['subscriptions_cluster_wide']), (True, True))
         self.assertEqual(self.box.alerted().count('cannot subscribe on most members'), 1)
-        # One of two others failing is not most: this member's own failure counts again.
+        # One of two others failing is not most: this member's own failure counts again, once the
+        # others have not said so for 3 minutes.
+        for _ in range(9):
+            self.box.write(log, 'Remote exception adding subscription\n', mode='a')
+            self.box.run(PAGE_1=failing, PAGE_2=page(subscriptions_failing=False))
+            self.assertTrue(self.box.cstate()['subscriptions_cluster_wide'])
         self.box.write(log, 'Remote exception adding subscription\n', mode='a')
         self.box.run(PAGE_1=failing, PAGE_2=page(subscriptions_failing=False))
         self.assertFalse(self.box.cstate()['subscriptions_ok'])
@@ -578,6 +583,74 @@ class TestWatch(GuardTest):
                                  PAGE_1=json.dumps({'stale': True, 'age': 4000, 'restarting': True}))
         self.assertIn('systemctl start takserver-messaging', restarted(calls))
 
+    def test_a_forgotten_drain_does_not_hold_the_others_back(self):
+        old, new = page(draining=True, draining_for=3700), page(draining=True, draining_for=3500)
+        for _ in range(9):
+            calls = self.box.run(PROCS='spring.profiles.active=api', PAGE_1=new)
+        self.assertEqual(restarted(calls), [])
+        calls = self.box.run(PROCS='spring.profiles.active=api', PAGE_1=old,
+                             PAGE_2=json.dumps({'stale': True, 'draining': True, 'draining_for': 200000}))
+        self.assertIn('systemctl start takserver-messaging', restarted(calls))
+
+    def test_a_restart_waiting_ten_minutes_for_another_member_alerts_once(self):
+        for i in range(60):
+            self.box.run(PROCS='spring.profiles.active=api', PAGE_1=page(draining=True))
+            self.assertEqual(self.box.alerted().count('is waiting for another member'), int(i >= 9 + 29 - 1), i)
+
+    def test_a_drain_somebody_forgot_alerts_on_the_member_itself(self):
+        flag = self.box.write('run/drain', '')
+        self.box.run()
+        self.assertEqual(self.box.alerted(), '')
+        os.utime(flag, (time.time() - 3700,) * 2)
+        for _ in range(3):
+            self.box.run()
+        self.assertEqual(self.box.alerted().count('has been drained for 61 minutes'), 1)
+
+    def test_two_members_due_at_once_only_one_restarts(self):
+        # Neither saw the other at the first look; by the second both say they are about to.
+        with open(os.path.join(self.box.stubs, 'sleep'), 'w') as f:
+            f.write('#!/bin/sh\necho "sleep $*" >> "$CALLS"\ntouch %s/looked\n' % self.box.root)
+        with open(os.path.join(self.box.stubs, 'curl'), 'w') as f:
+            f.write('#!/bin/bash\nh=${@: -1}; h=${h#http://}; h=${h%%%%:*}\n'
+                    '[ -e %s/looked ] && v=LATER_${h##*.} || v=PAGE_${h##*.}\nprintf "%%s" "${!v}"\n' % self.box.root)
+        claim = page(restarting=True, claiming=True)
+        for me, other, goes in (('192.0.2.1', 'LATER_2', True), ('192.0.2.3', 'LATER_2', False),
+                                ('192.0.2.1', 'LATER_3', True), ('192.0.2.2', 'LATER_1', False)):
+            for says in (claim, page(restarting=True)):
+                with self.subTest(me=me, other=other, says=says):
+                    for d in (self.box.state, self.box.run_dir):
+                        for f in os.listdir(d):
+                            os.unlink(os.path.join(d, f))
+                    p = os.path.join(self.box.root, 'looked')
+                    os.path.exists(p) and os.unlink(p)
+                    calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', SELF=me, **{other: says})
+                    self.assertIn('sleep 6', calls)
+                    # One already restarting goes first, wherever it is listed.
+                    self.assertEqual(restarted(calls) != [], goes and says is claim)
+                    if not (goes and says is claim):
+                        s = self.box.cstate()
+                        self.assertEqual((s['restarting'], s['claiming']), (False, False))
+                        with open(os.path.join(self.box.state, 'restart_count_24h')) as f:
+                            self.assertEqual(f.read().strip(), '0')
+
+    def test_a_heap_oom_waits_for_its_turn(self):
+        log = 'tak/logs/takserver-messaging.log'
+        self.box.write(log, 'ok\n')
+        self.box.run()
+        self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
+        self.assertEqual(restarted(self.box.run(PAGE_1=page(restarting=True))), [])
+        self.assertEqual(restarted(self.box.run(PAGE_1=page(restarting=True))), [])
+        self.assertIn('systemctl start takserver-messaging', restarted(self.box.run()))
+        # Started again by someone else meanwhile: it is over.
+        os.unlink(os.path.join(self.box.state, 'last_restart_time'))
+        self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
+        self.box.run(PAGE_1=page(restarting=True))
+        self.assertEqual(restarted(self.box.run(MONO='900000000')), [])
+
+    def test_a_file_that_is_not_there_prints_no_error(self):
+        self.box.run()
+        self.assertEqual(self.box.last.stderr, '')
+
     def test_a_restart_lock_older_than_any_restart_is_ignored(self):
         self.box.write('state/restart.lock', '')                      # an older guard's, in /var/lib
         self.box.write('run/restart.lock', '%s 100' % BOOT)          # 4900 s old in this boot
@@ -607,13 +680,17 @@ class TestWatch(GuardTest):
             self.assertEqual(f.read().split()[:2], [BOOT, '5000'])  # the cooldown runs from now
         self.assertEqual(restarted(self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', uptime=5800)), [])
         self.box.write('state/restart_window', '%s 4000 %d' % (BOOT, time.time()))
+        # The day's count: written anew with one restart left, after a cooldown from now.
         self.box.write('state/restart_count_24h', '')
-        calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', uptime=6000)
-        self.assertEqual(restarted(calls), [])
-        self.assertIn('restart counters cannot be kept', self.box.alerted())
-        self.box.write('state/restart_count_24h', '1')
-        calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', uptime=6000)
+        for uptime in (6000, 6800):
+            calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', uptime=uptime)
+            self.assertEqual(restarted(calls), [])
+        self.assertIn('restart_count_24h could not be read', self.box.restarts())
+        calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', uptime=7000)
         self.assertIn('systemctl start takserver-messaging', calls)
+        calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging', uptime=8000)
+        self.assertEqual(restarted(calls), [])
+        self.assertIn('daily restart cap', self.box.alerted())
 
     def test_a_full_disk_never_turns_into_a_restart_every_check(self):
         # ulimit -f 0: every write to a file fails after it is truncated, like a full disk. The
@@ -670,7 +747,7 @@ exec 9>&-; wait $catpid
     def test_canary_misses_on_most_members_are_cluster_wide(self):
         self._canary(last='missed', misses=9, missed_for=240)
         for peers in ((page(delivery='failing', canary_misses=5), page(delivery='failing', canary_misses=5)),
-                      (page(delivery='ok', canary_misses=1), page(delivery='failing', canary_misses=3))):
+                      (page(delivery='failing', canary_misses=2), page(delivery='failing', canary_misses=3))):
             with self.subTest(peers=peers):
                 calls = self.box.run(PAGE_1=peers[0], PAGE_2=peers[1])
                 s = self.box.cstate()
@@ -678,7 +755,11 @@ exec 9>&-; wait $catpid
                                  ('failing', True, True, 9))
                 self.assertEqual(restarted(calls), [])
         self.assertEqual(self.box.alerted().count('CoT is not delivered on most members'), 1)
-        # One of two others is not most; a stale page says nothing: this member's own failure again.
+        # One of two others is not most; a stale page says nothing: this member's own failure again,
+        # once the others have not said so for 3 minutes.
+        for _ in range(9):
+            calls = self.box.run(PAGE_1=page(delivery='ok', canary_misses=0), PAGE_2='')
+            self.assertEqual((self.box.cstate()['delivery_ok'], restarted(calls)), (True, []))
         for peers in ((page(delivery='failing', canary_misses=5), page(delivery='ok', canary_misses=0)),
                       (page(delivery='failing', age=300, stale=True), json.dumps({'delivery': 'failing', 'at': time.time() - 300}))):
             with self.subTest(peers=peers):
@@ -688,6 +769,30 @@ exec 9>&-; wait $catpid
                 calls = self.box.run(PAGE_1=peers[0], PAGE_2=peers[1])
                 self.assertFalse(self.box.cstate()['delivery_ok'])
                 self.assertIn('systemctl start takserver-messaging', restarted(calls))
+
+    def test_one_transient_miss_elsewhere_hides_a_broken_member_for_a_minute_at_most(self):
+        self._canary(last='missed', misses=30, missed_for=600)
+        once = page(delivery='ok', canary_misses=1)
+        for i in range(4):
+            calls = self.box.run(PAGE_1=once)
+            self.assertEqual(self.box.cstate()['delivery_ok'], i < 3, i)
+            self.assertEqual(restarted(calls) != [], i == 3, i)
+        # A peer taken out, or warming up, says nothing about the cluster.
+        for busy in ({'draining': True, 'draining_for': 30}, {'restarting': True}):
+            self.box.run(PAGE_1=page(delivery='failing', canary_misses=9, **busy), PAGE_2=page(delivery='ok', canary_misses=0))
+            self.assertFalse(self.box.cstate()['delivery_ok'])
+
+    def test_a_flapping_shared_fault_restarts_none_and_alerts_once(self):
+        bad, good = page(delivery='failing', canary_misses=4), page(delivery='ok', canary_misses=0)
+        for i in range(24):
+            if i % 5 == 4:
+                self._canary(last='ok', misses=0)
+            else:
+                self._canary(last='missed', misses=9, missed_for=600)
+            env = {} if i % 4 == 1 else {'PAGE_1': good, 'PAGE_2': good} if i % 4 == 3 else {'PAGE_1': bad, 'PAGE_2': bad}
+            calls = self.box.run(**env)
+            self.assertEqual((self.box.cstate()['delivery_ok'], restarted(calls)), (True, []), i)
+        self.assertEqual(self.box.alerted().count('CoT is not delivered on most members'), 1)
 
     def test_a_shared_fault_on_three_members_drains_none_and_restarts_none(self):
         """The canary's group taken from the canary user, on every member at once: each member's
@@ -793,7 +898,7 @@ class TestHealth(unittest.TestCase):
         open(self.mod.DRAIN_FLAG, 'w').close()
         self.assertTrue(self.mod.public_state()['draining'])
         os.unlink(self.mod.CLUSTER_STATE)
-        self.assertEqual(self.mod.public_state(), {'stale': True, 'draining': True})
+        self.assertEqual(self.mod.public_state(), {'stale': True, 'draining': True, 'draining_for': 0})
         self.state(at=time.time() - 3)
         page = self.mod.public_state()
         self.assertEqual((page['stale'], page['age'], page['draining'], page['userfile']), (False, 3, True, 'abc'))

@@ -12,7 +12,8 @@
     car_on: "{{ cluster_alert_relay | default(false) | bool }}"
     car_port: "{{ cluster_alert_relay_port | default(5012) | int }}"
     car_address: "{{ cluster_alert_relay_address | default(ansible_host) }}"
-    car_members: "{{ groups['tak_hosts'] | default([]) }}"
+    # cluster-member-remove.yml: without the member that leaves.
+    car_members: "{{ groups['tak_hosts'] | default([]) | difference(tak_cluster_leaving | default([])) }}"
     car_secret_file: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}/alert-relay.secret"
     car_crt: "{{ cluster_ops_site_conf_dir }}/alert-relay.crt"
     car_key: "{{ cluster_ops_site_conf_dir }}/alert-relay.key"
@@ -77,9 +78,19 @@
       register: car_cert
       changed_when: car_cert.stdout == 'changed'
 
-    # Only each secret's SHA-256 leaves the member; the relay compares against it.
-    - name: Each member's secret, as its hash
-      ansible.builtin.command: sha256sum {{ car_secret_file }}
+    # Only its SHA-256 leaves the member (of the secret as the forwarder sends it, without the
+    # file's newline), with the address this member's connections to the relay come from, which
+    # the relay and ufw hold it to: not always its ansible_host (a name, a public address).
+    - name: Each member's secret, as its hash, and its address towards this VM
+      ansible.builtin.shell: |
+        set -euo pipefail
+        hash=$(tr -d '\n' < {{ car_secret_file | quote }} | sha256sum)
+        to=$(getent ahosts {{ car_address | quote }} | awk 'NR == 1 { print $1 }')
+        from=$(ip -o route get "$to" | sed -n 's/.* src \([^ ]*\).*/\1/p')
+        [ -n "$from" ]
+        echo "${hash%% *} $from"
+      args:
+        executable: /bin/bash
       delegate_to: "{{ item }}"
       loop: "{{ car_members }}"
       register: car_hashes
@@ -88,9 +99,6 @@
       ignore_unreachable: true
       no_log: true
 
-    # A member that cannot be reached now keeps the hash it had, so its alerts still go. Each
-    # entry carries the member's address (an IP; a name is not checked), which the relay holds
-    # its requests to.
     - name: The members file as it was
       ansible.builtin.slurp:
         src: "{{ car_members_file }}"
@@ -98,6 +106,7 @@
       failed_when: false
       no_log: true
 
+    # A member that cannot be reached now keeps the entry it had, so its alerts still go.
     - name: Each member's entry
       ansible.builtin.set_fact:
         car_entries: >-
@@ -105,12 +114,12 @@
           {%- set m = {} -%}
           {%- for r in car_hashes.results -%}
           {%-   set name = r.item | regex_replace('[^A-Za-z0-9._-]', '') -%}
-          {%-   set addr = hostvars[r.item].ansible_host | default('') -%}
-          {%-   set addr = addr if addr is match('^[0-9.]+$') or ':' in addr else '' -%}
-          {%-   if r.rc | default(1) == 0 and r.stdout | default('') | length >= 64 -%}
-          {%-     set _ = m.update({name: {'sha256': r.stdout.split()[0], 'addr': addr}}) -%}
-          {%-   elif name in prev -%}
-          {%-     set _ = m.update({name: prev[name] | combine({'addr': addr})}) -%}
+          {%-   set said = (r.stdout | default('')).split() -%}
+          {%-   if r.rc | default(1) == 0 and said | length == 2 -%}
+          {%-     set _ = m.update({name: {'sha256': said[0],
+                                           'addr': hostvars[r.item].cluster_alert_relay_source | default(said[1])}}) -%}
+          {%-   elif prev[name].addr | default('') -%}
+          {%-     set _ = m.update({name: prev[name]}) -%}
           {%-   endif -%}
           {%- endfor -%}
           {{ m }}
@@ -123,7 +132,7 @@
           cluster-alert-relay.yml runs on them.
       vars:
         car_missing: >-
-          {{ car_members | reject('in', car_entries.keys() | list) | list }}
+          {{ car_members | reject('in', car_entries) | list }}
       when: car_missing | length > 0
 
     - name: The members file
@@ -144,31 +153,10 @@
         mode: '0644'
       register: car_unit
 
-    - name: Its rules now
-      ansible.builtin.command: ufw status
-      register: car_ufw
-      changed_when: false
-
-    - name: Members no longer in the inventory lose access
-      community.general.ufw:
-        rule: allow
-        src: "{{ item }}"
-        port: "{{ car_port | string }}"
-        proto: tcp
-        delete: true
-      loop: >-
-        {{ car_ufw.stdout_lines | select('search', '# cluster alert relay')
-           | map('split') | map(attribute=2) | unique
-           | difference(car_members | map('extract', hostvars, 'ansible_host') | list) }}
-
-    - name: The members, and nobody else, reach it
-      community.general.ufw:
-        rule: allow
-        src: "{{ hostvars[item].ansible_host }}"
-        port: "{{ car_port | string }}"
-        proto: tcp
-        comment: cluster alert relay
-      loop: "{{ car_members }}"
+    - name: Only the members reach it
+      ansible.builtin.include_tasks: alert_relay_firewall.yml
+      vars:
+        car_wanted: "{{ car_entries.values() | map(attribute='addr') | unique | list }}"
 
     - name: It runs
       ansible.builtin.systemd_service:
@@ -214,19 +202,7 @@
         daemon_reload: true
       when: car_gone is changed
 
-    - name: Its rules now
-      ansible.builtin.command: ufw status
-      register: car_ufw
-      changed_when: false
-      failed_when: false
-
-    - name: Its rules go
-      community.general.ufw:
-        rule: allow
-        src: "{{ item }}"
-        port: "{{ car_port | string }}"
-        proto: tcp
-        delete: true
-      loop: >-
-        {{ car_ufw.stdout_lines | default([]) | select('search', '# cluster alert relay')
-           | map('split') | map(attribute=2) | unique | list }}
+    - name: Its firewall rules go
+      ansible.builtin.include_tasks: alert_relay_firewall.yml
+      vars:
+        car_wanted: []

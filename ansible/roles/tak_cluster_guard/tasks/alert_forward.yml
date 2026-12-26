@@ -143,30 +143,33 @@
              or (caf_secret | default({})) is changed else 'started' }}
 
     # An alert with no subject: the relay checks the member's name and secret first, then refuses
-    # it (400 "no subject") before anything is sent. Nobody gets mail, and the whole way is
-    # checked: the forwarder, the network and firewall, the relay's certificate and the secret.
+    # it ("no subject") before anything is sent. Nobody gets mail, and the whole way is checked:
+    # the forwarder, the network and firewall, the relay's certificate and the secret. The
+    # forwarder answers 502 for every refusal; the error says which.
     - name: The relay takes this member's alerts
       ansible.builtin.uri:
         url: "http://127.0.0.1:{{ caf_port }}/api/guarddog/send-alert-email"
         method: POST
         body_format: json
         body: {}
-        status_code: [400, 403, 502]
+        status_code: [502]
       register: caf_check
-      until: caf_check.status | default(-1) in [400, 403]
+      until: (caf_check.json | default({})).error | default('did not answer') is not search('did not answer')
+      failed_when: false
       retries: 5
       delay: 3
 
     - name: It does
       ansible.builtin.assert:
         that:
-          - caf_check.status == 400
           - (caf_check.json | default({})).error | default('') == 'no subject'
         fail_msg: >-
-          The alert relay refused or did not answer {{ inventory_hostname }}'s forwarder (HTTP
-          {{ caf_check.status }}: {{ (caf_check.json | default({})).error | default('') }}). 403: the
-          management VM does not have this member's secret (run cluster-alert-relay.yml on both);
-          502: the relay at {{ caf_relay | trim }} is down or the firewall drops this member.
+          The alert relay at {{ caf_relay | trim }} refused or did not answer
+          {{ inventory_hostname }}'s forwarder: {{ (caf_check.json | default({})).error
+          | default(caf_check.msg | default('no answer from the forwarder')) }}. "Forbidden": the
+          management VM does not have this member's secret, or this member reaches it from another
+          address (cluster_alert_relay_source); "did not answer": the relay is down or the firewall
+          drops this member.
         quiet: true
 
 - name: No forwarder (cluster_alert_relay false)

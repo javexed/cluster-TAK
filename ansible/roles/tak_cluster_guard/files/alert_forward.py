@@ -15,7 +15,13 @@ and sends them to the relay (roles/cluster_ops_site/files/site/alert_relay.py) o
 relay's certificate pinned, with this member's name and secret. The relay's answer comes back
 as it came (the management console's: success, suppressed, held, an error), so Guard Dog's
 scripts log it and write their delivery record as they would with a local console. No answer
-from the relay is a 502 with the reason.
+from the relay is a 502 with the reason, and so is a refusal by the relay itself (the wrong
+secret, the rate limit): Guard Dog's text sender takes a 4xx for "SMS is not set up" and records
+nothing.
+
+A quiet window open on this member (gd-quiet.sh: the cluster operations open one around a planned
+stop) holds its alerts here, answered as the console answers: the management console knows only
+its own window.
 
 Plain HTTP on the loopback only. Guard Dog's senders try HTTPS first: a TLS hello is closed at
 once, so they fall back to HTTP without waiting out their timeout. Like the console, a request
@@ -32,6 +38,7 @@ Settings come from the environment (the systemd unit):
     alert_forward.py send-sms <subject> <body file>    the cluster guard's text, through the
                                                        running forwarder
 """
+import http.client
 import json
 import logging
 import os
@@ -43,7 +50,12 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PATHS = ('/api/guarddog/send-alert-email', '/api/guarddog/send-sms')
+# path: seconds for the relay's answer, inside Guard Dog's own (15 s for an email, 10 s for a text)
+# and past the relay's for the console (12 and 7).
+PATHS = {'/api/guarddog/send-alert-email': 14.0, '/api/guarddog/send-sms': 9.0}
+# As infra-TAK reads it (app.py _gd_quiet_state): "<start> <end> <reason>", at most 4 hours.
+QUIET_WINDOW = '/var/lib/takguard/quiet_window'
+QUIET_MAX_S = 4 * 3600
 MAX_BODY = 64 * 1024
 TLS_HANDSHAKE = 0x16
 
@@ -62,12 +74,27 @@ def relay_context(cafile):
     return ctx
 
 
-def send_to_relay(relay, path, raw, member, secret, ctx, deadline=13.0, clock=time.monotonic,
+def quiet(path=QUIET_WINDOW, now=None):
+    """The reason of this member's open quiet window, or None. Anything unreadable, expired or
+    over-long is no window: the failure direction is an alert too many."""
+    now = time.time() if now is None else now
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            parts = f.read(512).split(None, 2)
+        start, end = int(parts[0]), int(parts[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    if start <= now + 60 and now < end and 0 < end - start <= QUIET_MAX_S:
+        return ' '.join(''.join(parts[2:]).split())[:120] or 'planned work'
+    return None
+
+
+def send_to_relay(relay, path, raw, member, secret, ctx, deadline=None, clock=time.monotonic,
                   sleep=time.sleep):
-    """-> (status, body bytes). Tried again only while the relay gives no answer at all (a
-    member booting before its network is up): an answer of any kind is never sent twice.
-    Inside Guard Dog's own 15 s."""
-    end = clock() + deadline
+    """-> (status, body bytes). Tried again only while no connection to the relay comes about (a
+    member booting before its network is up): once the relay may have the alert it is never sent
+    twice."""
+    end = clock() + (deadline or PATHS[path])
     err = 'not tried'
     while True:
         left = end - clock()
@@ -81,23 +108,25 @@ def send_to_relay(relay, path, raw, member, secret, ctx, deadline=13.0, clock=ti
                 return resp.status, resp.read(65536)
         except urllib.error.HTTPError as e:
             with e:
-                return e.code, e.read(65536) if e.fp else b''
-        except (OSError, ssl.SSLError, ValueError) as e:
-            reason = getattr(e, 'reason', e)
-            err = '%s: %s' % (type(e).__name__, reason)
-            # A certificate that is not the relay's will not be by trying again; after a timeout
-            # the relay may have taken the alert.
-            if (not isinstance(reason, (ssl.SSLError, TimeoutError)) and not isinstance(e, TimeoutError)
-                    and end - clock() > 3):
+                body = e.read(65536) if e.fp else b''
+                return 502 if e.headers.get('X-Cluster-Relay') == 'refused' else e.code, body
+        except urllib.error.URLError as e:
+            err = '%s: %s' % (type(e.reason).__name__, e.reason)
+            # A certificate that is not the relay's will not be by trying again.
+            if not isinstance(e.reason, ssl.SSLError) and end - clock() > 3:
                 sleep(2)
                 continue
+            break
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            err = '%s: %s' % (type(e).__name__, e)      # sent, no whole answer: it may have it
             break
     body = json.dumps({'error': 'the cluster alert relay did not answer (%s)' % err[:160]}).encode()
     return 502, body
 
 
 class Forwarder:
-    def __init__(self, relay, member, secret_file, cafile, send=send_to_relay):
+    def __init__(self, relay, member, secret_file, cafile, send=send_to_relay, quiet_file=QUIET_WINDOW):
+        self.quiet_file = quiet_file
         self.relay, self.member, self.secret_file = relay, member, secret_file
         self.ctx = relay_context(cafile) if cafile else None
         self.send = send
@@ -107,6 +136,11 @@ class Forwarder:
             return 403, b'{"error": "Forbidden"}'
         if method != 'POST' or path not in PATHS:
             return 404, b'{"error": "not found: this is the cluster alert forwarder, not the console"}'
+        reason = quiet(self.quiet_file) if raw.strip() != b'{}' else None      # {}: the playbook's check
+        if reason:
+            log.info('%s held: quiet window (%s)', path.rsplit('/', 1)[-1], reason)
+            return 200, json.dumps({'success': True, 'suppressed': True, 'held': True,
+                                    'reason': 'quiet window on this member: ' + reason}).encode()
         try:
             secret = read_secret(self.secret_file)
         except OSError:

@@ -78,15 +78,25 @@ canary user (TAK copies users to every member), or an error of the whole Ignite 
 each member alone they fail Subscriptions or Delivery everywhere, every member answers 503 (the
 load balancers have nothing left), and three minutes later all restart, which mends nothing. So
 the members publish what they see (`canary_misses`, `subscriptions_failing`) apart from their
-verdict, and when most of the other members whose `/cluster` is fresh report the same failure, a
-member does not fail `/health` for it and does not restart for it: it sets
-`delivery_cluster_wide` / `subscriptions_cluster_wide` and alerts once. A single broken member,
-whose peers deliver, is drained and restarted as before.
+verdict, and when most of the other members whose `/cluster` is fresh report the same failure (for
+Delivery, two misses in a row there too; a member draining or restarting does not count), a member
+does not fail `/health` for it and does not restart for it: it sets `delivery_cluster_wide` /
+`subscriptions_cluster_wide` and alerts. That holds for 3 minutes after the others last reported
+it, so a check in which their pages time out, or one message happens to get through, does not turn
+it back into this member's own failure. When most of the others have missed one message, a second
+may be about to follow: the member waits for it, at most 3 checks. The alert comes again only after
+30 minutes without the fault. A single broken member, whose peers deliver, is drained and restarted
+as before (up to 3 minutes later when a cluster-wide fault has just passed).
 
 Restarts wait 15 minutes after boot and 10 after TAK started, 15 minutes apart, at most 3 a day,
 and never while the member drains or is in the minority. One member at a time: while another
 member's `/cluster` reports `restarting` or `draining`, a member waits and looks again at the next
-check (logged once). A unit that is stopped (not failed) is a planned stop, and is left alone.
+check (logged once; an alert after 10 minutes of waiting). A drain older than an hour
+(`draining_for`) was forgotten: the others no longer wait for it, and the drained member alerts that
+it was never put back. Two members due at the same moment do not both go: each publishes that it is
+about to restart (`claiming`), looks at the others again 6 seconds later (longer than a page may
+take), and gives way to one already restarting, or to one also about to that `cluster.json` lists
+before it. A heap OOM whose restart had to wait is not forgotten. A unit that is stopped (not failed) is a planned stop, and is left alone.
 
 The restart bookkeeping fails safe. The lock is in `/run`, so a hard reset in the middle of a
 restart does not leave it behind, and one older than the longest a restart may run (30 minutes)
@@ -94,8 +104,9 @@ is ignored and logged. The cooldown and the day's window run on seconds since bo
 clock only across a reboot), so a clock step neither blocks restarts for good nor lets one
 through early; a time "in the future" starts the cooldown or the window again from now. A counter
 that cannot be read (a write that failed on a full disk truncates it) counts as a restart just
-made and as the cap reached, never as none, and a restart that cannot be recorded is not made:
-the guard alerts that it needs a person instead of restarting every check. Alerts go through infra-TAK's email relay and SMS (Guard Dog's
+made, never as none; the day's count is then written anew with one restart left. While it cannot be
+written, or a restart cannot be recorded, none is made: the guard alerts that it needs a person
+instead of restarting every check. Alerts go through infra-TAK's email relay and SMS (Guard Dog's
 senders, addressed by the console), and to the journal; on a cluster, through the management VM's
 console (below).
 
@@ -120,42 +131,54 @@ Guard Dog unit / tcg_alert ──POST 127.0.0.1:5011──▶ tak-cluster-alert-
   POSTs (`/api/guarddog/send-alert-email`, `/api/guarddog/send-sms`) from the loopback only, never
   through a proxy, and sends them on. Guard Dog's alert units get a drop-in,
   `<unit>.d/50-cluster-alert-relay.conf`, with `Environment=CONSOLE_PORT=5011` (the units are
-  listed in `tak_cluster_guard_alert_units`); infra-TAK's files are not changed. Its senders try
+  listed in `tak_cluster_guard_alert_units`); infra-TAK's files are not changed. A quiet window open
+  on the member (`gd-quiet.sh`, which every planned restart, patch and upgrade here opens) holds its
+  alerts in the forwarder, answered "held" as the console would: the management console knows only
+  its own window. There is no closing check of what was held as the console makes for its own; a
+  watcher whose alert was held raises it again if the fault is still there. Its senders try
   HTTPS first: the forwarder closes a TLS hello at once, so they fall back to HTTP straight away.
   `/etc/tak-cluster-guard/alert-relay.env` points `tcg_alert` there too, for the email and the text.
 - **The member's secret**: `/etc/tak-cluster-guard/alert-relay.secret` (root, 0600), made once on
   the member and handed to the forwarder as a systemd credential. Only its SHA-256 leaves the
   member, into `/etc/cluster-ops-site/alert-relay-members.json` on the management VM (root:takopsweb,
-  0640) with the member's address. The tasks that touch either are `no_log`.
+  0640) with the address the member's connections to that VM come from (`cluster_alert_relay_source`
+  in its inventory entry overrides it, for a member behind NAT). The tasks that touch either are `no_log`.
 - **On the management VM**: `cluster-alert-relay.service`, part of the Cluster operations site
   (`roles/cluster_ops_site/files/site/alert_relay.py`, its user `takopsweb`), on its own TLS port,
   `cluster_alert_relay_port` (5012). Not behind the console's Caddy: Caddy runs only with a web
   domain (`web_cert_mode` not `self-signed`), and the members need the relay in every build. ufw
-  opens the port to the members' addresses only (comment `cluster alert relay`); the members reach
+  opens the port to the members' addresses only (comment `cluster alert relay`; rules for another
+  port or a member that left go, also in `cluster-member-remove.yml`); the members reach
   this VM at its inventory address, as the monitoring agents do (it is not on the members' TAK
   overlay). Its certificate is its own (`/etc/cluster-ops-site/alert-relay.crt`, for that address,
   ten years), not the console's, which the console renews or replaces: each member pins it and
   checks the address against it.
 - **What the relay checks**: the member's name is in the members file, the request comes from that
   member's address, and the secret's hash matches; then that the body is Guard Dog's JSON (only
-  `subject`, `body` and, for email, `to`, all strings, a subject). Each member has its own rate
-  limit (20 at once, then one every 30 s: `cluster_alert_relay_burst`, `cluster_alert_relay_refill`);
-  failed sign-ins are limited per address. The subject gets the member's name first, from the
+  `subject`, `body` and, for email, `to`, all strings, a subject; the `to` goes no further). Each
+  member has its own rate limit (20 at once, then one every 30 s: `cluster_alert_relay_burst`,
+  `cluster_alert_relay_refill`). At most 32 connections at once, none longer than 25 s. The subject gets the member's name first, from the
   members file (`[tak-2] ...`), inside the console's own limits.
 - **What comes back**: the management console's answer as it came (success, suppressed, held by a
   quiet window, an error), so the member's senders log the outcome and write their delivery record
-  (`/var/lib/takguard/alert_delivery`) as they do with a local console. A rate limit is a 429, a
-  management console that does not answer a 502, the relay not answering a 502 from the forwarder
-  with the reason: each is logged as "NOT SENT" and recorded as a failure.
+  (`/var/lib/takguard/alert_delivery`) as they do with a local console. A refusal by the relay (the
+  secret, the rate limit), a management console that does not answer and a relay that does not are
+  each a 502 with the reason: logged as "NOT SENT" and recorded as a failure (a 4xx would tell Guard
+  Dog's text sender that SMS is not set up, and it records nothing). The waits nest inside Guard
+  Dog's own (an email: 12 s for the console, 14 s for the relay, 15 s; a text: 7, 9, 10), and an
+  alert the other end may already have is never sent again.
 
 The management console's recipient, Email Relay, SMS settings, pause and quiet windows decide for
-every member's alerts: set Guard Dog's alert recipient there. Guard Dog's own SMS from a member is
+every member's alerts. While that console has no recipient, `cluster-alert-relay.yml` saves
+`guarddog_alert_email` there; one set in the console stays. With neither, nobody gets them, and the
+playbook and `verify.cluster.yml` say so. Guard Dog's own SMS from a member is
 sent only when that member has Guard Dog's `sms_send.sh` (the member console writes it when SMS is
 saved there); the guard's texts go through the relay whenever the management console has SMS.
 When a member's console is started for an infra-TAK step, its alerts still go through the relay.
 `cluster-alert-relay.yml` ends by sending an alert with no subject through each member's forwarder:
-the relay checks the member and refuses it (400) before anything is sent, which proves the whole way
-without mailing anyone. `cluster_alert_relay: false` removes the forwarders, drop-ins, secrets and
+the relay checks the member and refuses it ("no subject") before anything is sent, which proves the
+way to the relay without mailing anyone; `verify.cluster.yml` does the same. A real alert's delivery
+is the management console's test email. `cluster_alert_relay: false` removes the forwarders, drop-ins, secrets and
 the relay again.
 
 **`/health`** answers 503 when `takserver-messaging` is not active, 8089 or 8443 is not listening,
@@ -165,7 +188,7 @@ must not take every member out at once. **`/cluster`** publishes the watch's sta
 secrets, with its `age` by this host's clock; the members read each other's (grid size,
 user-file digest, canary name, what fails, a restart or a drain), and `verify.cluster.yml` and the
 monitoring checks read it too. A state older than a minute is not published: the page says
-`"stale": true` and only whether a restart is under way or a drain has begun, and the other
+`"stale": true` and only whether a restart is under way or a drain has begun (and when), and the other
 members use nothing else from it.
 
 `tak_cluster_guard: false` stops the watch and the canary. The start and `/health` stay, because

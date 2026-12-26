@@ -2,16 +2,8 @@
 # The guard starts the member at boot and watches it. The units, drop-ins and scripts of
 # infra-TAK's Guard Dog with the cluster features go, if an older cluster-TAK left them: an
 # infra-TAK without those features neither runs nor removes them.
-# The new start is enabled before anything of the old way goes, so a run that fails part way
-# leaves the member with a start at boot (takserver.service skips itself on a member): the old
-# one, the new one, or both until the next run (start.sh starts nothing that already runs).
-- name: The guard's start, at boot
-  ansible.builtin.systemd_service:
-    name: tak-cluster-guard-start.service
-    enabled: true
-
 # The canary's certificate moves with it (the old Guard Dog read it from /etc/takguard/canary):
-# removing the old folder below would otherwise leave the guard's canary waiting for one.
+# removing the old folder at the end would otherwise leave the guard's canary waiting for one.
 - name: The old canary certificate moves to the guard's folder
   ansible.builtin.shell: |
     set -e
@@ -23,6 +15,15 @@
     fi
   register: tcg_canary_move
   changed_when: "'moved' in tcg_canary_move.stdout"
+
+# The new start is enabled before anything of the old way goes, so a run that fails part way
+# leaves the member with a start at boot (takserver.service skips itself on a member): the old
+# one, the new one, or, only if it stops between these two tasks, both: two starts at once can start
+# a component twice, so nothing else goes between them.
+- name: The guard's start, at boot
+  ansible.builtin.systemd_service:
+    name: tak-cluster-guard-start.service
+    enabled: true
 
 - name: The old Guard Dog cluster units stop
   ansible.builtin.systemd_service:
