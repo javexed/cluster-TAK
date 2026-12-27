@@ -1,0 +1,70 @@
+---
+# Who gets the members' alerts: the management console's own Guard Dog recipient
+# (cluster-alert-relay.yml). The console answers an alert "suppressed" while it has none, so
+# without this every member's alerts went nowhere. guarddog_alert_email is saved there when the
+# console has no recipient; one set in the console is the operator's and stays.
+# car_recipient_save: false (verify.cluster.yml) only looks: car_recipient_set, car_sms_set.
+- name: Where the console lives
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
+
+- name: The management console's settings
+  ansible.builtin.slurp:
+    src: "{{ infratak_console_dir }}/.config/settings.json"
+  register: car_console_settings
+  become: true
+  failed_when: false
+  no_log: true
+
+- name: Its Guard Dog recipient and text service
+  ansible.builtin.set_fact:
+    car_recipient_set: "{{ car_cfg.guarddog_alert_email | default('', true) | trim | length > 0 }}"
+    car_sms_set: "{{ (car_cfg.guarddog_sms | default({}, true)).provider | default('', true) | length > 0 }}"
+    car_nickname: "{{ car_cfg.guarddog_server_nickname | default('', true) }}"
+  vars:
+    car_cfg: "{{ (car_console_settings.content | b64decode | from_json) if car_console_settings.content is defined else {} }}"
+  no_log: true
+
+- name: guarddog_alert_email becomes its recipient
+  when:
+    - car_recipient_save | default(true) | bool
+    - not car_recipient_set | bool
+    - guarddog_alert_email | default('', true) | length > 0
+    - not ansible_check_mode
+  block:
+    - name: Log in to the management console
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+    - name: Save it (the server's nickname as it was)
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/guarddog/notifications/save"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body:
+          alert_email: "{{ guarddog_alert_email }}"
+          server_nickname: "{{ car_nickname }}"
+        validate_certs: false
+        status_code: [200, 400]
+      register: car_saved
+      changed_when: (car_saved.json | default({})).success | default(false)
+      no_log: true                 # the request carries the session
+
+    - name: The console took it
+      ansible.builtin.assert:
+        that: (car_saved.json | default({})).success | default(false)
+        fail_msg: >-
+          The management console did not take guarddog_alert_email as its Guard Dog recipient:
+          {{ (car_saved.json | default({})).error | default('no reason given') }}
+        quiet: true
+
+    - name: It has one now
+      ansible.builtin.set_fact:
+        car_recipient_set: true
+
+- name: Nobody gets the members' alerts
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the management console has no Guard Dog alert recipient and no text service, so
+      every member's alerts are suppressed. Set guarddog_alert_email in 90-site.yml and run
+      cluster-alert-relay.yml, or set the recipient on the management console's Guard Dog page.
+  when: not (car_recipient_set | bool or car_sms_set | bool)

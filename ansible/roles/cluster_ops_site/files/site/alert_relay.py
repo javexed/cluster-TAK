@@ -11,7 +11,8 @@ over TLS, with the member's name and its own secret. This relay checks them and 
 this VM's console on its loopback, exactly as Guard Dog would on this VM, so the alert goes out
 through the console's Email Relay (or SMS) to the console's own recipient.
 
-    POST /api/guarddog/send-alert-email   {"subject", "body", "to"}   (Guard Dog's email)
+    POST /api/guarddog/send-alert-email   {"subject", "body", "to"}   (Guard Dog's email; its "to"
+                                          is dropped: this console's own recipient gets it)
     POST /api/guarddog/send-sms           {"subject", "body"}         (Guard Dog's text)
     X-Cluster-Member: <member name>
     Authorization: Bearer <the member's secret>
@@ -21,7 +22,8 @@ lists one, with the secret whose SHA-256 the file holds. The subject is prefixed
 member's name (from the file, never from the request). Each member has its own rate limit. The
 console's answer goes back as it came (its status and JSON body: success, suppressed, held), so
 Guard Dog's scripts on the member log and record the outcome as they would locally; no answer
-from the console is a 502.
+from the console is a 502. An answer of the relay's own (a refusal, no console) carries
+X-Cluster-Relay: refused, so the forwarder can tell it from the console's.
 
 Settings come from the environment (the systemd unit):
   ALERT_RELAY_BIND, ALERT_RELAY_PORT        where it listens (TLS)
@@ -33,6 +35,7 @@ Settings come from the environment (the systemd unit):
 """
 import hashlib
 import hmac
+import http.client
 import json
 import logging
 import os
@@ -47,11 +50,16 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PATHS = {
-    # path: (subject limit, body limit), as the console cuts them
-    '/api/guarddog/send-alert-email': (200, 50000),
-    '/api/guarddog/send-sms': (100, 1600),
+    # path: (subject limit, body limit, seconds for the console). The limits as the console cuts
+    # them. The seconds nest: Guard Dog's sender waits 15 s for an email and 10 s for a text, the
+    # member's forwarder 14 and 9, so the console's answer still gets back.
+    '/api/guarddog/send-alert-email': (200, 50000, 12),
+    '/api/guarddog/send-sms': (100, 1600, 7),
 }
 MAX_BODY = 64 * 1024
+MAX_CONNECTIONS = 32
+CONNECTION_SECS = 25          # a connection's longest: its request (10 s), then the console
+REFUSED = 'X-Cluster-Relay'
 NAME_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$')
 
 log = logging.getLogger('cluster-alert-relay')
@@ -133,7 +141,7 @@ def validate(path, raw):
         return None, 'the body is not JSON'
     if not isinstance(data, dict):
         return None, 'the body is not a JSON object'
-    allowed = {'subject', 'body', 'to'} if path.endswith('send-alert-email') else {'subject', 'body'}
+    allowed = {'subject', 'body'} | ({'to'} if path.endswith('send-alert-email') else set())
     if set(data) - allowed:
         return None, 'unexpected fields: ' + ', '.join(sorted(set(data) - allowed))[:100]
     for k, v in data.items():
@@ -142,7 +150,7 @@ def validate(path, raw):
     subject = _clean(data.get('subject', ''))
     if not subject:
         return None, 'no subject'
-    return {k: data.get(k, '') for k in allowed} | {'subject': subject}, None
+    return {'subject': subject, 'body': data.get('body', '')}, None
 
 
 def prefixed(member, subject, limit):
@@ -151,11 +159,12 @@ def prefixed(member, subject, limit):
     return head + subject[:max(0, limit - len(head))]
 
 
-def forward(console_port, path, payload, timeout=10):
+def forward(console_port, path, payload, timeout=None):
     """POST to this VM's console as Guard Dog does: HTTPS first (its self-signed certificate,
-    loopback), HTTP only when HTTPS got no answer at all. -> (status, body bytes); status None
-    when the console did not answer. Inside the forwarder's own time for the relay (13 s)."""
+    loopback), HTTP only when HTTPS never took the request. -> (status, body bytes); status None
+    when the console did not answer. timeout (PATHS) is for both together."""
     data = json.dumps(payload).encode()
+    end = time.monotonic() + (timeout or PATHS[path][2])
     for scheme in ('https', 'http'):
         req = urllib.request.Request('%s://127.0.0.1:%d%s' % (scheme, console_port, path), data=data,
                                      headers={'Content-Type': 'application/json'}, method='POST')
@@ -165,15 +174,17 @@ def forward(console_port, path, payload, timeout=10):
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            with urllib.request.urlopen(req, timeout=max(0.1, end - time.monotonic()), context=ctx) as resp:
                 return resp.status, resp.read(65536)
         except urllib.error.HTTPError as e:
             with e:
                 return e.code, e.read(65536) if e.fp else b''
-        except TimeoutError:
-            break           # it may have taken the alert: never sent twice
-        except (OSError, ssl.SSLError, ValueError):
-            continue
+        except urllib.error.URLError:
+            if end - time.monotonic() < 1:
+                break
+            continue        # the connection or the sending failed: it has no alert
+        except (OSError, http.client.HTTPException, ValueError):
+            break           # sent, no whole answer: it may have the alert, never sent twice
     return None, b''
 
 
@@ -183,8 +194,6 @@ class Relay:
         self.members = Members(members_path)
         self.console_port = console_port
         self.limit = RateLimit(burst, refill, clock)
-        # Failed sign-ins, per address: a guessing client is slowed, a member is not.
-        self.failures = RateLimit(10, 6, clock)
         self.forward = forward_fn
 
     def handle(self, path, headers, raw, remote):
@@ -194,8 +203,6 @@ class Relay:
         name = authenticate(self.members.get(), headers.get('X-Cluster-Member', ''),
                             headers.get('Authorization', ''), remote)
         if name is None:
-            if not self.failures.allow(remote):
-                return 429, {'error': 'too many failed sign-ins'}
             log.warning('refused an alert from %s: not a member, or the wrong secret', remote)
             return 403, {'error': 'Forbidden'}
         payload, err = validate(path, raw)
@@ -205,7 +212,7 @@ class Relay:
         if not self.limit.allow(name):
             log.warning('rate limit: alert from %s not sent: %s', name, payload['subject'][:120])
             return 429, {'error': 'rate limit for %s: alert not sent' % name}
-        subj_limit, body_limit = PATHS[path]
+        subj_limit, body_limit, _ = PATHS[path]
         payload['subject'] = prefixed(name, payload['subject'], subj_limit)
         payload['body'] = payload['body'][:body_limit]
         status, body = self.forward(self.console_port, path, payload)
@@ -222,16 +229,20 @@ def make_handler(relay):
         server_version = 'cluster-alert-relay'
         sys_version = ''
         protocol_version = 'HTTP/1.0'
+        timeout = 10                        # for the request; the console's answer is forward()'s
 
         def log_message(self, fmt, *args):  # requests are logged by Relay, without headers
             pass
 
         def _send(self, status, body):
-            if not isinstance(body, (bytes, bytearray)):
+            refused = not isinstance(body, (bytes, bytearray))      # else the console's own answer
+            if refused:
                 body = json.dumps(body).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
+            if refused:
+                self.send_header(REFUSED, 'refused')
             self.end_headers()
             self.wfile.write(body)
 
@@ -243,7 +254,8 @@ def make_handler(relay):
             if length < 0 or length > MAX_BODY:
                 return self._send(413, {'error': 'too large'})
             raw = self.rfile.read(length)
-            status, body = relay.handle(self.path, self.headers, raw, self.client_address[0])
+            status, body = relay.handle(self.path, self.headers, raw,
+                                        self.client_address[0].removeprefix('::ffff:'))    # bound to ::
             self._send(status, body)
 
         def do_GET(self):
@@ -253,26 +265,56 @@ def make_handler(relay):
 
 
 class TLSServer(ThreadingHTTPServer):
-    """The TLS handshake in each request's own thread, so a slow client holds up nobody."""
+    """The TLS handshake in each request's own thread, so a slow client holds up nobody; at most
+    MAX_CONNECTIONS at once, none longer than CONNECTION_SECS (a client sending a byte now and
+    then never runs into the socket's own timeout)."""
     daemon_threads = True
 
-    def __init__(self, addr, handler, ctx):
+    def __init__(self, addr, handler, ctx, max_connections=MAX_CONNECTIONS, connection_secs=CONNECTION_SECS):
         self.ctx = ctx
+        self.connection_secs = connection_secs
+        self.slots = threading.BoundedSemaphore(max_connections)
         super().__init__(addr, handler)
 
-    def finish_request(self, request, client_address):
-        request.settimeout(15)
-        try:
-            tls = self.ctx.wrap_socket(request, server_side=True)
-        except (OSError, ssl.SSLError):
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            log.warning('refused a connection from %s: too many open', client_address[0])
+            self.shutdown_request(request)
             return
         try:
-            self.RequestHandlerClass(tls, client_address, self)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
         finally:
-            try:
-                tls.close()
-            except OSError:
-                pass
+            self.slots.release()
+
+    def finish_request(self, request, client_address):
+        # A second handle on the socket: wrap_socket takes the first one's.
+        raw = socket.socket(fileno=os.dup(request.fileno()))
+        deadline = threading.Timer(self.connection_secs, self._cut, [raw])
+        deadline.daemon = True
+        deadline.start()
+        try:
+            request.settimeout(10)
+            with self.ctx.wrap_socket(request, server_side=True) as tls:
+                self.RequestHandlerClass(tls, client_address, self)
+        except OSError:             # no TLS, gone, or cut off
+            pass
+        finally:
+            deadline.cancel()
+            raw.close()
+
+    @staticmethod
+    def _cut(sock):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def server_context(cert, key):

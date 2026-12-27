@@ -1,0 +1,32 @@
+---
+# The alert relay's ufw rules (tasks/alert_relay.yml): its port, from the addresses in car_wanted
+# and nobody else. Its own rules, known by their comment, for another port or a member that left
+# go. "ufw show added" lists them whether ufw is on or not.
+- name: The relay's rules now
+  ansible.builtin.command: ufw show added
+  register: car_ufw
+  changed_when: false
+  failed_when: false
+
+- name: Rules for another port or a member that left go
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item[0] }}"
+    to_port: "{{ item[1] }}"
+    proto: tcp
+    delete: true
+  loop: "{{ car_rules | reject('in', car_wanted | product([car_port | string]) | map('list') | list) | list }}"
+  vars:
+    car_rules: >-
+      {{ car_ufw.stdout | default('')
+         | regex_findall("(?m)^ufw allow from (\S+) to any port (\d+) proto tcp comment 'cluster alert relay'$")
+         | map('list') | list }}
+
+- name: The members reach it
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item }}"
+    to_port: "{{ car_port | string }}"
+    proto: tcp
+    comment: cluster alert relay
+  loop: "{{ car_wanted }}"

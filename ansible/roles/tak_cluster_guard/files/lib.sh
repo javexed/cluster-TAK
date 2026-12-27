@@ -273,25 +273,27 @@ tcg_log() {
 # With the cluster alert relay (alert-relay.env, tasks/alert_forward.yml) the senders go to this
 # member's forwarder instead of its stopped console, and the text goes there too: the management
 # VM's console sends both.
+# Non-zero when neither got out (no answer, refused, held by a quiet window), so the caller can
+# raise it again; nobody to send to counts as sent.
 tcg_alert() {
   logger -t tak-cluster-guard -- "alert: $1" 2>/dev/null
-  local _fwd=""
+  local _fwd="" _rc=0
   [ -f "$TCG_ETC/alert-relay.env" ] &&
     _fwd="$(sed -n 's/^TCG_ALERT_PORT=\([0-9]\{1,5\}\)$/\1/p' "$TCG_ETC/alert-relay.env" | head -n 1)"
   if [ -x "$GD_DIR/send-alert-email.sh" ]; then
     # shellcheck disable=SC2086  # digits only, or nothing
-    printf '%s\n' "$2" | env ${_fwd:+CONSOLE_PORT=$_fwd} "$GD_DIR/send-alert-email.sh" "$1" "$TCG_ALERT_EMAIL" >/dev/null 2>&1
+    printf '%s\n' "$2" | env ${_fwd:+CONSOLE_PORT=$_fwd} "$GD_DIR/send-alert-email.sh" "$1" "$TCG_ALERT_EMAIL" >/dev/null 2>&1 || _rc=1
   fi
   if [ -n "$_fwd" ] && [ -f "$TCG_DIR/alert_forward.py" ]; then
     local _t; _t="$(mktemp /tmp/tcg-sms.XXXXXX)"
     printf '%s' "$2" > "$_t"
-    ALERT_FORWARD_PORT="$_fwd" python3 "$TCG_DIR/alert_forward.py" send-sms "$1" "$_t" >/dev/null 2>&1 || true
+    ALERT_FORWARD_PORT="$_fwd" python3 "$TCG_DIR/alert_forward.py" send-sms "$1" "$_t" >/dev/null 2>&1 && _rc=0
     rm -f "$_t"
   elif [ -x "$GD_DIR/sms_send.sh" ]; then
     local _t; _t="$(mktemp /tmp/tcg-sms.XXXXXX)"
     printf '%s' "$2" > "$_t"
-    "$GD_DIR/sms_send.sh" "$1" "$_t" >/dev/null 2>&1 || true
+    "$GD_DIR/sms_send.sh" "$1" "$_t" >/dev/null 2>&1 && _rc=0
     rm -f "$_t"
   fi
-  return 0
+  return $_rc
 }

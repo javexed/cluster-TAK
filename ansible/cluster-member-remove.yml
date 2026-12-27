@@ -10,7 +10,7 @@
 #    cluster address), its Ignite server stops (the grid carries on with the others), and its
 #    NATS server, Ignite server and member start are disabled: a reboot does not bring it back
 # 4. the other members stop counting it: overlay peers, NATS routes (reloaded), cluster.json,
-#    firewall rules
+#    firewall rules; the alert relay no longer takes its alerts
 # 5. if it ran the second config service, the next secondary takes that over (restarted alone)
 # 6. every remaining member's cluster guard sees the smaller cluster, healthy
 #
@@ -158,6 +158,21 @@
 
         - name: Start
           ansible.builtin.include_tasks: tasks/cluster_start.yml
+
+- name: The alert relay stops taking its alerts
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  vars:
+    tak_cluster_leaving: ["{{ member }}"]
+  tasks:
+    - name: The relay, without it
+      ansible.builtin.include_role:
+        name: cluster_ops_site
+        tasks_from: alert_relay.yml
+      when:
+        - cluster_mode | bool
+        - cluster_alert_relay | default(false) | bool
 
 - name: The smaller cluster is healthy
   hosts: tak_hosts:!{{ member }}

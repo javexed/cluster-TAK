@@ -31,7 +31,7 @@ class ConsoleAroundTheNeverBanList(unittest.TestCase):
     """A member's console is stopped (tasks/member_console.yml): the fail2ban step starts it."""
 
     def setUp(self):
-        tasks = load('roles', 'tak_cluster', 'tasks', 'firewall.yml')
+        tasks = load('roles', 'tak_cluster', 'tasks', 'never_ban.yml')
         self.block = next(t for t in tasks if 'block' in t and any(
             'trusted-cidrs' in str(b.get('ansible.builtin.uri', {}).get('url', '')) for b in t['block']))
 
@@ -48,6 +48,14 @@ class ConsoleAroundTheNeverBanList(unittest.TestCase):
             self.assertIn(part, cond)
         self.assertEqual(self.block['block'][0]['when'], '_fw_console_start | bool')
         self.assertEqual(self.block['always'][-1]['when'], '_fw_console_start | bool')
+
+    def test_only_when_an_address_is_missing_and_a_member_at_a_time(self):
+        tasks = load('roles', 'tak_cluster', 'tasks', 'firewall.yml')
+        add = next(t for t in tasks if t.get('ansible.builtin.include_tasks') == 'never_ban.yml')
+        self.assertEqual(add['loop'], '{{ ansible_play_hosts }}')
+        self.assertIn('_fw_turn == inventory_hostname', add['when'])
+        self.assertIn('tak_cluster_never_ban_missing | length > 0', add['when'])
+        self.assertFalse(any('trusted-cidrs' in str(t) for t in tasks))
 
 
 class GuardInstall(unittest.TestCase):
@@ -80,7 +88,8 @@ class GuardTakeover(unittest.TestCase):
         enable = index(self.tasks, "The guard's start, at boot")
         self.assertEqual(self.tasks[enable]['ansible.builtin.systemd_service'],
                          {'name': 'tak-cluster-guard-start.service', 'enabled': True})
-        self.assertLess(enable, index(self.tasks, 'The old Guard Dog cluster units stop'))
+        # At once: two starts enabled at a boot can start a component twice.
+        self.assertEqual(enable + 1, index(self.tasks, 'The old Guard Dog cluster units stop'))
         self.assertLess(index(self.tasks, 'The watch'), index(self.tasks, 'Their files go'))
 
     def test_a_member_left_stopped_is_not_started(self):

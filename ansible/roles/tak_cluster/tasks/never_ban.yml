@@ -1,0 +1,59 @@
+---
+# Add tak_cluster_never_ban to this member's never-ban list (tasks/firewall.yml, which includes
+# this only where one is missing, a member at a time).
+#
+# The never-ban list is the console's, so the console has to run for it. On a member it is
+# stopped outside the cluster's own steps (tasks/member_console.yml, infratak_member_console):
+# started here only if it is stopped, after member_console.yml's check that its startup repairs
+# have nothing to do, and stopped again whatever happens. On a first build it still runs (site.yml
+# stops it later) and is left as it is.
+- name: fail2ban - is this member's console running
+  ansible.builtin.command: >-
+    systemctl is-active {{ infratak_member_console_units | default(['takwerx-console.service']) | join(' ') }}
+  register: _fw_console
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: fail2ban - through this member's console
+  vars:
+    _fw_console_start: >-
+      {{ cluster_mode | default(false) | bool
+         and not (infratak_member_console | default(false) | bool)
+         and _fw_console.rc != 0 }}
+  block:
+    - name: fail2ban - the console runs for it
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/member_console.yml"
+      vars:
+        member_console: 'on'
+      when: _fw_console_start | bool
+
+    - name: fail2ban - log in to this member's console
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+
+    - name: fail2ban - the console's never-ban list
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/fail2ban/trusted-cidrs"
+        headers: "{{ console_headers }}"
+        validate_certs: false
+      register: never_ban_now
+
+    - name: fail2ban - add the load balancers, the cluster's address, the members and the overlay
+      ansible.builtin.uri:
+        url: "{{ console_url }}/api/fail2ban/trusted-cidrs"
+        method: POST
+        headers: "{{ console_headers }}"
+        body_format: json
+        body:
+          cidrs: "{{ (never_ban_now.json.cidrs + tak_cluster_never_ban) | unique | join(' ') }}"
+        validate_certs: false
+      register: never_ban_set
+      failed_when: not (never_ban_set.json.ok | default(false))
+      changed_when: true
+      when: tak_cluster_never_ban | difference(never_ban_now.json.cidrs) | length > 0
+  always:
+    - name: fail2ban - the console stops again
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/member_console.yml"
+      vars:
+        member_console: 'off'
+      when: _fw_console_start | bool

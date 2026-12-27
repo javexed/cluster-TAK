@@ -52,15 +52,24 @@
 # which TAK copies to every member; an error of the whole Ignite grid) fails 5 and 6 on every
 # member at once: draining them all leaves the load balancers nothing, and restarting them all
 # mends nothing. So when most of the other members whose /cluster is fresh report the same
-# failure, this member does not fail /health for it and does not restart for it; it alerts.
-# The members publish what they see (canary_misses, subscriptions_failing) apart from their
-# verdict, so one calling it cluster-wide does not hide it from the others.
+# failure (2 misses in a row there too; one draining or restarting does not count), this member
+# does not fail /health for it and does not restart for it; it alerts. That holds for 3 minutes
+# after the others last reported it, so a check in which their pages time out, or a message
+# happens to get through, does not turn it back into this member's own failure. When most of the
+# others have missed just one, theirs may be about to follow: this member waits up to 3 checks.
+# The alert comes again only after 30 minutes without the fault. The members publish what they see
+# (canary_misses, subscriptions_failing) apart from their verdict, so one calling it cluster-wide
+# does not hide it from the others.
 #
 # Restarts: 15 minutes after boot and 10 after TAK started (a failed start: 20 minutes after
 # boot), 15 minutes apart, at most 3 a day, never while draining or in the minority, and never
-# while another member reports a restart under way or a drain (tried again at the next check).
+# while another member reports a restart under way or a drain (tried again at the next check; an
+# alert after 10 minutes of that; a drain older than an hour was forgotten, and is not waited for).
+# Two members due at the same time: each says it is about to restart ("claiming"), looks at the
+# others once more 6 s later, and the one listed later in cluster.json gives way. A restart is under
+# way until 8089 listens again (10 minutes at most), not just until the processes are started.
 # The cooldown runs on seconds since boot; a restart counter that cannot be read (a full disk)
-# counts as a restart just made and as the daily cap reached, never as none.
+# counts as a restart just made with one left for the day, never as none made.
 # shellcheck source=lib.sh
 . "${TCG_DIR:-/opt/tak-cluster-guard}/lib.sh" || exit 0
 
@@ -73,6 +82,10 @@ NATSDOWN_ALERTED="$STATE_DIR/nats_down_alerted"
 GRID_BAD="$STATE_DIR/grid_bad"
 CAP_LOGGED="$TCG_RUN/cap_logged"           # /run: still written when /var/lib is full
 DEFER_LOGGED="$TCG_RUN/defer_logged"
+DEFER_COUNT="$TCG_RUN/defer_count"
+DEFER_ALERTED="$TCG_RUN/defer_alerted"
+DRAIN_ALERTED="$TCG_RUN/drain_alerted"
+OOM_PENDING="$STATE_DIR/oom_bad"           # a heap OOM whose restart has not been made yet
 USERS_BAD="$STATE_DIR/users_bad"
 USERS_ALERTED="$STATE_DIR/users_alerted"
 PROCS_BAD="$STATE_DIR/procs_bad"
@@ -83,6 +96,9 @@ DELIVERY_CROSS_ALERTED="$STATE_DIR/delivery_cross_alerted"
 DELIVERY_ALERTED="$STATE_DIR/delivery_alerted"
 WIDE_DELIVERY_ALERTED="$STATE_DIR/cluster_wide_delivery_alerted"
 WIDE_SUBS_ALERTED="$STATE_DIR/cluster_wide_subscriptions_alerted"
+WIDE_DELIVERY_HOLD="$STATE_DIR/cluster_wide_delivery_hold"
+WIDE_SUBS_HOLD="$STATE_DIR/cluster_wide_subscriptions_hold"
+WIDE_MAYBE="$STATE_DIR/cluster_wide_maybe"
 SUBS_LAST="$STATE_DIR/subs_last"
 CANARY_STATE="$STATE_DIR/canary-state.json"
 CANARY_UNIT="tak-cluster-guard-canary.service"
@@ -110,6 +126,16 @@ GRID_CHECKS=$(( 120 / CHECK_EVERY ))
 DELIVERY_MISSES=2
 DELIVERY_RESTART_SECS=180
 DELIVERY_CROSS_CHECKS=$(( 180 / CHECK_EVERY ))
+WIDE_CHECKS=$(( 180 / CHECK_EVERY ))     # cluster-wide for this long after the others last said so
+WIDE_MAYBE_CHECKS=3                      # the others at one miss: wait this long for their second
+WIDE_REARM_CHECKS=$(( 1800 / CHECK_EVERY ))   # without the fault before it may alert again
+ALERT_RETRY_CHECKS=$(( 300 / CHECK_EVERY ))   # an alert that did not get out: again
+OOM_PENDING_SECS=5400                    # a heap OOM whose restart could not be made for this long: over
+DEFER_ALERT_CHECKS=$(( 600 / CHECK_EVERY ))   # a restart put off for others this long: alert
+DRAIN_MAX_SECS=3600                      # a drain older than this was forgotten
+SERVES_SECS=600                          # a restarted member serving again: about 2 minutes
+START_FAILED_LINE='SpringApplication - Application run failed'
+CLAIM_SECS=6                             # longer than a peer's page may take (4 s)
 USERFILE="$TAK_HOME/UserAuthenticationFile.xml"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
 
@@ -122,6 +148,8 @@ if ! tcg_member; then
   exit 0
 fi
 
+# Redirections below put 2>/dev/null before the file they read: the other way round bash prints
+# the failure to open it.
 _count() {      # _count <file> up|reset -> prints the new value
   local _v=0
   if [ "$2" = up ]; then
@@ -134,13 +162,60 @@ _count() {      # _count <file> up|reset -> prints the new value
   echo "$_v"
 }
 
+# _hold <file> <checks> <0|1> -> 0 while seen (1) in this check or in one of the <checks> before.
+_hold() {
+  local _v
+  if [ "$3" = 1 ]; then echo "$2" > "$1"; return 0; fi
+  _v=$(cat "$1" 2>/dev/null | tr -cd '0-9' | head -c 6)
+  [ "${_v:-0}" -gt 0 ] || { rm -f "$1"; return 1; }
+  echo $((_v - 1)) > "$1"
+  return 0
+}
+
+# _alert_once <marker> <log kind> <log line> <subject> <body> [<what about>] -> logged once, alerted
+# until it got out, then not again while the marker is there (for the same <what about>). One that
+# did not get out (the management VM away, a quiet window) is tried again every ALERT_RETRY_CHECKS,
+# not every check: a dead relay costs half a minute.
+_alert_once() {
+  local _wait
+  [ -f "$1" ] && { [ -z "${6:-}" ] || [ "$(cat "$1" 2>/dev/null)" = "$6" ]; } && return
+  if [ -f "$1.try" ]; then
+    _wait=$(cat "$1.try" 2>/dev/null | tr -cd '0-9' | head -c 6)
+    [ "${_wait:-0}" -gt 1 ] && { echo $((_wait - 1)) > "$1.try"; return; }
+  else
+    tcg_log "$2" "$3"
+  fi
+  if tcg_alert "$4" "$5"; then
+    echo "${6:-1}" > "$1"
+    rm -f "$1.try"
+  else
+    echo "$ALERT_RETRY_CHECKS" > "$1.try"
+  fi
+}
+
+# _alert_over <marker> -> the fault is gone; 0 when it had been alerted.
+_alert_over() {
+  local _was=1
+  [ -f "$1" ] && _was=0
+  rm -f "$1" "$1.try"
+  return $_was
+}
+
+# _rearm <marker> -> the alert may come again after WIDE_REARM_CHECKS calls in a row.
+_rearm() {
+  rm -f "$1.try"
+  [ -f "$1" ] || return 1
+  [ "$(_count "$1.clear" up)" -ge "$WIDE_REARM_CHECKS" ] || return 1
+  rm -f "$1" "$1.clear"
+}
+
 # _new_lines <file> <posfile> <pattern> -> how many new lines match since the last check (a
 # rotated or truncated file is read whole; the first look only records where it ends).
 _new_lines() {
   local _ino _size _pino _psize _from _n=0
   [ -f "$1" ] || { echo 0; return; }
   read -r _ino _size < <(stat -c '%i %s' "$1" 2>/dev/null)
-  read -r _pino _psize < <(cat "$2" 2>/dev/null)
+  read -r _pino _psize 2>/dev/null < "$2"
   if [ -n "$_pino" ]; then
     _from=1
     [ "$_ino" = "$_pino" ] && [ "${_psize:-0}" -le "${_size:-0}" ] && _from=$(( ${_psize:-0} + 1 ))
@@ -195,7 +270,22 @@ if tcg_running; then
   fi
 fi
 DRAINING=false
-[ -e "$TCG_DRAIN_FLAG" ] && DRAINING=true
+if [ -e "$TCG_DRAIN_FLAG" ]; then
+  DRAINING=true
+  _dage=$(( NOW - $(stat -c %Y "$TCG_DRAIN_FLAG" 2>/dev/null || echo "$NOW") ))
+  if [ "$_dage" -ge "$DRAIN_MAX_SECS" ]; then
+    _alert_once "$DRAIN_ALERTED" cluster "drained for $((_dage / 60)) min: a planned stop that never ended?" "TAK Cluster: $TCG_SERVER has been drained for $((_dage / 60)) minutes" "This member was taken out of the load balancers for a planned stop and never put back.
+
+Server: $TCG_SERVER
+Time (UTC): $(_tcg_ts)
+
+While it lasts, /health answers 503 and the cluster guard restarts nothing here. The other
+members no longer wait for it before a restart of their own.
+Put it back:  $TCG_DIR/start.sh undrain   (or start its TAK: systemctl restart tak-cluster-guard-start)"
+  fi
+else
+  _alert_over "$DRAIN_ALERTED"
+fi
 
 START_FAILED=0
 systemctl is-failed --quiet takserver-messaging 2>/dev/null && START_FAILED=1
@@ -220,6 +310,16 @@ if [ "$TAK_SETTLED" = 1 ]; then
       && OOM_NEW="$OOM_NEW $_c"
   done
   OOM_NEW="${OOM_NEW# }"
+  # The lines are new once: kept while the restart waits (a cooldown, another member's), while
+  # messaging is the same start and for OOM_PENDING_SECS.
+  if [ -n "$OOM_NEW" ]; then
+    echo "$BOOT_ID ${_started:-0} $UPTIME $OOM_NEW" > "$OOM_PENDING"
+  elif read -r _ob _os _ou _oc 2>/dev/null < "$OOM_PENDING" && [ "$_ob" = "$BOOT_ID" ] \
+       && [ "$_os" = "${_started:-0}" ] && [[ "$_ou" =~ ^[0-9]{1,12}$ ]] && [ $((UPTIME - _ou)) -lt "$OOM_PENDING_SECS" ]; then
+    OOM_NEW=$(tr -cd 'a-z ' <<< "$_oc")
+  else
+    rm -f "$OOM_PENDING"
+  fi
 else
   _count "$PROCS_BAD" reset >/dev/null
   _count "$PORT_BAD" reset >/dev/null
@@ -260,59 +360,46 @@ _is_self() {
   _a=$(getent ahostsv4 "$1" 2>/dev/null | awk 'NR == 1 { print $1 }')
   ip -o addr show 2>/dev/null | grep -qwF "${_a:-$1}"
 }
-# The other members' /cluster pages, one per line (empty when one did not answer).
-PEER_PAGES=""
-_d=$(mktemp -d /tmp/tcg-peers.XXXXXX) && {
-  _i=0
+# The other members' /cluster pages, one per line, each after its place in cluster.json's list:
+# "before" or "after" this member (only the place when one did not answer).
+_peer_pages() {
+  local _d _e _h _p _i=0 _n _where=before
+  local -a _places=()
+  _d=$(mktemp -d /tmp/tcg-peers.XXXXXX) || return
   for _e in "${ENDPOINTS[@]}"; do
     read -r _h _p <<< "$_e"
-    _is_self "$_h" && continue
-    _i=$((_i + 1))
+    _is_self "$_h" && { _where=after; continue; }
+    _places[_i]=$_where
     curl -s --max-time 4 "http://$_h:$TCG_HEALTH_PORT/cluster" > "$_d/$_i" 2>/dev/null &
+    _i=$((_i + 1))
   done
   wait
-  for ((; _i > 0; _i--)); do
-    PEER_PAGES+="$(tr -d '\n' < "$_d/$_i" 2>/dev/null)"$'\n'
+  # Not in the list itself: its own page is among them, and must not hold it back.
+  [ "$_where" = after ] || _places=("${_places[@]/before/after}")
+  for ((_n = 0; _n < _i; _n++)); do
+    echo "${_places[_n]} $(tr -d '\n' 2>/dev/null < "$_d/$_n")"
   done
   rm -rf "${_d:?}"
 }
 # What they say, read once. Findings older than PEER_MAX_AGE ("stale": true, or by "age"; by
 # "at" from a guard that publishes no age) are not used: a member whose watch stopped minutes ago
 # says nothing about the cluster now. A restart under way or a drain counts even on a stale page
-# (a restart's run writes no state for minutes). Every value is checked here; the shell gets
+# (a restart's run writes no state for minutes), a drain for DRAIN_MAX_SECS; what a member in
+# either sees of its own delivery does not count (it stops, or warms up). Every value is checked here; the shell gets
 # numbers and names only.
-PEER_FRESH=0
-PEER_GRID=0
-PEER_DIGESTS=""
-PEER_CANARIES=""
-PEER_DELIVERY_KNOWN=0
-PEER_DELIVERY_FAILING=0
-PEER_SUBS_KNOWN=0
-PEER_SUBS_FAILING=0
-PEER_BUSY=""
-while IFS='=' read -r _k _v; do
-  case "$_k" in
-    fresh)            PEER_FRESH=$_v ;;
-    grid)             PEER_GRID=$_v ;;
-    digest)           PEER_DIGESTS+="$_v"$'\n' ;;
-    canary)           PEER_CANARIES+="$_v"$'\n' ;;
-    delivery_known)   PEER_DELIVERY_KNOWN=$_v ;;
-    delivery_failing) PEER_DELIVERY_FAILING=$_v ;;
-    subs_known)       PEER_SUBS_KNOWN=$_v ;;
-    subs_failing)     PEER_SUBS_FAILING=$_v ;;
-    busy)             PEER_BUSY="${PEER_BUSY:+$PEER_BUSY, }$_v" ;;
-  esac
-done < <(printf '%s' "$PEER_PAGES" | python3 -c '
+_peers_say() {
+  _peer_pages | python3 -c '
 import json, re, sys, time
-max_age, restart_max = float(sys.argv[1]), float(sys.argv[2])
+max_age, restart_max, drain_max = map(float, sys.argv[1:4])
 name = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 num = lambda v: v if type(v) in (int, float) else None
 now = time.time()
-c = dict(fresh=0, grid=0, delivery_known=0, delivery_failing=0, subs_known=0, subs_failing=0)
+c = dict(grid=0, delivery_known=0, delivery_failing=0, delivery_missing=0, subs_known=0, subs_failing=0)
 out = []
 for line in sys.stdin:
+    place, _, page = line.partition(" ")
     try:
-        p = json.loads(line)
+        p = json.loads(page)
     except Exception:
         continue
     if not isinstance(p, dict):
@@ -320,14 +407,18 @@ for line in sys.stdin:
     age = num(p.get("age"))
     if age is None and num(p.get("at")) is not None:
         age = now - p["at"]
+    busy = False
     if p.get("restarting") is True and age is not None and -max_age <= age <= restart_max:
-        out.append("busy=restarting")
+        busy = True
+        out.append("busy=" + ("claiming, listed " + place if p.get("claiming") is True else "restarting"))
     fresh = p.get("stale") is not True and age is not None and abs(age) <= max_age
     if p.get("draining") is True and (fresh or p.get("stale") is True):
-        out.append("busy=draining")
+        since = num(p.get("draining_for"))          # none: a guard that does not say
+        busy = True
+        if since is None or since <= drain_max:
+            out.append("busy=draining")
     if not fresh:
         continue
-    c["fresh"] += 1
     g = p.get("grid_servers")
     if type(g) is int and g > c["grid"]:
         c["grid"] = g
@@ -337,12 +428,15 @@ for line in sys.stdin:
     n = p.get("canary_name")
     if isinstance(n, str) and name.fullmatch(n):
         out.append("canary=" + n)
+    if busy:
+        continue
     # What it sees, not its verdict: one that calls a fault cluster-wide still reports it.
     if p.get("delivery") in ("ok", "failing"):
         c["delivery_known"] += 1
         m = p.get("canary_misses")
-        if p["delivery"] == "failing" or (type(m) is int and m >= 1):
-            c["delivery_failing"] += 1
+        failing = p["delivery"] == "failing"
+        c["delivery_failing"] += failing
+        c["delivery_missing"] += failing or (type(m) is int and m >= 1)
     f = p.get("subscriptions_failing")
     if type(f) is not bool and type(p.get("subscription_failures")) is int:
         f = p["subscription_failures"] > 0          # a guard that publishes no subscriptions_failing
@@ -350,10 +444,33 @@ for line in sys.stdin:
         c["subs_known"] += 1
         c["subs_failing"] += f
 out += ["%s=%d" % kv for kv in c.items()]
-print("\n".join(out))' "$PEER_MAX_AGE" "$RESTART_MAX_SECS" 2>/dev/null)
-for _v in "$PEER_FRESH" "$PEER_GRID" "$PEER_DELIVERY_KNOWN" "$PEER_DELIVERY_FAILING" "$PEER_SUBS_KNOWN" "$PEER_SUBS_FAILING"; do
-  [[ "$_v" =~ ^[0-9]{1,6}$ ]] || { PEER_FRESH=0 PEER_GRID=0 PEER_DELIVERY_KNOWN=0 PEER_DELIVERY_FAILING=0 PEER_SUBS_KNOWN=0 PEER_SUBS_FAILING=0; break; }
-done
+print("\n".join(out))' "$PEER_MAX_AGE" "$RESTART_MAX_SECS" "$DRAIN_MAX_SECS" 2>/dev/null
+}
+PEER_GRID=0
+PEER_DIGESTS=""
+PEER_CANARIES=""
+PEER_DELIVERY_KNOWN=0
+PEER_DELIVERY_FAILING=0          # 2 misses in a row or more, as this member's own verdict asks
+PEER_DELIVERY_MISSING=0          # one or more
+PEER_SUBS_KNOWN=0
+PEER_SUBS_FAILING=0
+PEER_BUSY=""
+while IFS='=' read -r _k _v; do
+  case "$_k" in
+    digest) PEER_DIGESTS+="$_v"$'\n'; continue ;;
+    canary) PEER_CANARIES+="$_v"$'\n'; continue ;;
+    busy)   PEER_BUSY="${PEER_BUSY:+$PEER_BUSY; }$_v"; continue ;;
+  esac
+  [[ "$_v" =~ ^[0-9]{1,6}$ ]] || continue
+  case "$_k" in
+    grid)             PEER_GRID=$_v ;;
+    delivery_known)   PEER_DELIVERY_KNOWN=$_v ;;
+    delivery_failing) PEER_DELIVERY_FAILING=$_v ;;
+    delivery_missing) PEER_DELIVERY_MISSING=$_v ;;
+    subs_known)       PEER_SUBS_KNOWN=$_v ;;
+    subs_failing)     PEER_SUBS_FAILING=$_v ;;
+  esac
+done < <(_peers_say)
 # most <failing> <known> -> 0 when most of the members that said report it
 _most() { [ "$2" -gt 0 ] && [ $(( $1 * 2 )) -gt "$2" ]; }
 GRID_SERVERS=null
@@ -424,9 +541,11 @@ SUBS_OK=true
 SUBS_FAILING=false               # published for the others: new failures in this check or the last
 SUBS_WIDE=false
 { [ "$SUBS_FAILED" -gt 0 ] || [ "${_subs_before:-0}" -gt 0 ]; } && SUBS_FAILING=true
+_seen=0
+[ "$SUBS_FAILED" -gt 0 ] && _most "$PEER_SUBS_FAILING" "$PEER_SUBS_KNOWN" && _seen=1
+_hold "$WIDE_SUBS_HOLD" "$WIDE_CHECKS" "$_seen" && SUBS_WIDE=true
 if [ "$SUBS_FAILED" -gt 0 ]; then
-  if _most "$PEER_SUBS_FAILING" "$PEER_SUBS_KNOWN"; then
-    SUBS_WIDE=true
+  if [ "$SUBS_WIDE" = true ]; then
     tcg_log cluster "$SUBS_FAILED new client(s) could not subscribe, and so on $PEER_SUBS_FAILING of $PEER_SUBS_KNOWN other members — cluster-wide, /health stays up"
   elif [ "${_subs_before:-0}" -gt 0 ]; then
     SUBS_OK=false
@@ -448,6 +567,7 @@ DELIVERY_PEERS_SEEN=null
 DELIVERY_WIDE=false
 CANARY_MISSES=0
 _misses=0
+_wide_seen=0
 if [ -f "$TCG_CANARY_DIR/client.pem" ] && [ -f "$TCG_CANARY_DIR/client.key" ] && [ -f "$TCG_CANARY_DIR/ca.pem" ]; then
   systemctl is-active --quiet "$CANARY_UNIT" 2>/dev/null || systemctl start --no-block "$CANARY_UNIT"
   DELIVERY=unknown
@@ -487,16 +607,23 @@ PY
         DELIVERY=failing
         DELIVERY_OK=false
         DELIVERY_MISSED_FOR=${_missed_for:-0}
-        if _most "$PEER_DELIVERY_FAILING" "$PEER_DELIVERY_KNOWN"; then
-          # Most of the others miss their canaries too: a cause they share, which neither a
-          # drain nor a restart of this member mends.
-          DELIVERY_WIDE=true
-          DELIVERY_OK=true
-        elif [ "$DELIVERY_MISSED_FOR" -ge "$DELIVERY_RESTART_SECS" ] && [ "$MAJORITY" = 1 ]; then
-          DELIVERY_RESTART=1
-        fi
+        _most "$PEER_DELIVERY_FAILING" "$PEER_DELIVERY_KNOWN" && _wide_seen=1
       fi ;;
   esac
+  # Most of the others miss their canaries too: a cause they share, which neither a drain nor a
+  # restart of this member mends.
+  _hold "$WIDE_DELIVERY_HOLD" "$WIDE_CHECKS" "$_wide_seen" && DELIVERY_WIDE=true
+  if [ "$DELIVERY_OK" = false ]; then
+    if [ "$DELIVERY_WIDE" = true ]; then
+      DELIVERY_OK=true
+    elif _most "$PEER_DELIVERY_MISSING" "$PEER_DELIVERY_KNOWN" \
+         && [ "$(_count "$WIDE_MAYBE" up)" -le "$WIDE_MAYBE_CHECKS" ]; then
+      DELIVERY_OK=true               # theirs may be the same fault, a check behind
+    elif [ "$DELIVERY_MISSED_FOR" -ge "$DELIVERY_RESTART_SECS" ] && [ "$MAJORITY" = 1 ]; then
+      DELIVERY_RESTART=1
+    fi
+  fi
+  [ "$DELIVERY" = failing ] || rm -f "$WIDE_MAYBE"
   if [ "$DELIVERY" = ok ]; then
     _expected=$PEER_CANARIES
     DELIVERY_PEERS=0
@@ -516,7 +643,7 @@ PY
   fi
 else
   systemctl is-active --quiet "$CANARY_UNIT" 2>/dev/null && systemctl stop "$CANARY_UNIT"
-  rm -f "$CANARY_STATE" "$DELIVERY_CROSS_BAD"
+  rm -f "$CANARY_STATE" "$DELIVERY_CROSS_BAD" "$WIDE_DELIVERY_HOLD" "$WIDE_MAYBE"
 fi
 [[ "$CANARY_NAME" =~ $NAME_RE ]] || CANARY_NAME=""
 
@@ -525,19 +652,17 @@ _comps_json=$(printf '"%s", ' $TCG_COMPONENTS); _comps_json="[${_comps_json%, }]
 _missing_json="[]"
 [ -n "$MISSING" ] && { _missing_json=$(printf '"%s", ' $MISSING); _missing_json="[${_missing_json%, }]"; }
 _write_state() {
-  printf '{"at": %s, "role": "%s", "components": %s, "members": %s, "reachable": %s, "quorum_enforced": %s, "quorum_ok": %s, "nats_link": "%s", "nats_link_ok": %s, "grid_servers": %s, "grid_ok": %s, "users": "%s", "users_ok": %s, "userfile": "%s", "userfile_peers": %s, "userfile_agree": %s, "subscription_failures": %s, "subscriptions_ok": %s, "subscriptions_failing": %s, "subscriptions_cluster_wide": %s, "delivery": "%s", "delivery_ok": %s, "delivery_cluster_wide": %s, "canary_name": "%s", "canary_seq": %s, "canary_misses": %s, "delivery_peers": %s, "delivery_peers_seen": %s, "missing": %s, "draining": %s, "restarting": %s}\n' \
+  printf '{"at": %s, "role": "%s", "components": %s, "members": %s, "reachable": %s, "quorum_enforced": %s, "quorum_ok": %s, "nats_link": "%s", "nats_link_ok": %s, "grid_servers": %s, "grid_ok": %s, "users": "%s", "users_ok": %s, "userfile": "%s", "userfile_peers": %s, "userfile_agree": %s, "subscription_failures": %s, "subscriptions_ok": %s, "subscriptions_failing": %s, "subscriptions_cluster_wide": %s, "delivery": "%s", "delivery_ok": %s, "delivery_cluster_wide": %s, "canary_name": "%s", "canary_seq": %s, "canary_misses": %s, "delivery_peers": %s, "delivery_peers_seen": %s, "missing": %s, "draining": %s, "restarting": %s, "claiming": %s}\n' \
     "$(date +%s)" "$TCG_ROLE" "$_comps_json" "$MEMBERS" "$REACHABLE" "$QUORUM_ENFORCED" "$QUORUM_OK" \
     "$NATS_LINK" "$NATS_LINK_OK" "$GRID_SERVERS" "$GRID_OK" "$USERS_STATE" "$USERS_OK" "$USERFILE_DIGEST" "$USERS_PEERS" "$USERS_AGREE" \
     "${SUBS_FAILED:-0}" "$SUBS_OK" "$SUBS_FAILING" "$SUBS_WIDE" "$DELIVERY" "$DELIVERY_OK" "$DELIVERY_WIDE" "$CANARY_NAME" "$CANARY_SEQ" "$CANARY_MISSES" "$DELIVERY_PEERS" "$DELIVERY_PEERS_SEEN" \
-    "$_missing_json" "$DRAINING" "${1:-false}" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+    "$_missing_json" "$DRAINING" "${1:-false}" "${2:-false}" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 }
 _write_state
 
 # ── Alerts (never a restart) ────────────────────────────────────────────────
-if [ "$QUORUM_OK" = false ] && [ ! -f "$QUORUM_ALERTED" ]; then
-  touch "$QUORUM_ALERTED"
-  tcg_log cluster "minority: reaches $REACHABLE of $MEMBERS members — /health answers 503"
-  tcg_alert "TAK Cluster: $TCG_SERVER is cut off from the cluster" "This TAK Server host can reach only $REACHABLE of the $MEMBERS cluster members.
+if [ "$QUORUM_OK" = false ]; then
+  _alert_once "$QUORUM_ALERTED" cluster "minority: reaches $REACHABLE of $MEMBERS members — /health answers 503" "TAK Cluster: $TCG_SERVER is cut off from the cluster" "This TAK Server host can reach only $REACHABLE of the $MEMBERS cluster members.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -546,8 +671,7 @@ Its clients and the clients of the other hosts no longer see each other.
 Action taken: /health on this host answers 503, so the load balancers move its clients to the
 hosts that still have the majority. TAK Server keeps running; the host reports healthy again as
 soon as it reaches most of the cluster."
-elif [ "$QUORUM_OK" = true ] && [ -f "$QUORUM_ALERTED" ]; then
-  rm -f "$QUORUM_ALERTED"
+elif _alert_over "$QUORUM_ALERTED"; then
   tcg_log cluster "majority again: reaches $REACHABLE of $MEMBERS members"
   tcg_alert "TAK Cluster: $TCG_SERVER rejoined the cluster" "This TAK Server host reaches $REACHABLE of the $MEMBERS cluster members again and reports healthy.
 
@@ -556,10 +680,7 @@ Time (UTC): $(_tcg_ts)"
 fi
 
 if [ "$MEMBERS" -gt 0 ] && [ "$REACHABLE" -eq 0 ] && [ "$TAK_UP" = 1 ]; then
-  if [ ! -f "$NATSDOWN_ALERTED" ]; then
-    touch "$NATSDOWN_ALERTED"
-    tcg_log cluster "no NATS server reachable ($MEMBERS configured) — not restarting"
-    tcg_alert "TAK Cluster: no NATS server reachable from $TCG_SERVER" "None of the $MEMBERS NATS servers accepts a connection from this host.
+  _alert_once "$NATSDOWN_ALERTED" cluster "no NATS server reachable ($MEMBERS configured) — not restarting" "TAK Cluster: no NATS server reachable from $TCG_SERVER" "None of the $MEMBERS NATS servers accepts a connection from this host.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -567,15 +688,12 @@ Time (UTC): $(_tcg_ts)
 CoT does not cross between TAK hosts until NATS is back. TAK Server is not restarted for this;
 if NATS stays away for more than about two minutes, the cluster guard restarts messaging once
 NATS answers again (TAK's NATS client does not reconnect after that)."
-  fi
 elif [ "$REACHABLE" -gt 0 ]; then
-  rm -f "$NATSDOWN_ALERTED"
+  _alert_over "$NATSDOWN_ALERTED"
 fi
 
-if [ "$USERS_OK" = false ] && [ "$(cat "$USERS_ALERTED" 2>/dev/null)" != "$USERFILE_DIGEST" ]; then
-  echo "$USERFILE_DIGEST" > "$USERS_ALERTED"
-  tcg_log cluster "UserAuthenticationFile.xml differs from all $USERS_PEERS other members — not restarting"
-  tcg_alert "TAK Cluster: users on $TCG_SERVER differ from the other members" "This host's UserAuthenticationFile.xml does not match the copy on any of the $USERS_PEERS other cluster members that answered.
+if [ "$USERS_OK" = false ]; then
+  _alert_once "$USERS_ALERTED" cluster "UserAuthenticationFile.xml differs from all $USERS_PEERS other members — not restarting" "TAK Cluster: users on $TCG_SERVER differ from the other members" "This host's UserAuthenticationFile.xml does not match the copy on any of the $USERS_PEERS other cluster members that answered.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -583,9 +701,9 @@ Time (UTC): $(_tcg_ts)
 Each messaging process uses its own copy from the moment it starts; clients whose user or groups
 differ here may land in __ANON__, with no traffic to or from the other hosts.
 Action taken: none. Fix: copy the right UserAuthenticationFile.xml (owner tak) here, then restart
-takserver-messaging and takserver-api. Compare \"userfile\" at http://<member>:$TCG_HEALTH_PORT/cluster."
-elif [ "$USERS_OK" = true ]; then
-  rm -f "$USERS_ALERTED"
+takserver-messaging and takserver-api. Compare \"userfile\" at http://<member>:$TCG_HEALTH_PORT/cluster." "$USERFILE_DIGEST"
+else
+  _alert_over "$USERS_ALERTED"
 fi
 
 if [ "$DELIVERY_OK" = false ] && [ ! -f "$DELIVERY_ALERTED" ]; then
@@ -596,10 +714,8 @@ elif [ "$DELIVERY" = ok ] && [ -f "$DELIVERY_ALERTED" ]; then
   tcg_log cluster "CoT delivered on this member again"
 fi
 
-if [ "$(cat "$DELIVERY_CROSS_BAD" 2>/dev/null || echo 0)" -ge "$DELIVERY_CROSS_CHECKS" ] && [ ! -f "$DELIVERY_CROSS_ALERTED" ]; then
-  touch "$DELIVERY_CROSS_ALERTED"
-  tcg_log cluster "canaries of only $DELIVERY_PEERS_SEEN of $DELIVERY_PEERS other members reach this member — not restarting"
-  tcg_alert "TAK Cluster: CoT between $TCG_SERVER and the other members is missing" "CoT sent on this member reaches its own clients, but the delivery canaries of only $DELIVERY_PEERS_SEEN of the $DELIVERY_PEERS other members that run one reached it in the last minute.
+if [ "$(cat "$DELIVERY_CROSS_BAD" 2>/dev/null || echo 0)" -ge "$DELIVERY_CROSS_CHECKS" ]; then
+  _alert_once "$DELIVERY_CROSS_ALERTED" cluster "canaries of only $DELIVERY_PEERS_SEEN of $DELIVERY_PEERS other members reach this member — not restarting" "TAK Cluster: CoT between $TCG_SERVER and the other members is missing" "CoT sent on this member reaches its own clients, but the delivery canaries of only $DELIVERY_PEERS_SEEN of the $DELIVERY_PEERS other members that run one reached it in the last minute.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -607,14 +723,13 @@ Time (UTC): $(_tcg_ts)
 Action taken: none. From one member it is not certain which side is broken: compare
 \"delivery_peers_seen\" at http://<member>:$TCG_HEALTH_PORT/cluster on every member, and the Ignite grid."
 elif [ "$(cat "$DELIVERY_CROSS_BAD" 2>/dev/null || echo 0)" -eq 0 ]; then
-  rm -f "$DELIVERY_CROSS_ALERTED"
+  _alert_over "$DELIVERY_CROSS_ALERTED"
 fi
 
 # A fault most members report at once: an alert, neither a drain nor a restart.
-if [ "$DELIVERY_WIDE" = true ] && [ ! -f "$WIDE_DELIVERY_ALERTED" ]; then
-  touch "$WIDE_DELIVERY_ALERTED"
-  tcg_log cluster "CoT not delivered on this member ($_misses canary messages missed in a row), and $PEER_DELIVERY_FAILING of $PEER_DELIVERY_KNOWN other members miss theirs — cluster-wide, not draining, not restarting"
-  tcg_alert "TAK Cluster: CoT is not delivered on most members" "The delivery canary on $TCG_SERVER has missed $_misses messages in a row, and the canaries of $PEER_DELIVERY_FAILING of the $PEER_DELIVERY_KNOWN other members that answered miss theirs too.
+[ "$DELIVERY_WIDE" = true ] && rm -f "$WIDE_DELIVERY_ALERTED.clear"
+if [ "$DELIVERY_WIDE" = true ]; then
+  _alert_once "$WIDE_DELIVERY_ALERTED" cluster "CoT not delivered on this member ($_misses canary messages missed in a row), and $PEER_DELIVERY_FAILING of $PEER_DELIVERY_KNOWN other members miss theirs — cluster-wide, not draining, not restarting" "TAK Cluster: CoT is not delivered on most members" "The delivery canary on $TCG_SERVER has missed $_misses messages in a row, and the canaries of $PEER_DELIVERY_FAILING of the $PEER_DELIVERY_KNOWN other members that answered miss theirs too.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -624,13 +739,12 @@ to every member), or the Ignite grid as a whole. Draining every member would lea
 balancers nothing, and restarting them all mends neither.
 Action taken: none; /health is not failed for this. Compare \"delivery\" and \"canary_misses\"
 at http://<member>:$TCG_HEALTH_PORT/cluster on every member."
-elif [ "$DELIVERY_WIDE" = false ] && [ -f "$WIDE_DELIVERY_ALERTED" ]; then
-  rm -f "$WIDE_DELIVERY_ALERTED"
-  tcg_log cluster "CoT delivery is no longer failing on most members"
+elif _rearm "$WIDE_DELIVERY_ALERTED"; then
+  tcg_log cluster "CoT delivery has not failed on most members for $((WIDE_REARM_CHECKS * CHECK_EVERY / 60)) min"
 fi
-if [ "$SUBS_WIDE" = true ] && [ ! -f "$WIDE_SUBS_ALERTED" ]; then
-  touch "$WIDE_SUBS_ALERTED"
-  tcg_alert "TAK Cluster: new clients cannot subscribe on most members" "$SUBS_FAILED new client(s) on $TCG_SERVER could not subscribe (\"Remote exception adding subscription\"), and so did new clients on $PEER_SUBS_FAILING of the $PEER_SUBS_KNOWN other members that answered.
+[ "$SUBS_WIDE" = true ] && rm -f "$WIDE_SUBS_ALERTED.clear"
+if [ "$SUBS_WIDE" = true ]; then
+  _alert_once "$WIDE_SUBS_ALERTED" cluster "new clients cannot subscribe on most members — not draining" "TAK Cluster: new clients cannot subscribe on most members" "$SUBS_FAILED new client(s) on $TCG_SERVER could not subscribe (\"Remote exception adding subscription\"), and so did new clients on $PEER_SUBS_FAILING of the $PEER_SUBS_KNOWN other members that answered.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
@@ -638,8 +752,8 @@ Time (UTC): $(_tcg_ts)
 A cause the members share, most likely the Ignite grid. Action taken: none; /health is not
 failed for this, so the load balancers keep every member.
   tail -100 $TAK_HOME/logs/takserver-messaging.log"
-elif [ "$SUBS_FAILING" = false ] && [ -f "$WIDE_SUBS_ALERTED" ]; then
-  rm -f "$WIDE_SUBS_ALERTED"
+else
+  _rearm "$WIDE_SUBS_ALERTED"
 fi
 
 # ── Restarts ────────────────────────────────────────────────────────────────
@@ -660,7 +774,7 @@ if [ "$TAK_SETTLED" = 1 ]; then
   elif [ -n "$OOM_NEW" ]; then
     KIND=member
     WHY="$OOM_NEW logged OutOfMemoryError: Java heap space"
-    RESET="$STATE_DIR/oom_bad"
+    RESET="$OOM_PENDING"
   elif [ "$PROCS_FAILS" -ge "$PROCS_CHECKS" ] && [ "$MISSING" = api ]; then
     KIND=components; ACTION=api
     WHY="the API process has been missing for $PROCS_FAILS checks (devices on 8089 stay connected)"
@@ -684,25 +798,38 @@ elif [ "$START_FAILED" = 1 ] && [ "$UPTIME" -ge "$FAILED_START_UPTIME_SECS" ]; t
   RESET="$STATE_DIR/start_failed"
 fi
 if [ -z "$KIND" ]; then
-  rm -f "$CAP_LOGGED" "$DEFER_LOGGED"
+  rm -f "$CAP_LOGGED" "$CAP_LOGGED.try" "$DEFER_LOGGED" "$DEFER_COUNT" "$DEFER_ALERTED" "$DEFER_ALERTED.try"
   exit 0
 fi
 _kind="${RESET##*/}"
 
 # One member at a time: while another reports a restart under way or a drain (a planned stop),
 # this one waits and looks again at the next check.
-if [ -n "$PEER_BUSY" ]; then
+_defer() {
   if [ "$(cat "$DEFER_LOGGED" 2>/dev/null)" != "$_kind" ]; then
     echo "$_kind" > "$DEFER_LOGGED"
     tcg_log SKIP "$WHY — another member reports: $PEER_BUSY; restarting once none does"
   fi
+  if [ "$(_count "$DEFER_COUNT" up)" -ge "$DEFER_ALERT_CHECKS" ]; then
+    _alert_once "$DEFER_ALERTED" SKIP "$WHY — still waiting after $((DEFER_ALERT_CHECKS * CHECK_EVERY / 60)) min for another member ($PEER_BUSY)" "TAK Cluster: $TCG_SERVER is waiting for another member to restart" "The cluster guard would restart part of this member, but only one member goes at a time, and for $((DEFER_ALERT_CHECKS * CHECK_EVERY / 60)) minutes another one has reported: $PEER_BUSY.
+
+Server: $TCG_SERVER
+Time (UTC): $(_tcg_ts)
+Problem: $WHY
+
+A drain left behind by an interrupted step looks like this: see \"draining\" and \"draining_for\" at
+http://<member>:$TCG_HEALTH_PORT/cluster on every member, and end it there with
+$TCG_DIR/start.sh undrain. A drain older than $((DRAIN_MAX_SECS / 60)) minutes is no longer waited for."
+  fi
+}
+if [ -n "$PEER_BUSY" ]; then
+  _defer
   exit 0
 fi
-rm -f "$DEFER_LOGGED"
 
 if [ -e "$RESTART_LOCK" ]; then
   # "<boot id> <seconds since boot>" when it was taken; without them, its file's age.
-  read -r _lb _lu < "$RESTART_LOCK" 2>/dev/null
+  read -r _lb _lu 2>/dev/null < "$RESTART_LOCK"
   if [[ "$_lu" =~ ^[0-9]{1,12}$ ]] && [ "$_lb" = "$BOOT_ID" ] && [ "$_lu" -le "$UPTIME" ]; then
     _lage=$((UPTIME - _lu))
   elif [[ "$_lu" =~ ^[0-9]{1,12}$ ]] && [ -n "$_lb" ]; then
@@ -717,13 +844,14 @@ if [ -e "$RESTART_LOCK" ]; then
 fi
 
 # The counters. Unreadable (a write that failed on a full disk truncates them) or from ahead of
-# the clock (stepped back) counts as a restart just made and as the cap reached, never as none:
-# the file is written anew from now, so the cooldown ends 15 minutes later once it can be.
+# the clock (stepped back) counts as a restart just made, never as none: the file is written anew
+# from now, so the cooldown ends 15 minutes later once it can be. An unreadable day's count is
+# written anew too, with one restart left.
 COUNTERS_BAD=""
 _mark_restart() { echo "$BOOT_ID $UPTIME $NOW" > "$LAST_RESTART_FILE" 2>/dev/null; }
 if [ -e "$LAST_RESTART_FILE" ]; then
   _since_last=""
-  read -r _a _b _ < "$LAST_RESTART_FILE" 2>/dev/null
+  read -r _a _b _ 2>/dev/null < "$LAST_RESTART_FILE"
   if [[ "$_b" =~ ^[0-9]{1,12}$ ]] && [ "$_a" = "$BOOT_ID" ] && [ "$_b" -le "$UPTIME" ]; then
     _since_last=$((UPTIME - _b))                     # this boot: seconds since boot, no clock
   elif [[ "$_b" =~ ^[0-9]{1,12}$ ]] && [[ "$_a" =~ ^[A-Za-z0-9-]{1,64}$ ]] && [ "$_a" != "$BOOT_ID" ]; then
@@ -744,7 +872,7 @@ fi
 # The day's count: a window of 24 hours, measured in seconds since boot within a boot and by the
 # wall clock across one; begun "in the future" (the clock stepped back) it begins again from now
 # and keeps its count.
-read -r _wb _wu _ww < "$DAILY_WINDOW_FILE" 2>/dev/null
+read -r _wb _wu _ww 2>/dev/null < "$DAILY_WINDOW_FILE"
 _elapsed=""
 if [[ "$_wu" =~ ^[0-9]{1,12}$ ]] && [ "$_wb" = "$BOOT_ID" ] && [ "$_wu" -le "$UPTIME" ]; then
   _elapsed=$((UPTIME - _wu))
@@ -760,32 +888,51 @@ elif [ -z "$_elapsed" ] || [ "$_elapsed" -lt 0 ]; then
   echo "$BOOT_ID $UPTIME $NOW" > "$DAILY_WINDOW_FILE" 2>/dev/null
 fi
 _daily=$(cat "$DAILY_COUNT_FILE" 2>/dev/null)
-[[ "$_daily" =~ ^[0-9]{1,6}$ ]] || COUNTERS_BAD="${COUNTERS_BAD:-restart_count_24h cannot be read}"
+if ! [[ "$_daily" =~ ^[0-9]{1,6}$ ]] && [ -z "$COUNTERS_BAD" ]; then
+  if { echo $((MAX_DAILY_RESTARTS - 1)) > "$DAILY_COUNT_FILE" \
+       && echo "$BOOT_ID $UPTIME $NOW" > "$DAILY_WINDOW_FILE" && _mark_restart; } 2>/dev/null; then
+    tcg_log SKIP "$WHY — restart_count_24h could not be read; counted as a restart just made, one left for the next 24 h"
+    exit 0
+  fi
+  COUNTERS_BAD="restart_count_24h cannot be written"
+fi
 if [ -n "$COUNTERS_BAD" ] || [ "$_daily" -ge "$MAX_DAILY_RESTARTS" ]; then
   _why="daily restart cap ($MAX_DAILY_RESTARTS) reached"
   [ -n "$COUNTERS_BAD" ] && { _why="the restart counters cannot be kept ($COUNTERS_BAD in $STATE_DIR: a full disk?), so no restart"; _kind="counters"; }
-  if [ "$(cat "$CAP_LOGGED" 2>/dev/null)" != "$_kind" ]; then
-    echo "$_kind" > "$CAP_LOGGED"
-    tcg_log SKIP "$WHY — $_why, manual intervention required"
-    tcg_alert "TAK Cluster: $TCG_SERVER needs a person" "The cluster guard would restart part of this cluster member, but $_why.
+  _alert_once "$CAP_LOGGED" SKIP "$WHY — $_why, manual intervention required" "TAK Cluster: $TCG_SERVER needs a person" "The cluster guard would restart part of this cluster member, but $_why.
 
 Server: $TCG_SERVER
 Time (UTC): $(_tcg_ts)
 Problem: $WHY
 
-/health on this host answers 503 while this lasts where the problem is one it covers."
-  fi
+/health on this host answers 503 while this lasts where the problem is one it covers." "$_kind"
   exit 0
 fi
-rm -f "$CAP_LOGGED"
+rm -f "$CAP_LOGGED" "$CAP_LOGGED.try"
+
+# Another member may have come to the same point since this check read its page (4 s ago when a
+# third one did not answer). Say so, let every check that has not seen it finish, and look again:
+# one restarting goes first, and of two about to, the one listed first.
+_write_state true true
+sleep "$CLAIM_SECS"
+PEER_BUSY=$(_peers_say | sed -n 's/^busy=//p' | grep -vxF 'claiming, listed after' | paste -sd';')
+if [ -n "$PEER_BUSY" ]; then
+  _write_state
+  _defer
+  exit 0
+fi
+rm -f "$DEFER_LOGGED" "$DEFER_COUNT" "$DEFER_ALERTED" "$DEFER_ALERTED.try"
 
 # Recorded before it is made: a restart that cannot be counted is not made (a restart every
 # check on a full disk is worse than none).
 if ! { _mark_restart && echo $((_daily + 1)) > "$DAILY_COUNT_FILE"; } 2>/dev/null; then
   tcg_log SKIP "$WHY — the restart cannot be recorded in $STATE_DIR (a full disk?), so it is not made"
+  _write_state
   exit 0
 fi
 
+# No longer only about to: before the alert, which can take half a minute with the management VM away.
+_write_state true
 case "$KIND" in
   rejoin)     _what="$TCG_IGNITE_UNIT, then takserver-${TCG_COMPONENTS// /, takserver-}" ;;
   member)     _what="takserver-${TCG_COMPONENTS// /, takserver-}" ;;
@@ -809,7 +956,6 @@ Check after the restart:
 echo "$BOOT_ID $UPTIME" > "$RESTART_LOCK"
 trap 'rm -f "$RESTART_LOCK"' EXIT
 trap 'exit 143' TERM INT HUP
-_write_state true
 case "$KIND" in
   rejoin)
     # This member's TAK first: its processes are clients of the grid it was left in, and
@@ -834,6 +980,32 @@ case "$KIND" in
     # shellcheck disable=SC2086
     tcg_start $ACTION ;;
 esac
+# What the stopped JVMs logged until the end is not news of the new ones.
+for _c in messaging api; do
+  _new_lines "$TAK_HOME/logs/takserver-$_c.log" "$OOM_POS.$_c" 'OutOfMemoryError: Java heap space' >/dev/null
+done
+# Under way until this member serves again: a starting messaging calls every other TAK process of the
+# cluster (its CoreConfig is loaded), and when one was stopped a moment ago the start fails
+# ("Application run failed ... node left topology") and leaves a JVM without 8089. Another member
+# restarting meanwhile does that to this one, and this one to it (lab, 2026-12-26: both, in
+# step, every 15 minutes). A start that failed all the same is made again, once.
 sleep 30
-rm -f "$RESTART_LOCK" "$RESET" "$PROCS_BAD" "$PORT_BAD"
+if [ "$KIND $ACTION" != "components api" ]; then
+  _log="$TAK_HOME/logs/takserver-messaging.log"
+  rm -f "$STATE_DIR/start_pos"
+  _new_lines "$_log" "$STATE_DIR/start_pos" "$START_FAILED_LINE" >/dev/null
+  _again=1
+  for ((_i = 0; _i < SERVES_SECS / 5; _i++)); do
+    ss -ltnH "sport = :8089" 2>/dev/null | grep -q LISTEN && break
+    if [ "$_again" = 1 ] && [ "$(_new_lines "$_log" "$STATE_DIR/start_pos" "$START_FAILED_LINE")" -gt 0 ]; then
+      _again=0
+      tcg_log restart "messaging's start failed (another TAK process left the cluster meanwhile?) — starting it once more"
+      tcg_stop messaging
+      tcg_start messaging
+    fi
+    sleep 5
+  done
+  rm -f "$STATE_DIR/start_pos"
+fi
+rm -f "$RESTART_LOCK" "$RESET" "$PROCS_BAD" "$PORT_BAD" "$OOM_PENDING"
 exit 0
