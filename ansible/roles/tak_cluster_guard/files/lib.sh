@@ -23,6 +23,7 @@ TCG_STATE="${TCG_STATE:-/var/lib/tak-cluster-guard}"
 TCG_LOGDIR="${TCG_LOGDIR:-/var/log/tak-cluster-guard}"
 TCG_RUN="${TCG_RUN:-/run/tak-cluster-guard}"
 TCG_UPTIME="${TCG_UPTIME:-/proc/uptime}"
+TCG_BOOT_ID="${TCG_BOOT_ID:-/proc/sys/kernel/random/boot_id}"
 TAK_HOME="${TAK_HOME:-/opt/tak}"
 GD_DIR="${GD_DIR:-/opt/tak-guarddog}"      # Guard Dog's alert senders, when infra-TAK has them
 TCG_CONF="$TCG_ETC/cluster.json"
@@ -43,6 +44,7 @@ TCG_IGNITE_UNIT=""
 TCG_DRAIN=10
 TCG_ROLE=""
 TCG_NATS=""
+TCG_CONF_READ=""       # 1 once cluster.json was read (start.sh condition fails closed without it)
 if [ -f "$TCG_CONF" ]; then
   {
     IFS= read -r _c_comp
@@ -51,12 +53,16 @@ if [ -f "$TCG_CONF" ]; then
     IFS= read -r _c_drain
     IFS= read -r _c_role
     IFS= read -r _c_nats
+    IFS= read -r _c_read
   } < <(python3 - "$TCG_CONF" <<'PY'
 import json, re, sys
-comps, prim, ign, drain, role, nats = [], "", "", "", "", []
+comps, prim, ign, drain, role, nats, read = [], "", "", "", "", [], ""
 try:
     with open(sys.argv[1]) as f:
         c = json.load(f)
+    if not isinstance(c, dict):
+        raise ValueError("not an object")
+    read = "1"
     order = ["config", "messaging", "api", "retention", "plugins"]
     listed = c.get("components")
     got = [x for x in order if x in listed] if isinstance(listed, list) else []
@@ -81,7 +87,7 @@ try:
             nats.append("%s:%s" % (m.group(1), m.group(2) or "4222"))
 except Exception:
     pass
-print(" ".join(comps)); print(prim); print(ign); print(drain); print(role); print(" ".join(nats))
+print(" ".join(comps)); print(prim); print(ign); print(drain); print(role); print(" ".join(nats)); print(read)
 PY
   )
   TCG_COMPONENTS="${_c_comp:-}"
@@ -92,7 +98,9 @@ PY
   # shellcheck disable=SC2034  # watch.sh
   TCG_ROLE="${_c_role:-}"
   TCG_NATS="${_c_nats:-}"
-  unset _c_comp _c_prim _c_ign _c_drain _c_role _c_nats
+  # shellcheck disable=SC2034  # start.sh
+  TCG_CONF_READ="${_c_read:-}"
+  unset _c_comp _c_prim _c_ign _c_drain _c_role _c_nats _c_read
 fi
 
 # tcg_tcp_up <host> <port> -> 0 when it accepts a connection. Checked first: they go into a
@@ -102,14 +110,15 @@ tcg_tcp_up() {
   timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null
 }
 
-# tcg_cluster_element -> CoreConfig's <cluster ...> start tag on one line, outside comments.
+# tcg_cluster_element -> CoreConfig's <cluster ...> start tag on one line, outside comments
+# (nothing when it has none). Non-zero when CoreConfig cannot be read or python3 does not run.
 tcg_cluster_element() {
   python3 - "$TAK_HOME/CoreConfig.xml" <<'PY' 2>/dev/null
 import re, sys
 try:
     text = open(sys.argv[1], errors="replace").read()
 except Exception:
-    sys.exit(0)
+    sys.exit(3)
 text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
 m = re.search(r"<cluster\s[^>]*>", text)
 if m:
@@ -117,13 +126,15 @@ if m:
 PY
 }
 
-# tcg_cluster_mode -> 0 when TAK's CoreConfig has cluster mode on (not Kubernetes).
-tcg_cluster_mode() {
-  local _el; _el="$(tcg_cluster_element)"
-  case "$_el" in *'enabled="true"'*) ;; *) return 1 ;; esac
-  case "$_el" in *'kubernetes="true"'*) return 1 ;; esac
+# tcg_cluster_mode_of <cluster element> -> 0 when it has cluster mode on (not Kubernetes).
+tcg_cluster_mode_of() {
+  case "$1" in *'enabled="true"'*) ;; *) return 1 ;; esac
+  case "$1" in *'kubernetes="true"'*) return 1 ;; esac
   return 0
 }
+
+# tcg_cluster_mode -> 0 when TAK's CoreConfig has cluster mode on (not Kubernetes).
+tcg_cluster_mode() { tcg_cluster_mode_of "$(tcg_cluster_element)"; }
 
 # tcg_member -> 0 when this host is a cluster member the guard runs: cluster.json lists its
 # components and CoreConfig is in cluster mode. A member made standalone for TAK's own upgrade
@@ -161,6 +172,14 @@ tcg_started_monotonic() {
 }
 
 tcg_uptime() { awk '{print int($1)}' "$TCG_UPTIME"; }
+
+# tcg_boot_id -> this boot's id ("unknown" when the kernel does not say): seconds since boot
+# (tcg_uptime) from another boot are not comparable.
+tcg_boot_id() {
+  local _b
+  _b=$(tr -cd '0-9a-f-' < "$TCG_BOOT_ID" 2>/dev/null | head -c 64)
+  echo "${_b:-unknown}"
+}
 
 # tcg_wait_config <log line mark> -> wait (up to 5 min) for a NEW "Started TAK Server config
 # Microservice" line. A rotated log (shorter than the mark) is read whole.
