@@ -258,6 +258,14 @@ only thing standing between you and a schemaless server.
   `self-signed`); without it there is no page, and operations are started by hand
   (`cluster-ops.yml`'s header). Anyone Authentik lets into the console can run every cluster
   operation: limit who that is in Authentik.
+- **`cluster_alert_relay` (Ansible, cluster builds)** — `true` while the members' infra-TAK
+  consoles are stopped (`infratak_member_console: false`): Guard Dog's and the cluster guard's
+  alerts on each member go to a small forwarder on `127.0.0.1:5011` (systemd drop-ins set
+  Guard Dog's `CONSOLE_PORT`; infra-TAK's files are unchanged) and on, with the member's own
+  secret, over TLS to a relay on the management VM (port 5012, open to the members only), which
+  sends them through the management console's Email Relay and SMS, each subject prefixed with
+  the member's name. Set Guard Dog's alert recipient on the management console. See
+  `docs/cluster-guard.md`, "Alerts".
 - **No load balancer, no Private Link Service.** Field devices reach the spoke directly.
   The LB only ever existed because a PLS requires a Standard LB frontend; `enableLoadBalancer`
   and `enablePrivateLink` are both false.

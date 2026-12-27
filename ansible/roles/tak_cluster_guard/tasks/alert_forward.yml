@@ -1,0 +1,195 @@
+---
+# This member's alert forwarder (cluster_alert_relay; cluster-alert-relay.yml, files/alert_forward.py,
+# docs/cluster-guard.md "Alerts"): Guard Dog's alert units and the cluster guard send to it on
+# 127.0.0.1:cluster_alert_forward_port instead of the member's stopped console, and it sends
+# their alerts to the relay on the management VM with this member's secret (tasks/alert_secret.yml).
+# infra-TAK's files are not changed: its senders read CONSOLE_PORT, which a drop-in on each of
+# Guard Dog's alert units sets.
+- name: The forwarder's settings
+  ansible.builtin.set_fact:
+    caf_on: "{{ cluster_alert_relay | default(false) | bool }}"
+    caf_dir: "{{ tak_cluster_guard_dir | default('/opt/tak-cluster-guard') }}"
+    caf_etc: "{{ tak_cluster_guard_etc | default('/etc/tak-cluster-guard') }}"
+    caf_port: "{{ cluster_alert_forward_port | default(5011) | int }}"
+    caf_mgmt: "{{ groups[cluster_ops_host_group | default('management')][0] }}"
+    caf_dropin: 50-cluster-alert-relay.conf
+
+- name: Where the relay is
+  ansible.builtin.set_fact:
+    caf_secret_file: "{{ caf_etc }}/alert-relay.secret"
+    caf_ca: "{{ caf_etc }}/alert-relay.crt"
+    caf_relay_crt: "{{ hostvars[caf_mgmt].car_crt | default('/etc/cluster-ops-site/alert-relay.crt') }}"
+    caf_relay: >-
+      https://{{ '[' ~ caf_addr ~ ']' if ':' in caf_addr else caf_addr }}:{{ cluster_alert_relay_port | default(5012) | int }}
+  vars:
+    caf_addr: "{{ hostvars[caf_mgmt].cluster_alert_relay_address | default(hostvars[caf_mgmt].ansible_host) }}"
+
+- name: The forwarder
+  when: caf_on | bool
+  block:
+    - name: The guard's folders
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop: ["{{ caf_dir }}", "{{ caf_etc }}"]
+
+    - name: The relay's certificate, from the management VM
+      ansible.builtin.slurp:
+        src: "{{ caf_relay_crt }}"
+      delegate_to: "{{ caf_mgmt }}"
+      register: caf_crt_src
+
+    - name: Pinned here (the only certificate the forwarder trusts)
+      ansible.builtin.copy:
+        content: "{{ caf_crt_src.content | b64decode }}"
+        dest: "{{ caf_ca }}"
+        owner: root
+        group: root
+        mode: '0644'
+      register: caf_crt
+
+    - name: The forwarder's program
+      ansible.builtin.copy:
+        src: alert_forward.py
+        dest: "{{ caf_dir }}/alert_forward.py"
+        owner: root
+        group: root
+        mode: '0755'
+      register: caf_program
+
+    # Unprivileged: the secret, root's only on disk, is handed to it as a credential.
+    - name: The forwarder's unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/tak-cluster-alert-forward.service
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by cluster-TAK (roles/tak_cluster_guard, tasks/alert_forward.yml).
+          [Unit]
+          Description=TAK cluster alert forwarder: Guard Dog's alerts to the management VM's relay
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          DynamicUser=yes
+          LoadCredential=secret:{{ caf_secret_file }}
+          Environment=ALERT_FORWARD_PORT={{ caf_port }}
+          Environment=ALERT_FORWARD_RELAY={{ caf_relay | trim }}
+          Environment=ALERT_FORWARD_MEMBER={{ inventory_hostname | regex_replace('[^A-Za-z0-9._-]', '') }}
+          Environment=ALERT_FORWARD_CA={{ caf_ca }}
+          ExecStart=/usr/bin/python3 -s {{ caf_dir }}/alert_forward.py
+          Restart=always
+          RestartSec=5
+          NoNewPrivileges=true
+          ProtectSystem=strict
+          ProtectHome=true
+          PrivateTmp=true
+          CapabilityBoundingSet=
+          RestrictAddressFamilies=AF_INET AF_INET6
+
+          [Install]
+          WantedBy=multi-user.target
+      register: caf_unit
+
+    # Read by tcg_alert (files/lib.sh): the cluster guard's alerts go the same way.
+    - name: The cluster guard's alerts too
+      ansible.builtin.copy:
+        dest: "{{ caf_etc }}/alert-relay.env"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by cluster-TAK (roles/tak_cluster_guard, tasks/alert_forward.yml).
+          TCG_ALERT_PORT={{ caf_port }}
+
+    - name: Guard Dog's alert units, a folder each for the drop-in
+      ansible.builtin.file:
+        path: "/etc/systemd/system/{{ item }}.d"
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+      loop: "{{ tak_cluster_guard_alert_units }}"
+
+    - name: Guard Dog's alert units send to the forwarder
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item }}.d/{{ caf_dropin }}"
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          # Managed by cluster-TAK (roles/tak_cluster_guard, tasks/alert_forward.yml): this member's
+          # console is stopped; Guard Dog's alert senders POST to the cluster alert forwarder.
+          [Service]
+          Environment=CONSOLE_PORT={{ caf_port }}
+      loop: "{{ tak_cluster_guard_alert_units }}"
+      register: caf_dropins
+
+    - name: systemd reads them
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: caf_unit is changed or caf_dropins is changed
+
+    - name: It runs
+      ansible.builtin.systemd_service:
+        name: tak-cluster-alert-forward
+        enabled: true
+        state: >-
+          {{ 'restarted' if caf_unit is changed or caf_program is changed or caf_crt is changed
+             or (caf_secret | default({})) is changed else 'started' }}
+
+    # An alert with no subject: the relay checks the member's name and secret first, then refuses
+    # it (400 "no subject") before anything is sent. Nobody gets mail, and the whole way is
+    # checked: the forwarder, the network and firewall, the relay's certificate and the secret.
+    - name: The relay takes this member's alerts
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ caf_port }}/api/guarddog/send-alert-email"
+        method: POST
+        body_format: json
+        body: {}
+        status_code: [400, 403, 502]
+      register: caf_check
+      until: caf_check.status | default(-1) in [400, 403]
+      retries: 5
+      delay: 3
+
+    - name: It does
+      ansible.builtin.assert:
+        that:
+          - caf_check.status == 400
+          - (caf_check.json | default({})).error | default('') == 'no subject'
+        fail_msg: >-
+          The alert relay refused or did not answer {{ inventory_hostname }}'s forwarder (HTTP
+          {{ caf_check.status }}: {{ (caf_check.json | default({})).error | default('') }}). 403: the
+          management VM does not have this member's secret (run cluster-alert-relay.yml on both);
+          502: the relay at {{ caf_relay | trim }} is down or the firewall drops this member.
+        quiet: true
+
+- name: No forwarder (cluster_alert_relay false)
+  when: not caf_on | bool
+  block:
+    - name: Stopped
+      ansible.builtin.systemd_service:
+        name: tak-cluster-alert-forward
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Its files and drop-ins go
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: >-
+        {{ ['/etc/systemd/system/tak-cluster-alert-forward.service', caf_etc ~ '/alert-relay.env',
+            caf_ca, caf_dir ~ '/alert_forward.py']
+           + tak_cluster_guard_alert_units | map('regex_replace', '^(.*)$', '/etc/systemd/system/\1.d/' ~ caf_dropin) | list }}
+      register: caf_gone
+
+    - name: systemd forgets them
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: caf_gone is changed

@@ -66,6 +66,20 @@ infratak_managed_marker_text: cluster-TAK
 # restart TAK or rewrite CoreConfig on one member alone. true: it runs, as infra-TAK runs it.
 infratak_member_console: false
 
+# The members' alerts through the management VM (cluster-alert-relay.yml; docs/cluster-guard.md,
+# "Alerts"). Guard Dog and the cluster guard send their alerts through the member's own console,
+# which is stopped (above): each member gets a forwarder on 127.0.0.1:cluster_alert_forward_port
+# that Guard Dog's alert units are pointed at, and it sends them, with the member's own secret,
+# to the relay on the management VM (cluster_alert_relay_port, TLS, open to the members only),
+# which sends them on through the management console's Email Relay and SMS. Needs that console
+# (cluster_ops_console) and its Guard Dog alert recipient. false: the forwarders, the drop-ins
+# and the relay go again.
+cluster_alert_relay: >-
+  {{ cluster_mode | bool and not (infratak_member_console | bool)
+     and cluster_ops_console | default(true) | bool }}
+cluster_alert_forward_port: 5011
+cluster_alert_relay_port: 5012
+
 # --- infra-TAK -------------------------------------------------------------
 infratak_repo:        "https://github.com/takwerx/infra-TAK.git"
 infratak_install_dir: /root/infra-TAK
