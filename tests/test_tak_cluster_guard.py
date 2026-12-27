@@ -51,11 +51,12 @@ echo "systemctl $*" >> "$CALLS"
 q=; [ "$2" = --quiet ] && q=1
 u=${3:-$2}; [ -n "$q" ] || u=$2
 case "$1" in
-  is-active) for a in ${ACTIVE-takserver-messaging tak-ignite}; do [ "$a" = "$u" ] && exit 0; done; exit 3 ;;
+  is-active) [ -e "$CALLS.units/$u" ] && exit 0; for a in ${ACTIVE-takserver-messaging tak-ignite}; do [ "$a" = "$u" ] && exit 0; done; exit 3 ;;
   is-failed) for a in $FAILED; do [ "$a" = "$u" ] && exit 0; done; exit 1 ;;
   is-system-running) echo "${SYSTEM_STATE:-running}" ;;
   show) case " $* " in *Result*) echo exit-code ;; *) echo "${MONO:-100000000}" ;; esac ;;
-  start) [ "$2" = takserver-config ] && echo "Started TAK Server config Microservice" >> "$CONFIG_LOG" ;;
+  stop) rm -f "$CALLS.units/$2" ;;
+  start) mkdir -p "$CALLS.units"; touch "$CALLS.units/$2"; [ "$2" = takserver-config ] && echo "Started TAK Server config Microservice" >> "$CONFIG_LOG" ;;
 esac
 exit 0
 '''
@@ -157,6 +158,7 @@ class Box:
             f.write('%d.42 9999.00\n' % uptime)
         if os.path.exists(self.calls):
             os.unlink(self.calls)
+        shutil.rmtree(self.calls + '.units', ignore_errors=True)     # units started in this run
         env = {'PATH': '%s:%s:/usr/sbin:/sbin' % (self.stubs, BIN), 'CALLS': self.calls,
                'CONFIG_LOG': os.path.join(self.tak, 'logs', 'takserver-config.log'),
                'TCG_DIR': self.dir, 'TCG_ETC': self.etc, 'TCG_STATE': self.state,
@@ -679,8 +681,8 @@ exit 0
         calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging')
         self.assertEqual(calls.count('"restarting": true'), 5)
         self.assertEqual(calls.count('systemctl start takserver-messaging'), 2)
-        self.assertEqual(calls.count('systemctl start takserver-api'), 1)
-        self.assertIn('starting it once more', self.box.restarts())
+        self.assertEqual(calls.count('systemctl start takserver-api'), 2)
+        self.assertIn('the start of messaging failed', self.box.restarts())
         self.assertFalse(os.path.exists(os.path.join(self.box.run_dir, 'restart.lock')))
 
     def test_a_heap_oom_is_not_acted_on_hours_later(self):
@@ -690,13 +692,179 @@ exit 0
         self.box.write('state/oom_bad', '%s 100 1000 api\n' % BOOT)
         self.assertEqual(restarted(self.box.run(uptime=6500)), [])
 
-    def test_a_restart_is_announced_before_its_alert(self):
+    FAILED = {'ACTIVE': 'tak-ignite', 'FAILED': 'takserver-messaging'}
+
+    def stub(self, name, body):
+        with open(os.path.join(self.box.stubs, name), 'w') as f:
+            f.write('#!/bin/bash\n' + body)
+
+    def test_the_alert_follows_the_restart_with_its_outcome_and_waits_until_it_gets_out(self):
+        sender = os.path.join(self.box.gd, 'send-alert-email.sh')
+        with open(sender) as f:
+            works = f.read()
+        with open(sender, 'w') as f:
+            f.write('#!/bin/sh\necho tried >> %s/tried\nexit 3\n' % self.box.root)
+        self.box.run(**self.FAILED)
+        self.assertFalse(os.path.exists(os.path.join(self.box.root, 'tried')))     # does not hold the restart up
+        for _ in range(12):
+            self.box.run()
+        with open(os.path.join(self.box.root, 'tried')) as f:
+            self.assertEqual(f.read().count('tried'), 1)
+        with open(sender, 'w') as f:
+            f.write(works)
+        for _ in range(20):
+            self.box.run()
+        self.assertEqual(self.box.alerted().count('Subject: TAK Cluster Alert on member-3'), 1)
+        self.assertIn('failed to start', self.box.alerted())
+        self.assertIn('It serves again', self.box.alerted())
+
+    def test_a_restart_alert_nobody_takes_is_given_up_after_a_day(self):
         with open(os.path.join(self.box.gd, 'send-alert-email.sh'), 'w') as f:
-            f.write('#!/bin/sh\ncp %s/cluster-state.json %s/at-alert.json\n' % (self.box.state, self.box.root))
-        self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging')
+            f.write('#!/bin/sh\nexit 3\n')
+        self.box.run(**self.FAILED)
+        self.box.run()
+        mail = os.path.join(self.box.state, 'restart_mail')
+        self.assertTrue(os.path.exists(mail))
+        os.utime(mail, (time.time() - 90000,) * 2)
+        self.box.run()
+        self.assertFalse(os.path.exists(mail))
+
+    def test_a_restart_that_never_serves_says_so_and_gives_the_others_their_turn(self):
+        calls = self.box.run(NO8089=1, **self.FAILED)
+        self.assertEqual(calls.count('systemctl start takserver-messaging'), 1)
+        self.assertIn('NOT serving', self.box.restarts())
+        self.assertIn('nothing listens on 8089 or 8443', self.box.restarts())
+        self.box.run(NO8089=1)
+        self.assertIs(self.box.cstate()['restarting'], False)
+        self.assertIn('NOT serving', self.box.alerted())
+
+    def test_a_start_that_fails_at_once_is_made_again_once(self):
+        self.stub('systemctl', SYSTEMCTL.replace('#!/bin/bash\n', '').replace('  start) ', """  start)
+    [ "$2" = takserver-api ] && echo "o.s.boot.SpringApplication - Application run failed" >> "$TAK_HOME/logs/takserver-api.log"
+    """))
+        calls = self.box.run(NO8089=1, **self.FAILED)
+        # Both, stopped before either starts: one stopped while the other starts makes it fail.
+        self.assertEqual([l.split()[1:] for l in restarted(calls)],
+                         2 * [['stop', 'takserver-api'], ['stop', 'takserver-messaging'],
+                              ['start', 'takserver-messaging'], ['start', 'takserver-api']])
+
+    def test_a_planned_stop_during_the_wait_is_left_alone(self):
+        for how in ('rm -f "$CALLS.units/takserver-messaging"', 'touch "$TCG_RUN/drain"'):
+            with self.subTest(how=how):
+                self.stub('sleep', """echo "sleep $*" >> "$CALLS"
+[ "$1" = 5 ] || exit 0
+echo "--- operation" >> "$CALLS"
+%s
+echo "SpringApplication - Application run failed" >> "$TAK_HOME/logs/takserver-messaging.log"
+""" % how)
+                calls = self.box.run(NO8089=1, **self.FAILED)
+                self.assertEqual(restarted(calls.split('--- operation', 1)[1]), [])
+                self.assertIn('left alone', self.box.restarts())
+                shutil.rmtree(self.box.state)
+                os.makedirs(self.box.state)
+
+    def test_a_restart_waits_for_the_api_too(self):
+        self.stub('ss', """case " $* " in *:8089*) echo LISTEN ;; *:8443*) [ -e %s/api ] && echo LISTEN ;; esac
+""" % self.box.root)
+        self.stub('sleep', """echo "sleep $*" >> "$CALLS"
+[ "$1" = 5 ] && touch %s/api
+exit 0
+""" % self.box.root)
+        self.assertIn('sleep 5\n', self.box.run(**self.FAILED))
+        self.assertIn('serves again', self.box.restarts())
+
+    def test_the_api_not_listening_for_five_minutes_restarts_the_api(self):
+        self.stub('ss', SS.replace('#!/bin/bash\n', '').replace('*" -ltnH "*)', '*:8443*) ;;\n  *" -ltnH "*)'))
+        for _ in range(14):
+            self.assertEqual(restarted(self.box.run()), [])
+        self.assertEqual(restarted(self.box.run()), ['systemctl stop takserver-api', 'systemctl start takserver-api'])
+
+    def test_a_restart_cut_short_is_finished_by_the_next_check(self):
+        self.stub('sleep', '[ "$1" = 1 ] && kill -TERM $PPID\nexit 0\n')          # between stop and start
+        calls = self.box.run(rc=None, **self.FAILED)
+        self.assertNotIn('systemctl start takserver', calls)
+        self.stub('sleep', 'exit 0\n')
+        with open(os.path.join(self.box.gd, 'send-alert-email.sh'), 'a') as f:      # what the others see
+            f.write('cp %s/cluster-state.json %s/at-alert.json\n' % (self.box.state, self.box.root))
+        drained = os.path.join(self.box.run_dir, 'drain')
+        open(drained, 'w').close()
+        self.assertEqual(restarted(self.box.run(uptime=5010, ACTIVE='tak-ignite')), [])         # someone's now
+        os.unlink(drained)
+        self.assertEqual(restarted(self.box.run(uptime=5020, ACTIVE='tak-ignite'))[-2:],
+                         ['systemctl start takserver-messaging', 'systemctl start takserver-api'])
         with open(os.path.join(self.box.root, 'at-alert.json')) as f:
-            s = json.load(f)
-        self.assertEqual((s['restarting'], s['claiming']), (True, False))
+            self.assertIs(json.load(f)['restarting'], True)
+        self.assertIn('cut short', self.box.restarts())
+        self.assertEqual(restarted(self.box.run(uptime=5040, ACTIVE='tak-ignite')), [])         # a planned stop
+        self.box.run()
+        self.assertIn('The restart was cut short', self.box.alerted())
+
+    def test_a_restart_cut_short_on_the_primary_starts_config_first_again(self):
+        self.box.setup(member=PRIMARY)
+        self.box.write('run/restart.unfinished', '%s 4990 config messaging api retention\n' % BOOT)
+        calls = restarted(self.box.run(ACTIVE='tak-ignite takserver-config'))
+        self.assertIn('systemctl stop takserver-config', calls)
+        self.assertEqual([c for c in calls if ' start ' in c][:2],
+                         ['systemctl start takserver-config', 'systemctl start takserver-messaging'])
+
+    def test_a_planned_stop_ends_a_restart_of_the_guards(self):
+        self.box.write('run/restart.unfinished', '%s 4990 messaging api\n' % BOOT)
+        calls = self.box.run('start.sh', 'stop-components', PROCS='')
+        self.assertLess(calls.index('systemctl stop tak-cluster-guard-watch.service'),
+                        calls.index('systemctl stop takserver-messaging'))
+        self.assertEqual(restarted(self.box.run(ACTIVE='tak-ignite')), [])
+
+    def test_the_api_started_alone_gets_its_time(self):
+        self.stub('ss', SS.replace('#!/bin/bash\n', '').replace('*" -ltnH "*)', '*:8443*) ;;\n  *" -ltnH "*)'))
+        self.stub('systemctl', SYSTEMCTL.replace('#!/bin/bash\n', '').replace(
+            '  show) case " $* " in', '  show) case " $* " in *takserver-api*) echo 4990000000 ;;'))
+        for i in range(25):
+            self.assertEqual(restarted(self.box.run(uptime=5000 + 20 * i)), [])
+
+    def test_a_planned_stop_with_no_restart_cut_short_starts_nothing(self):
+        self.box.run()
+        for up in (5020, 6000, 9000):
+            self.assertEqual(restarted(self.box.run(uptime=up, ACTIVE='tak-ignite')), [])
+        self.box.write('run/restart.unfinished', 'another-boot 4900 messaging api\n')
+        self.assertEqual(restarted(self.box.run(ACTIVE='tak-ignite')), [])
+
+    def test_an_oom_of_a_jvm_somebody_restarted_is_over(self):
+        log = 'tak/logs/takserver-messaging.log'
+        self.box.write(log, 'ok\n')
+        self.box.run()
+        self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
+        for up in (5040, 5200, 5700, 6000):
+            self.assertEqual(restarted(self.box.run(uptime=up, MONO='5020000000')), [], up)
+        self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
+        self.assertNotEqual(restarted(self.box.run(uptime=6020, MONO='5020000000')), [])
+
+    def test_an_oom_of_the_api_while_messaging_restarts_still_counts(self):
+        for c in ('messaging', 'api'):
+            self.box.write('tak/logs/takserver-%s.log' % c, 'ok\n')
+        self.stub('sleep', '[ "$1" = 1 ] && echo "OutOfMemoryError: Java heap space" >> "$TAK_HOME/logs/takserver-api.log"\nexit 0\n')
+        lost = '0 0 192.0.2.3:1 192.0.2.9:99 users:(("java",pid=4242,fd=2))'
+        got = [restarted(self.box.run(uptime=5000 + 20 * i, SS=lost)) for i in range(9)]
+        self.assertEqual(got[-1], ['systemctl stop takserver-messaging', 'systemctl start takserver-messaging'])
+        self.stub('sleep', 'exit 0\n')
+        self.assertIn('systemctl start takserver-api', restarted(self.box.run(uptime=6200)))
+
+    def test_a_member_starting_reads_as_restarting_to_the_others(self):
+        self.box.run(NO8089=1, uptime=300)
+        self.assertIs(self.box.cstate()['restarting'], True)
+        self.box.run(uptime=300)
+        self.assertIs(self.box.cstate()['restarting'], False)
+        self.box.run(NO8089=1, uptime=900)                       # not serving 10 minutes on: not starting
+        self.assertIs(self.box.cstate()['restarting'], False)
+
+    def test_a_text_that_failed_is_no_alert(self):
+        os.unlink(os.path.join(self.box.gd, 'send-alert-email.sh'))
+        self.box.write('opt/t.sh', '. "$TCG_DIR/lib.sh"; tcg_alert s b; echo "rc=$?"\n')
+        self.box.run('t.sh')
+        self.assertIn('rc=0', self.box.last.stdout)              # nobody to send to
+        self.box.write('etc/alert-relay.env', 'TCG_ALERT_PORT=1\n')
+        shutil.copy(os.path.join(FILES, 'alert_forward.py'), self.box.dir)
+        self.box.run('t.sh')
+        self.assertIn('rc=1', self.box.last.stdout)
 
     def test_an_alert_that_did_not_get_out_is_raised_again_while_the_fault_lasts(self):
         sender = os.path.join(self.box.gd, 'send-alert-email.sh')
@@ -717,7 +885,7 @@ exit 0
         self.assertEqual(self.box.restarts().count('minority: reaches'), 1)
         self.box.run()
         self.assertEqual(self.box.alerted().count('rejoined the cluster'), 1)
-        # Over before its alert got out: nothing is said of either.
+        # Over before its alert got out (the management VM was cut off too): the return says it.
         with open(sender, 'w') as f:
             f.write('#!/bin/sh\nexit 3\n')
         for _ in range(3):
@@ -726,7 +894,8 @@ exit 0
             f.write(works)
         for _ in range(3):
             self.box.run()
-        self.assertEqual(self.box.alerted().count('Subject:'), 2)
+        self.assertEqual(self.box.alerted().count('is cut off from the cluster'), 1)
+        self.assertEqual(self.box.alerted().count('rejoined the cluster'), 2)
 
     def test_a_file_that_is_not_there_prints_no_error(self):
         self.box.run()

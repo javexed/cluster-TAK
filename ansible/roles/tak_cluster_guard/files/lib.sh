@@ -164,10 +164,10 @@ tcg_component_pattern() {
 
 tcg_running() { systemctl is-active --quiet takserver-messaging 2>/dev/null; }
 
-# tcg_started_monotonic -> seconds since boot when messaging's unit last became active.
+# tcg_started_monotonic [component] -> seconds since boot when its unit (messaging's) last became active.
 tcg_started_monotonic() {
   local _m
-  _m=$(systemctl show takserver-messaging --property=ActiveEnterTimestampMonotonic --value 2>/dev/null)
+  _m=$(systemctl show "takserver-${1:-messaging}" --property=ActiveEnterTimestampMonotonic --value 2>/dev/null)
   [ -n "$_m" ] && [ "$_m" != 0 ] && echo $(( _m / 1000000 )) || echo ""
 }
 
@@ -184,8 +184,9 @@ tcg_boot_id() {
 # tcg_wait_config <log line mark> -> wait (up to 5 min) for a NEW "Started TAK Server config
 # Microservice" line. A rotated log (shorter than the mark) is read whole.
 tcg_wait_config() {
-  local _mark="${1:-0}" _log="$TAK_HOME/logs/takserver-config.log" _i _n
+  local _mark="${1:-0}" _log="$TAK_HOME/logs/takserver-config.log" _i _n _end=$((SECONDS + 300))
   for _i in $(seq 1 60); do
+    [ "$SECONDS" -lt "$_end" ] || break
     _n=$(cat "$_log" 2>/dev/null | wc -l)
     [ "$_n" -lt "$_mark" ] 2>/dev/null && _mark=0
     tail -n +"$((_mark + 1))" "$_log" 2>/dev/null | grep -q "Started TAK Server config Microservice" && return 0
@@ -198,7 +199,7 @@ tcg_wait_config() {
 # config, and the rest only once it serves; without config here, once the primary's 8443
 # answers. Neither wait is fatal: after 5 minutes the rest start anyway (and say why).
 tcg_start() {
-  local _c _mark _i
+  local _c _mark _i _end
   if [ -n "$TCG_IGNITE_UNIT" ]; then
     for _i in $(seq 1 24); do
       systemctl is-active --quiet "$TCG_IGNITE_UNIT" && break
@@ -211,8 +212,10 @@ tcg_start() {
     tcg_wait_config "$_mark" \
       || logger -t tak-cluster-guard "config did not report started in 5 min; starting the rest anyway" 2>/dev/null
   elif [ -n "$TCG_PRIMARY" ]; then
+    _end=$((SECONDS + 300))            # by the clock: one try against a dead host takes 4 s
     for _i in $(seq 1 60); do
       tcg_tcp_up "$TCG_PRIMARY" 8443 && break
+      [ "$SECONDS" -lt "$_end" ] || break
       sleep 5
     done
   fi
@@ -248,16 +251,6 @@ tcg_stopped() {
   return $_left
 }
 
-# tcg_member_restart -> every component of this member, in order. /opt/tak/work is this host's
-# Ignite CLIENT state (the data lives on the Ignite servers), so it is cleared.
-tcg_member_restart() {
-  # shellcheck disable=SC2086
-  tcg_stop $TCG_COMPONENTS
-  rm -rf "${TAK_HOME:?}/work"
-  # shellcheck disable=SC2086
-  tcg_start $TCG_COMPONENTS
-}
-
 _tcg_ts() { date -u '+%Y-%m-%dT%H:%M:%SZ'; }
 
 # tcg_log <kind> <text> -> the restarts log and the journal.
@@ -277,23 +270,27 @@ tcg_log() {
 # raise it again; nobody to send to counts as sent.
 tcg_alert() {
   logger -t tak-cluster-guard -- "alert: $1" 2>/dev/null
-  local _fwd="" _rc=0
+  local _fwd="" _senders=0 _rc=1
   [ -f "$TCG_ETC/alert-relay.env" ] &&
     _fwd="$(sed -n 's/^TCG_ALERT_PORT=\([0-9]\{1,5\}\)$/\1/p' "$TCG_ETC/alert-relay.env" | head -n 1)"
   if [ -x "$GD_DIR/send-alert-email.sh" ]; then
+    _senders=1
     # shellcheck disable=SC2086  # digits only, or nothing
-    printf '%s\n' "$2" | env ${_fwd:+CONSOLE_PORT=$_fwd} "$GD_DIR/send-alert-email.sh" "$1" "$TCG_ALERT_EMAIL" >/dev/null 2>&1 || _rc=1
+    printf '%s\n' "$2" | env ${_fwd:+CONSOLE_PORT=$_fwd} "$GD_DIR/send-alert-email.sh" "$1" "$TCG_ALERT_EMAIL" >/dev/null 2>&1 && _rc=0
   fi
   if [ -n "$_fwd" ] && [ -f "$TCG_DIR/alert_forward.py" ]; then
+    _senders=1
     local _t; _t="$(mktemp /tmp/tcg-sms.XXXXXX)"
     printf '%s' "$2" > "$_t"
     ALERT_FORWARD_PORT="$_fwd" python3 "$TCG_DIR/alert_forward.py" send-sms "$1" "$_t" >/dev/null 2>&1 && _rc=0
     rm -f "$_t"
   elif [ -x "$GD_DIR/sms_send.sh" ]; then
+    _senders=1
     local _t; _t="$(mktemp /tmp/tcg-sms.XXXXXX)"
     printf '%s' "$2" > "$_t"
     "$GD_DIR/sms_send.sh" "$1" "$_t" >/dev/null 2>&1 && _rc=0
     rm -f "$_t"
   fi
+  [ "$_senders" = 1 ] || _rc=0
   return $_rc
 }

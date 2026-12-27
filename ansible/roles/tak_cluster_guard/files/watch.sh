@@ -10,7 +10,9 @@
 #    - takserver-messaging failed to start (a busy boot): start the member again.
 #    - a component's JVM missing for 3 minutes while messaging's unit is up: restart the
 #      member; only the API missing restarts the API alone (clients on 8089 stay connected).
-#    - 8089 not listening for 5 minutes while messaging's unit is up: restart the member.
+#    - 8089 not listening for 5 minutes while messaging's unit is up: restart the member; only
+#      the API's 8443 not listening: restart the API alone.
+#    - a restart of this guard's cut short between the stop and the start: start the rest.
 #    - "OutOfMemoryError: Java heap space" new in messaging's or the API's log: restart it.
 #    A unit stopped (not failed) is someone's planned stop, and is left alone.
 #
@@ -67,7 +69,9 @@
 # alert after 10 minutes of that; a drain older than an hour was forgotten, and is not waited for).
 # Two members due at the same time: each says it is about to restart ("claiming"), looks at the
 # others once more 6 s later, and the one listed later in cluster.json gives way. A restart is under
-# way until 8089 listens again (10 minutes at most), not just until the processes are started.
+# way until 8089 and 8443 listen again, not just until the processes are started (10 minutes at
+# most, plus one more start when one failed). A member somebody else started counts the same.
+# The alert follows the restart and says how it ended; it is tried for a day.
 # The cooldown runs on seconds since boot; a restart counter that cannot be read (a full disk)
 # counts as a restart just made with one left for the day, never as none made.
 # shellcheck source=lib.sh
@@ -90,6 +94,8 @@ USERS_BAD="$STATE_DIR/users_bad"
 USERS_ALERTED="$STATE_DIR/users_alerted"
 PROCS_BAD="$STATE_DIR/procs_bad"
 PORT_BAD="$STATE_DIR/port_8089_bad"
+API_PORT_BAD="$STATE_DIR/port_8443_bad"
+RESTART_MAIL="$STATE_DIR/restart_mail"     # what the restarts' alert has to say, until it got out
 OOM_POS="$STATE_DIR/oom_pos"
 DELIVERY_CROSS_BAD="$STATE_DIR/delivery_cross_bad"
 DELIVERY_CROSS_ALERTED="$STATE_DIR/delivery_cross_alerted"
@@ -106,6 +112,7 @@ LAST_RESTART_FILE="$STATE_DIR/last_restart_time"
 # In /run (tmpfs): a lock left by a hard reset in the middle of a restart must not outlive the
 # boot. One older than the longest a restart may run is ignored anyway.
 RESTART_LOCK="$TCG_RUN/restart.lock"
+UNFINISHED="$TCG_RUN/restart.unfinished"   # "<boot id> <uptime> <components>": stopped, not yet started
 DAILY_COUNT_FILE="$STATE_DIR/restart_count_24h"
 DAILY_WINDOW_FILE="$STATE_DIR/restart_window"
 MAX_DAILY_RESTARTS=3
@@ -116,7 +123,7 @@ QUORUM_CHECKS=2                          # minority -> /health 503
 NATS_DRAIN_CHECKS=2                      # no NATS link -> /health 503
 NATS_CHECKS=$(( 180 / CHECK_EVERY ))     # no NATS link -> restart messaging
 PROCS_CHECKS=$(( 180 / CHECK_EVERY ))    # a component missing -> restart
-PORT_CHECKS=$(( 300 / CHECK_EVERY ))     # 8089 not listening -> restart
+PORT_CHECKS=$(( 300 / CHECK_EVERY ))     # 8089 or 8443 not listening -> restart
 MIN_UPTIME_SECS=900
 FAILED_START_UPTIME_SECS=1200
 STARTUP_GRACE=600
@@ -133,7 +140,7 @@ ALERT_RETRY_CHECKS=$(( 300 / CHECK_EVERY ))   # an alert that did not get out: a
 OOM_PENDING_SECS=5400                    # a heap OOM whose restart could not be made for this long: over
 DEFER_ALERT_CHECKS=$(( 600 / CHECK_EVERY ))   # a restart put off for others this long: alert
 DRAIN_MAX_SECS=3600                      # a drain older than this was forgotten
-SERVES_SECS=600                          # a restarted member serving again: about 2 minutes
+SERVES_SECS=600                          # a started member serving: about 2 minutes
 START_FAILED_LINE='SpringApplication - Application run failed'
 CLAIM_SECS=6                             # longer than a peer's page may take (4 s)
 USERFILE="$TAK_HOME/UserAuthenticationFile.xml"
@@ -193,10 +200,11 @@ _alert_once() {
   fi
 }
 
-# _alert_over <marker> -> the fault is gone; 0 when it had been alerted.
+# _alert_over <marker> -> the fault is gone; 0 when it had been raised (got out or not: a member
+# cut off from the cluster is often cut off from the management VM as well).
 _alert_over() {
   local _was=1
-  [ -f "$1" ] && _was=0
+  { [ -f "$1" ] || [ -f "$1.try" ]; } && _was=0
   rm -f "$1" "$1.try"
   return $_was
 }
@@ -213,7 +221,7 @@ _rearm() {
 # rotated or truncated file is read whole; the first look only records where it ends).
 _new_lines() {
   local _ino _size _pino _psize _from _n=0
-  [ -f "$1" ] || { echo 0; return; }
+  [ -f "$1" ] || { echo "0 0" > "$2"; echo 0; return; }      # one that comes later is all new
   read -r _ino _size < <(stat -c '%i %s' "$1" 2>/dev/null)
   read -r _pino _psize 2>/dev/null < "$2"
   if [ -n "$_pino" ]; then
@@ -223,6 +231,96 @@ _new_lines() {
   fi
   echo "$_ino $_size" > "$2"
   echo "${_n:-0}"
+}
+
+# _oom_lines <component> -> new heap OOM lines in its log since the last look.
+_oom_lines() {
+  _new_lines "$TAK_HOME/logs/takserver-$1.log" "$OOM_POS.$1" 'OutOfMemoryError: Java heap space'
+}
+
+# _closed <port...> -> the ones nothing listens on here.
+_closed() {
+  local _p
+  for _p in "$@"; do
+    ss -ltnH "sport = :$_p" 2>/dev/null | grep -q LISTEN || echo "$_p"
+  done
+}
+_ports() {       # _ports <component...> -> the ports they serve on
+  [[ " $* " == *" messaging "* ]] && echo 8089
+  [[ " $* " == *" api "* ]] && echo 8443
+  return 0
+}
+
+_take_lock() {
+  echo "$BOOT_ID $UPTIME" > "$RESTART_LOCK"
+  trap 'rm -f "$RESTART_LOCK"' EXIT
+  trap 'exit 143' TERM INT HUP
+}
+
+_mail() { printf '%s\n' "$1" >> "$RESTART_MAIL"; }
+
+_note_starts() {
+  local _c
+  for _c in messaging api; do
+    [[ " $ACTION " == *" $_c "* ]] && echo "$BOOT_ID $(tcg_started_monotonic "$_c")" > "$OOM_POS.$_c.start"
+  done
+  return 0
+}
+
+# _start_and_wait -> start $ACTION and wait until it serves. A starting messaging or API calls every
+# other TAK process of the cluster, and when one was stopped a moment ago the start fails
+# ("Application run failed ... node left topology") and leaves a JVM without its port. Another
+# member restarting meanwhile does that to this one, and this one to it (lab, 2026-12-26: both, in
+# step, every 15 minutes). A start that failed all the same is made again, once, both together
+# (one stopped while the other starts is the same fault). Somebody
+# stopping or draining the member meanwhile ends the wait: it is theirs then.
+_start_and_wait() {
+  local _c _i _end _shut _failed _both="" _t0=$SECONDS _again=0 _said=""
+  # Before the start, so that one failing at once is seen; after the stop, whose JVMs may log it too.
+  for _c in messaging api; do
+    rm -f "$STATE_DIR/start_pos.$_c"
+    _new_lines "$TAK_HOME/logs/takserver-$_c.log" "$STATE_DIR/start_pos.$_c" "$START_FAILED_LINE" >/dev/null
+  done
+  # shellcheck disable=SC2086
+  tcg_start $ACTION
+  rm -f "$UNFINISHED"
+  _note_starts
+  for _c in messaging api; do
+    [[ " $ACTION " == *" $_c "* ]] && _both+="${_both:+ }$_c"
+  done
+  _end=$((SECONDS + SERVES_SECS))
+  for ((_i = 0; _i <= SERVES_SECS / 5; _i++)); do
+    # shellcheck disable=SC2046,SC2086
+    _shut=$(_closed $(_ports $ACTION) | paste -sd' ')
+    [ -n "$_shut" ] && [ "$SECONDS" -lt "$_end" ] || break
+    _failed=""
+    for _c in messaging api; do
+      [[ " $ACTION " == *" $_c "* ]] || continue
+      if [ -e "$TCG_DRAIN_FLAG" ] || ! systemctl is-active --quiet "takserver-$_c"; then
+        _said="takserver-$_c was stopped, or the member drained, before it served: left alone"
+        break 2
+      fi
+      [ "$(_new_lines "$TAK_HOME/logs/takserver-$_c.log" "$STATE_DIR/start_pos.$_c" "$START_FAILED_LINE")" -gt 0 ] && _failed+="$_c "
+    done
+    if [ -n "$_failed" ] && [ "$_again" = 0 ]; then
+      _again=1
+      tcg_log restart "the start of ${_failed% } failed (another TAK process left the cluster meanwhile?) — starting ${_both// / and } once more"
+      echo "$BOOT_ID $UPTIME $_both" > "$UNFINISHED"
+      # shellcheck disable=SC2086
+      tcg_stop $_both
+      # shellcheck disable=SC2086
+      tcg_start $_both
+      rm -f "$UNFINISHED"
+      _note_starts
+    fi
+    sleep 5
+  done
+  rm -f "$STATE_DIR"/start_pos.*
+  if [ -z "$_said" ] && [ -n "$_shut" ]; then
+    _said="NOT serving $((SECONDS - _t0)) s after the start: nothing listens on ${_shut// / or }. See $TAK_HOME/logs"
+  fi
+  tcg_log restart "${_said:-serves again, $((SECONDS - _t0)) s after the start}"
+  _mail "$(_tcg_ts)  ${_said:-It serves again, $((SECONDS - _t0)) s after the start.}"
 }
 
 # ── 1. Members this host can reach ──────────────────────────────────────────
@@ -292,22 +390,37 @@ systemctl is-failed --quiet takserver-messaging 2>/dev/null && START_FAILED=1
 MISSING=""
 PROCS_FAILS=0
 PORT_FAILS=0
+API_PORT_FAILS=0
 OOM_NEW=""
+# shellcheck disable=SC2046,SC2086
+SHUT=$(_closed $(_ports $TCG_COMPONENTS) | paste -sd' ')
+# Starting, whoever started it (a reboot, an operation): the others wait for it as for a restart.
+STARTING=false
+[ "$TAK_UP" = 1 ] && [ -n "$SHUT" ] && [ -n "$_started" ] && [ $((UPTIME - _started)) -lt "$SERVES_SECS" ] && STARTING=true
+# Stopped by a restart that was cut short, and started again below.
+[ "$(cut -d' ' -f1 "$UNFINISHED" 2>/dev/null)" = "$BOOT_ID" ] && STARTING=true
+# A JVM started anew (by anyone): what the one before it logged is over.
+if [ "$TAK_UP" = 1 ]; then
+  for _c in messaging api; do
+    [[ " $TCG_COMPONENTS " == *" $_c "* ]] || continue
+    _cs="$BOOT_ID $(tcg_started_monotonic "$_c")"
+    [ "$(cat "$OOM_POS.$_c.start" 2>/dev/null)" = "$_cs" ] && continue
+    _oom_lines "$_c" >/dev/null
+    echo "$_cs" > "$OOM_POS.$_c.start"
+  done
+fi
 if [ "$TAK_SETTLED" = 1 ]; then
   for _c in $TCG_COMPONENTS; do
     pgrep -u tak -f "$(tcg_component_pattern "$_c")" >/dev/null 2>&1 || MISSING="$MISSING $_c"
   done
   MISSING="${MISSING# }"
   if [ -n "$MISSING" ]; then PROCS_FAILS=$(_count "$PROCS_BAD" up); else _count "$PROCS_BAD" reset >/dev/null; fi
-  if ss -ltnH "sport = :8089" 2>/dev/null | grep -q LISTEN; then
-    _count "$PORT_BAD" reset >/dev/null
-  else
-    PORT_FAILS=$(_count "$PORT_BAD" up)
-  fi
+  if [[ "$SHUT" == *8089* ]]; then PORT_FAILS=$(_count "$PORT_BAD" up); else _count "$PORT_BAD" reset >/dev/null; fi
+  _cs=$(tcg_started_monotonic api)        # somebody may have started the API alone
+  if [ "$SHUT" = 8443 ] && [ $((UPTIME - ${_cs:-0})) -ge "$STARTUP_GRACE" ]; then API_PORT_FAILS=$(_count "$API_PORT_BAD" up); else _count "$API_PORT_BAD" reset >/dev/null; fi
   for _c in messaging api; do
     case " $TCG_COMPONENTS " in *" $_c "*) ;; *) continue ;; esac
-    [ "$(_new_lines "$TAK_HOME/logs/takserver-$_c.log" "$OOM_POS.$_c" 'OutOfMemoryError: Java heap space')" -gt 0 ] \
-      && OOM_NEW="$OOM_NEW $_c"
+    [ "$(_oom_lines "$_c")" -gt 0 ] && OOM_NEW="$OOM_NEW $_c"
   done
   OOM_NEW="${OOM_NEW# }"
   # The lines are new once: kept while the restart waits (a cooldown, another member's), while
@@ -323,6 +436,7 @@ if [ "$TAK_SETTLED" = 1 ]; then
 else
   _count "$PROCS_BAD" reset >/dev/null
   _count "$PORT_BAD" reset >/dev/null
+  _count "$API_PORT_BAD" reset >/dev/null
 fi
 
 # ── 2. Is messaging connected to NATS? ──────────────────────────────────────
@@ -656,11 +770,36 @@ _write_state() {
     "$(date +%s)" "$TCG_ROLE" "$_comps_json" "$MEMBERS" "$REACHABLE" "$QUORUM_ENFORCED" "$QUORUM_OK" \
     "$NATS_LINK" "$NATS_LINK_OK" "$GRID_SERVERS" "$GRID_OK" "$USERS_STATE" "$USERS_OK" "$USERFILE_DIGEST" "$USERS_PEERS" "$USERS_AGREE" \
     "${SUBS_FAILED:-0}" "$SUBS_OK" "$SUBS_FAILING" "$SUBS_WIDE" "$DELIVERY" "$DELIVERY_OK" "$DELIVERY_WIDE" "$CANARY_NAME" "$CANARY_SEQ" "$CANARY_MISSES" "$DELIVERY_PEERS" "$DELIVERY_PEERS_SEEN" \
-    "$_missing_json" "$DRAINING" "${1:-false}" "${2:-false}" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+    "$_missing_json" "$DRAINING" "${1:-$STARTING}" "${2:-false}" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
 }
 _write_state
 
 # ── Alerts (never a restart) ────────────────────────────────────────────────
+# The restarts': in a check after them, so it holds up neither the restart nor the other members.
+# Given up after a day (nobody to send to): it is in the log.
+if [ -n "$(find "$RESTART_MAIL" -mmin +1440 2>/dev/null)" ]; then
+  rm -f "$RESTART_MAIL" "$RESTART_MAIL.try"
+fi
+_wait=$(cat "$RESTART_MAIL.try" 2>/dev/null | tr -cd '0-9' | head -c 6)
+if [ -s "$RESTART_MAIL" ] && [ "${_wait:-0}" -gt 1 ]; then
+  echo $((_wait - 1)) > "$RESTART_MAIL.try"
+elif [ -s "$RESTART_MAIL" ]; then
+  if tcg_alert "TAK Cluster Alert on $TCG_SERVER" "The TAK cluster guard restarted part of this cluster member.
+
+Server: $TCG_SERVER
+Role: $TCG_ROLE (runs: $TCG_COMPONENTS)
+
+$(tail -c 8000 "$RESTART_MAIL")
+
+To check it:
+  tail -100 $TAK_HOME/logs/takserver-messaging.log
+  cat $STATE_FILE"; then
+    rm -f "$RESTART_MAIL" "$RESTART_MAIL.try"
+  else
+    echo "$ALERT_RETRY_CHECKS" > "$RESTART_MAIL.try"
+  fi
+fi
+
 if [ "$QUORUM_OK" = false ]; then
   _alert_once "$QUORUM_ALERTED" cluster "minority: reaches $REACHABLE of $MEMBERS members — /health answers 503" "TAK Cluster: $TCG_SERVER is cut off from the cluster" "This TAK Server host can reach only $REACHABLE of the $MEMBERS cluster members.
 
@@ -758,6 +897,30 @@ fi
 
 # ── Restarts ────────────────────────────────────────────────────────────────
 [ "$DRAINING" = false ] || exit 0      # a planned stop is under way
+
+# A restart of this guard's cut short after the stop (its service timed out, or was stopped): the
+# units look like a planned stop, which nothing here would ever start again.
+if [ -f "$UNFINISHED" ]; then
+  read -r _ub _uu _uc < "$UNFINISHED"
+  ACTION=""
+  if [ "$_ub" = "$BOOT_ID" ] && [[ "$_uu" =~ ^[0-9]{1,12}$ ]] && [ $((UPTIME - _uu)) -le $((2 * RESTART_MAX_SECS)) ]; then
+    for _c in $TCG_COMPONENTS; do
+      [[ " $_uc " == *" $_c "* ]] && ! systemctl is-active --quiet "takserver-$_c" && ACTION=$_uc
+    done
+  fi
+  if [ -n "$ACTION" ]; then
+    tcg_log restart "a restart was cut short before takserver-${ACTION// /, takserver-} were all started — starting them now"
+    _mail "$(_tcg_ts)  The restart was cut short; starting takserver-${ACTION// /, takserver-} now."
+    _write_state true
+    _take_lock
+    # Whole and in order: messaging must not start beside a config that is still starting.
+    # shellcheck disable=SC2086
+    tcg_stop $ACTION
+    _start_and_wait
+    exit 0
+  fi
+  rm -f "$UNFINISHED"
+fi
 [ "$QUORUM_OK" = true ] || exit 0      # a restart does not mend a network split
 
 ACTION=""
@@ -787,6 +950,10 @@ if [ "$TAK_SETTLED" = 1 ]; then
     KIND=member
     WHY="8089 has not been listening for $PORT_FAILS checks while messaging's unit is up"
     RESET="$PORT_BAD"
+  elif [ "$API_PORT_FAILS" -ge "$PORT_CHECKS" ]; then
+    KIND=components; ACTION=api
+    WHY="the API's 8443 has not been listening for $API_PORT_FAILS checks (devices on 8089 stay connected)"
+    RESET="$API_PORT_BAD"
   elif [ "$NATS_LINK" = down ] && [ "$REACHABLE" -gt 0 ] && [ "$NATS_FAILS" -ge "$NATS_CHECKS" ]; then
     KIND=components; ACTION=messaging
     WHY="messaging has had no connection to NATS at $NATS_FAILS checks in a row (about $(( (NATS_FAILS - 1) * CHECK_EVERY )) s) while NATS is reachable"
@@ -931,7 +1098,7 @@ if ! { _mark_restart && echo $((_daily + 1)) > "$DAILY_COUNT_FILE"; } 2>/dev/nul
   exit 0
 fi
 
-# No longer only about to: before the alert, which can take half a minute with the management VM away.
+# No longer only about to.
 _write_state true
 case "$KIND" in
   rejoin)     _what="$TCG_IGNITE_UNIT, then takserver-${TCG_COMPONENTS// /, takserver-}" ;;
@@ -939,73 +1106,31 @@ case "$KIND" in
   components) _what="takserver-${ACTION// /, takserver-}" ;;
 esac
 tcg_log restart "$WHY — restarting $_what"
-tcg_alert "TAK Cluster Alert on $TCG_SERVER" "A TAK Server cluster member was out of step - RESTARTING part of it.
+_mail "$(_tcg_ts)  $TCG_SERVER was out of step: $WHY
+  Restarting $_what on this host only (clients connected to it reconnect)."
 
-Server: $TCG_SERVER
-Time (UTC): $(_tcg_ts)
-Role: $TCG_ROLE (runs: $TCG_COMPONENTS)
-
-Problem: $WHY
-Action taken: restarting $_what on this host only.
-Clients connected to this host reconnect; the other hosts are not touched.
-
-Check after the restart:
-  tail -100 $TAK_HOME/logs/takserver-messaging.log
-  cat $STATE_FILE"
-
-echo "$BOOT_ID $UPTIME" > "$RESTART_LOCK"
-trap 'rm -f "$RESTART_LOCK"' EXIT
-trap 'exit 143' TERM INT HUP
-case "$KIND" in
-  rejoin)
-    # This member's TAK first: its processes are clients of the grid it was left in, and
-    # coming back into the big grid as they are halted every other member's messaging (Ignite's
-    # service redeployment, seen twice). Stopped, they start anew as clients of the grid it rejoins.
-    # shellcheck disable=SC2086
-    tcg_stop $TCG_COMPONENTS
-    rm -rf "${TAK_HOME:?}/work"
-    systemctl restart "$TCG_IGNITE_UNIT"
-    for _i in $(seq 1 24); do
-      journalctl -u "$TCG_IGNITE_UNIT" --since "-2min" -o cat --no-pager 2>/dev/null \
-        | grep -o 'servers=[0-9]*' | tail -1 | grep -qE "servers=($(seq -s'|' $(( MEMBERS / 2 + 1 )) "$MEMBERS"))\$" && break
-      sleep 5
-    done
-    # shellcheck disable=SC2086
-    tcg_start $TCG_COMPONENTS ;;
-  member)
-    tcg_member_restart ;;
-  components)
-    # shellcheck disable=SC2086
-    tcg_stop $ACTION
-    # shellcheck disable=SC2086
-    tcg_start $ACTION ;;
-esac
+[ "$KIND" = components ] || ACTION=$TCG_COMPONENTS
+_take_lock
+echo "$BOOT_ID $UPTIME $ACTION" > "$UNFINISHED"
+# This member's TAK before its Ignite server: TAK's processes are clients of the grid it was left
+# in, and coming back into the big grid as they are halted every other member's messaging (Ignite's
+# service redeployment, seen twice). Stopped, they start anew as clients of the grid it rejoins.
+# shellcheck disable=SC2086
+tcg_stop $ACTION
+# Ignite CLIENT state (the data lives on the Ignite servers).
+[ "$KIND" = components ] || rm -rf "${TAK_HOME:?}/work"
 # What the stopped JVMs logged until the end is not news of the new ones.
-for _c in messaging api; do
-  _new_lines "$TAK_HOME/logs/takserver-$_c.log" "$OOM_POS.$_c" 'OutOfMemoryError: Java heap space' >/dev/null
+for _c in $ACTION; do
+  _oom_lines "$_c" >/dev/null
 done
-# Under way until this member serves again: a starting messaging calls every other TAK process of the
-# cluster (its CoreConfig is loaded), and when one was stopped a moment ago the start fails
-# ("Application run failed ... node left topology") and leaves a JVM without 8089. Another member
-# restarting meanwhile does that to this one, and this one to it (lab, 2026-12-26: both, in
-# step, every 15 minutes). A start that failed all the same is made again, once.
-sleep 30
-if [ "$KIND $ACTION" != "components api" ]; then
-  _log="$TAK_HOME/logs/takserver-messaging.log"
-  rm -f "$STATE_DIR/start_pos"
-  _new_lines "$_log" "$STATE_DIR/start_pos" "$START_FAILED_LINE" >/dev/null
-  _again=1
-  for ((_i = 0; _i < SERVES_SECS / 5; _i++)); do
-    ss -ltnH "sport = :8089" 2>/dev/null | grep -q LISTEN && break
-    if [ "$_again" = 1 ] && [ "$(_new_lines "$_log" "$STATE_DIR/start_pos" "$START_FAILED_LINE")" -gt 0 ]; then
-      _again=0
-      tcg_log restart "messaging's start failed (another TAK process left the cluster meanwhile?) — starting it once more"
-      tcg_stop messaging
-      tcg_start messaging
-    fi
+if [ "$KIND" = rejoin ]; then
+  systemctl restart "$TCG_IGNITE_UNIT"
+  for _i in $(seq 1 24); do
+    journalctl -u "$TCG_IGNITE_UNIT" --since "-2min" -o cat --no-pager 2>/dev/null \
+      | grep -o 'servers=[0-9]*' | tail -1 | grep -qE "servers=($(seq -s'|' $(( MEMBERS / 2 + 1 )) "$MEMBERS"))\$" && break
     sleep 5
   done
-  rm -f "$STATE_DIR/start_pos"
 fi
-rm -f "$RESTART_LOCK" "$RESET" "$PROCS_BAD" "$PORT_BAD" "$OOM_PENDING"
+_start_and_wait
+rm -f "$RESET" "$PROCS_BAD" "$PORT_BAD" "$API_PORT_BAD" "$OOM_PENDING"
 exit 0

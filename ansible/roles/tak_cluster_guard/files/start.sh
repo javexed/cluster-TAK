@@ -55,6 +55,10 @@ case "${1:-}" in
     rm -f "$TCG_DRAIN_FLAG"
     exit 0 ;;
   stop-components)
+    # A restart of the guard's own under way would start TAK again in the middle of this stop. Its
+    # timer goes on; the next check finds a planned stop.
+    systemctl stop tak-cluster-guard-watch.service
+    rm -f "$TCG_RUN/restart.unfinished" "$TCG_RUN/restart.lock"
     # shellcheck disable=SC2086
     tcg_stop $TCG_COMPONENTS
     # shellcheck disable=SC2086
