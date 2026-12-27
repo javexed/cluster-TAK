@@ -134,6 +134,7 @@
         [Service]
         Type=oneshot
         TimeoutStartSec=1800
+        SuccessExitStatus=143
         ExecStart={{ tcg_dir }}/watch.sh
     - name: tak-cluster-guard-watch.timer
       content: |

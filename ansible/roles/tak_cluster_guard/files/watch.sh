@@ -259,14 +259,23 @@ _take_lock() {
 
 _mail() { printf '%s\n' "$1" >> "$RESTART_MAIL"; }
 
+_note_starts() {
+  local _c
+  for _c in messaging api; do
+    [[ " $ACTION " == *" $_c "* ]] && echo "$BOOT_ID $(tcg_started_monotonic "$_c")" > "$OOM_POS.$_c.start"
+  done
+  return 0
+}
+
 # _start_and_wait -> start $ACTION and wait until it serves. A starting messaging or API calls every
 # other TAK process of the cluster, and when one was stopped a moment ago the start fails
 # ("Application run failed ... node left topology") and leaves a JVM without its port. Another
 # member restarting meanwhile does that to this one, and this one to it (lab, 2026-12-26: both, in
-# step, every 15 minutes). A start that failed all the same is made again, once each. Somebody
+# step, every 15 minutes). A start that failed all the same is made again, once, both together
+# (one stopped while the other starts is the same fault). Somebody
 # stopping or draining the member meanwhile ends the wait: it is theirs then.
 _start_and_wait() {
-  local _c _i _end _shut _t0=$SECONDS _tried=" " _said=""
+  local _c _i _end _shut _failed _both="" _t0=$SECONDS _again=0 _said=""
   # Before the start, so that one failing at once is seen; after the stop, whose JVMs may log it too.
   for _c in messaging api; do
     rm -f "$STATE_DIR/start_pos.$_c"
@@ -275,30 +284,35 @@ _start_and_wait() {
   # shellcheck disable=SC2086
   tcg_start $ACTION
   rm -f "$UNFINISHED"
+  _note_starts
   for _c in messaging api; do
-    [[ " $ACTION " == *" $_c "* ]] && echo "$BOOT_ID $(tcg_started_monotonic "$_c")" > "$OOM_POS.$_c.start"
+    [[ " $ACTION " == *" $_c "* ]] && _both+="${_both:+ }$_c"
   done
   _end=$((SECONDS + SERVES_SECS))
   for ((_i = 0; _i <= SERVES_SECS / 5; _i++)); do
     # shellcheck disable=SC2046,SC2086
     _shut=$(_closed $(_ports $ACTION) | paste -sd' ')
     [ -n "$_shut" ] && [ "$SECONDS" -lt "$_end" ] || break
+    _failed=""
     for _c in messaging api; do
       [[ " $ACTION " == *" $_c "* ]] || continue
       if [ -e "$TCG_DRAIN_FLAG" ] || ! systemctl is-active --quiet "takserver-$_c"; then
         _said="takserver-$_c was stopped, or the member drained, before it served: left alone"
         break 2
       fi
-      [[ "$_tried" != *" $_c "* ]] || continue
-      [ "$(_new_lines "$TAK_HOME/logs/takserver-$_c.log" "$STATE_DIR/start_pos.$_c" "$START_FAILED_LINE")" -gt 0 ] || continue
-      _tried+="$_c "
-      tcg_log restart "takserver-$_c's start failed (another TAK process left the cluster meanwhile?) — starting it once more"
-      echo "$BOOT_ID $UPTIME $_c" > "$UNFINISHED"
-      tcg_stop "$_c"
-      tcg_start "$_c"
-      rm -f "$UNFINISHED"
-      echo "$BOOT_ID $(tcg_started_monotonic "$_c")" > "$OOM_POS.$_c.start"
+      [ "$(_new_lines "$TAK_HOME/logs/takserver-$_c.log" "$STATE_DIR/start_pos.$_c" "$START_FAILED_LINE")" -gt 0 ] && _failed+="$_c "
     done
+    if [ -n "$_failed" ] && [ "$_again" = 0 ]; then
+      _again=1
+      tcg_log restart "the start of ${_failed% } failed (another TAK process left the cluster meanwhile?) — starting ${_both// / and } once more"
+      echo "$BOOT_ID $UPTIME $_both" > "$UNFINISHED"
+      # shellcheck disable=SC2086
+      tcg_stop $_both
+      # shellcheck disable=SC2086
+      tcg_start $_both
+      rm -f "$UNFINISHED"
+      _note_starts
+    fi
     sleep 5
   done
   rm -f "$STATE_DIR"/start_pos.*
@@ -383,6 +397,8 @@ SHUT=$(_closed $(_ports $TCG_COMPONENTS) | paste -sd' ')
 # Starting, whoever started it (a reboot, an operation): the others wait for it as for a restart.
 STARTING=false
 [ "$TAK_UP" = 1 ] && [ -n "$SHUT" ] && [ -n "$_started" ] && [ $((UPTIME - _started)) -lt "$SERVES_SECS" ] && STARTING=true
+# Stopped by a restart that was cut short, and started again below.
+[ "$(cut -d' ' -f1 "$UNFINISHED" 2>/dev/null)" = "$BOOT_ID" ] && STARTING=true
 # A JVM started anew (by anyone): what the one before it logged is over.
 if [ "$TAK_UP" = 1 ]; then
   for _c in messaging api; do
@@ -400,7 +416,8 @@ if [ "$TAK_SETTLED" = 1 ]; then
   MISSING="${MISSING# }"
   if [ -n "$MISSING" ]; then PROCS_FAILS=$(_count "$PROCS_BAD" up); else _count "$PROCS_BAD" reset >/dev/null; fi
   if [[ "$SHUT" == *8089* ]]; then PORT_FAILS=$(_count "$PORT_BAD" up); else _count "$PORT_BAD" reset >/dev/null; fi
-  if [ "$SHUT" = 8443 ]; then API_PORT_FAILS=$(_count "$API_PORT_BAD" up); else _count "$API_PORT_BAD" reset >/dev/null; fi
+  _cs=$(tcg_started_monotonic api)        # somebody may have started the API alone
+  if [ "$SHUT" = 8443 ] && [ $((UPTIME - ${_cs:-0})) -ge "$STARTUP_GRACE" ]; then API_PORT_FAILS=$(_count "$API_PORT_BAD" up); else _count "$API_PORT_BAD" reset >/dev/null; fi
   for _c in messaging api; do
     case " $TCG_COMPONENTS " in *" $_c "*) ;; *) continue ;; esac
     [ "$(_oom_lines "$_c")" -gt 0 ] && OOM_NEW="$OOM_NEW $_c"
@@ -761,9 +778,12 @@ _write_state
 # The restarts': in a check after them, so it holds up neither the restart nor the other members.
 # Given up after a day (nobody to send to): it is in the log.
 if [ -n "$(find "$RESTART_MAIL" -mmin +1440 2>/dev/null)" ]; then
-  rm -f "$RESTART_MAIL" "$RESTART_MAIL.try" "$RESTART_MAIL.next"
+  rm -f "$RESTART_MAIL" "$RESTART_MAIL.try"
 fi
-if [ -s "$RESTART_MAIL" ] && [ "$(_count "$RESTART_MAIL.try" up)" -ge "$(cat "$RESTART_MAIL.next" 2>/dev/null || echo 1)" ]; then
+_wait=$(cat "$RESTART_MAIL.try" 2>/dev/null | tr -cd '0-9' | head -c 6)
+if [ -s "$RESTART_MAIL" ] && [ "${_wait:-0}" -gt 1 ]; then
+  echo $((_wait - 1)) > "$RESTART_MAIL.try"
+elif [ -s "$RESTART_MAIL" ]; then
   if tcg_alert "TAK Cluster Alert on $TCG_SERVER" "The TAK cluster guard restarted part of this cluster member.
 
 Server: $TCG_SERVER
@@ -774,10 +794,9 @@ $(tail -c 8000 "$RESTART_MAIL")
 To check it:
   tail -100 $TAK_HOME/logs/takserver-messaging.log
   cat $STATE_FILE"; then
-    rm -f "$RESTART_MAIL" "$RESTART_MAIL.try" "$RESTART_MAIL.next"
+    rm -f "$RESTART_MAIL" "$RESTART_MAIL.try"
   else
-    rm -f "$RESTART_MAIL.try"
-    echo "$ALERT_RETRY_CHECKS" > "$RESTART_MAIL.next"
+    echo "$ALERT_RETRY_CHECKS" > "$RESTART_MAIL.try"
   fi
 fi
 
@@ -886,15 +905,17 @@ if [ -f "$UNFINISHED" ]; then
   ACTION=""
   if [ "$_ub" = "$BOOT_ID" ] && [[ "$_uu" =~ ^[0-9]{1,12}$ ]] && [ $((UPTIME - _uu)) -le $((2 * RESTART_MAX_SECS)) ]; then
     for _c in $TCG_COMPONENTS; do
-      [[ " $_uc " == *" $_c "* ]] && ! systemctl is-active --quiet "takserver-$_c" && ACTION="$ACTION $_c"
+      [[ " $_uc " == *" $_c "* ]] && ! systemctl is-active --quiet "takserver-$_c" && ACTION=$_uc
     done
   fi
-  if [ -n "${ACTION# }" ]; then
-    ACTION=${ACTION# }
-    tcg_log restart "a restart was cut short before it started takserver-${ACTION// /, takserver-} — starting now"
+  if [ -n "$ACTION" ]; then
+    tcg_log restart "a restart was cut short before takserver-${ACTION// /, takserver-} were all started — starting them now"
     _mail "$(_tcg_ts)  The restart was cut short; starting takserver-${ACTION// /, takserver-} now."
     _write_state true
     _take_lock
+    # Whole and in order: messaging must not start beside a config that is still starting.
+    # shellcheck disable=SC2086
+    tcg_stop $ACTION
     _start_and_wait
     exit 0
   fi

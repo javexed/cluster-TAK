@@ -681,8 +681,8 @@ exit 0
         calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging')
         self.assertEqual(calls.count('"restarting": true'), 5)
         self.assertEqual(calls.count('systemctl start takserver-messaging'), 2)
-        self.assertEqual(calls.count('systemctl start takserver-api'), 1)
-        self.assertIn('starting it once more', self.box.restarts())
+        self.assertEqual(calls.count('systemctl start takserver-api'), 2)
+        self.assertIn('the start of messaging failed', self.box.restarts())
         self.assertFalse(os.path.exists(os.path.join(self.box.run_dir, 'restart.lock')))
 
     def test_a_heap_oom_is_not_acted_on_hours_later(self):
@@ -743,8 +743,10 @@ exit 0
     [ "$2" = takserver-api ] && echo "o.s.boot.SpringApplication - Application run failed" >> "$TAK_HOME/logs/takserver-api.log"
     """))
         calls = self.box.run(NO8089=1, **self.FAILED)
-        self.assertEqual(calls.count('systemctl start takserver-api'), 2)
-        self.assertEqual(calls.count('systemctl start takserver-messaging'), 1)
+        # Both, stopped before either starts: one stopped while the other starts makes it fail.
+        self.assertEqual([l.split()[1:] for l in restarted(calls)],
+                         2 * [['stop', 'takserver-api'], ['stop', 'takserver-messaging'],
+                              ['start', 'takserver-messaging'], ['start', 'takserver-api']])
 
     def test_a_planned_stop_during_the_wait_is_left_alone(self):
         for how in ('rm -f "$CALLS.units/takserver-messaging"', 'touch "$TCG_RUN/drain"'):
@@ -782,16 +784,42 @@ exit 0
         calls = self.box.run(rc=None, **self.FAILED)
         self.assertNotIn('systemctl start takserver', calls)
         self.stub('sleep', 'exit 0\n')
+        with open(os.path.join(self.box.gd, 'send-alert-email.sh'), 'a') as f:      # what the others see
+            f.write('cp %s/cluster-state.json %s/at-alert.json\n' % (self.box.state, self.box.root))
         drained = os.path.join(self.box.run_dir, 'drain')
         open(drained, 'w').close()
         self.assertEqual(restarted(self.box.run(uptime=5010, ACTIVE='tak-ignite')), [])         # someone's now
         os.unlink(drained)
-        self.assertEqual(restarted(self.box.run(uptime=5020, ACTIVE='tak-ignite')),
+        self.assertEqual(restarted(self.box.run(uptime=5020, ACTIVE='tak-ignite'))[-2:],
                          ['systemctl start takserver-messaging', 'systemctl start takserver-api'])
+        with open(os.path.join(self.box.root, 'at-alert.json')) as f:
+            self.assertIs(json.load(f)['restarting'], True)
         self.assertIn('cut short', self.box.restarts())
         self.assertEqual(restarted(self.box.run(uptime=5040, ACTIVE='tak-ignite')), [])         # a planned stop
         self.box.run()
         self.assertIn('The restart was cut short', self.box.alerted())
+
+    def test_a_restart_cut_short_on_the_primary_starts_config_first_again(self):
+        self.box.setup(member=PRIMARY)
+        self.box.write('run/restart.unfinished', '%s 4990 config messaging api retention\n' % BOOT)
+        calls = restarted(self.box.run(ACTIVE='tak-ignite takserver-config'))
+        self.assertIn('systemctl stop takserver-config', calls)
+        self.assertEqual([c for c in calls if ' start ' in c][:2],
+                         ['systemctl start takserver-config', 'systemctl start takserver-messaging'])
+
+    def test_a_planned_stop_ends_a_restart_of_the_guards(self):
+        self.box.write('run/restart.unfinished', '%s 4990 messaging api\n' % BOOT)
+        calls = self.box.run('start.sh', 'stop-components', PROCS='')
+        self.assertLess(calls.index('systemctl stop tak-cluster-guard-watch.service'),
+                        calls.index('systemctl stop takserver-messaging'))
+        self.assertEqual(restarted(self.box.run(ACTIVE='tak-ignite')), [])
+
+    def test_the_api_started_alone_gets_its_time(self):
+        self.stub('ss', SS.replace('#!/bin/bash\n', '').replace('*" -ltnH "*)', '*:8443*) ;;\n  *" -ltnH "*)'))
+        self.stub('systemctl', SYSTEMCTL.replace('#!/bin/bash\n', '').replace(
+            '  show) case " $* " in', '  show) case " $* " in *takserver-api*) echo 4990000000 ;;'))
+        for i in range(25):
+            self.assertEqual(restarted(self.box.run(uptime=5000 + 20 * i)), [])
 
     def test_a_planned_stop_with_no_restart_cut_short_starts_nothing(self):
         self.box.run()

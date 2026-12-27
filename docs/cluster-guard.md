@@ -103,7 +103,8 @@ the API call every other TAK process while they start, and one stopped at that m
 start fail (`Application run failed`, a JVM without its port). The guard makes such a start once
 more, which can add to the 10 minutes. A member somebody else started (a reboot, an operation) reads as `restarting` too until it
 serves, for 10 minutes at most. When the member is stopped or drained during the wait, the guard
-leaves it alone. The alert comes from a check after the restart and says how it ended; it is tried
+leaves it alone; the planned stops (`start.sh stop-components`) end a restart of the guard's own
+first. The alert comes from a check after the restart and says how it ended; it is tried
 every 5 minutes for a day, until it gets out.
 
 A heap OOM whose restart had to wait is remembered for 90 minutes; one of a JVM that somebody
