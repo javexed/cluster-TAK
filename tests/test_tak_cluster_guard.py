@@ -661,6 +661,28 @@ class TestWatch(GuardTest):
         self.box.write(log, 'java.lang.OutOfMemoryError: Java heap space\n', mode='a')
         self.assertNotEqual(restarted(self.box.run(uptime=7100, MONO='5010000000')), [])
 
+    def test_a_restart_lasts_until_the_member_serves_and_a_failed_start_is_made_again(self):
+        # 8089 listens at the fifth look; the first start fails at the second.
+        with open(os.path.join(self.box.stubs, 'sleep'), 'w') as f:
+            f.write("""#!/bin/bash
+echo "sleep $*" >> "$CALLS"
+[ "$1" = 5 ] || exit 0
+echo x >> %(r)s/looks; n=$(wc -l < %(r)s/looks)
+grep -o '"restarting": [a-z]*' %(r)s/state/cluster-state.json >> "$CALLS"
+[ "$n" = 1 ] && echo "ERROR o.s.boot.SpringApplication - Application run failed" >> "$TAK_HOME/logs/takserver-messaging.log"
+[ "$n" = 5 ] && touch %(r)s/serves
+exit 0
+""" % {'r': self.box.root})
+        with open(os.path.join(self.box.stubs, 'ss'), 'w') as f:
+            f.write('#!/bin/bash\n[ -e %s/serves ] && echo LISTEN\nexit 0\n' % self.box.root)
+        self.box.write('tak/logs/takserver-messaging.log', 'SpringApplication - Application run failed (an old one)\n')
+        calls = self.box.run(ACTIVE='tak-ignite', FAILED='takserver-messaging')
+        self.assertEqual(calls.count('"restarting": true'), 5)
+        self.assertEqual(calls.count('systemctl start takserver-messaging'), 2)
+        self.assertEqual(calls.count('systemctl start takserver-api'), 1)
+        self.assertIn('starting it once more', self.box.restarts())
+        self.assertFalse(os.path.exists(os.path.join(self.box.run_dir, 'restart.lock')))
+
     def test_a_heap_oom_is_not_acted_on_hours_later(self):
         self.box.write('state/oom_bad', '%s 100 1000 api\n' % BOOT)
         self.assertNotEqual(restarted(self.box.run(uptime=6300)), [])

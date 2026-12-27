@@ -96,7 +96,9 @@ check (logged once; an alert after 10 minutes of waiting). A drain older than an
 it was never put back. Two members due at the same moment do not both go: each publishes that it is
 about to restart (`claiming`), looks at the others again 6 seconds later (longer than a page may
 take), and gives way to one already restarting, or to one also about to that `cluster.json` lists
-before it; `/health` does not fail for a member that is only about to. A heap OOM whose restart had
+before it. A restart counts as under way until 8089 listens again (10 minutes at most): messaging
+calls every other TAK process while it starts, and one stopped at that moment makes the start fail
+(`Application run failed`, a JVM without 8089), which the guard then makes once more. `/health` does not fail for a member that is only about to. A heap OOM whose restart had
 to wait is remembered for 90 minutes. A unit that is stopped (not failed) is a planned stop, and is left alone.
 
 The restart bookkeeping fails safe. The lock is in `/run`, so a hard reset in the middle of a

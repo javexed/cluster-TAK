@@ -66,7 +66,8 @@
 # while another member reports a restart under way or a drain (tried again at the next check; an
 # alert after 10 minutes of that; a drain older than an hour was forgotten, and is not waited for).
 # Two members due at the same time: each says it is about to restart ("claiming"), looks at the
-# others once more 6 s later, and the one listed later in cluster.json gives way.
+# others once more 6 s later, and the one listed later in cluster.json gives way. A restart is under
+# way until 8089 listens again (10 minutes at most), not just until the processes are started.
 # The cooldown runs on seconds since boot; a restart counter that cannot be read (a full disk)
 # counts as a restart just made with one left for the day, never as none made.
 # shellcheck source=lib.sh
@@ -132,6 +133,8 @@ ALERT_RETRY_CHECKS=$(( 300 / CHECK_EVERY ))   # an alert that did not get out: a
 OOM_PENDING_SECS=5400                    # a heap OOM whose restart could not be made for this long: over
 DEFER_ALERT_CHECKS=$(( 600 / CHECK_EVERY ))   # a restart put off for others this long: alert
 DRAIN_MAX_SECS=3600                      # a drain older than this was forgotten
+SERVES_SECS=600                          # a restarted member serving again: about 2 minutes
+START_FAILED_LINE='SpringApplication - Application run failed'
 CLAIM_SECS=6                             # longer than a peer's page may take (4 s)
 USERFILE="$TAK_HOME/UserAuthenticationFile.xml"
 NAME_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
@@ -977,10 +980,32 @@ case "$KIND" in
     # shellcheck disable=SC2086
     tcg_start $ACTION ;;
 esac
-sleep 30
-rm -f "$RESTART_LOCK" "$RESET" "$PROCS_BAD" "$PORT_BAD" "$OOM_PENDING"
 # What the stopped JVMs logged until the end is not news of the new ones.
 for _c in messaging api; do
   _new_lines "$TAK_HOME/logs/takserver-$_c.log" "$OOM_POS.$_c" 'OutOfMemoryError: Java heap space' >/dev/null
 done
+# Under way until this member serves again: a starting messaging calls every other TAK process of the
+# cluster (its CoreConfig is loaded), and when one was stopped a moment ago the start fails
+# ("Application run failed ... node left topology") and leaves a JVM without 8089. Another member
+# restarting meanwhile does that to this one, and this one to it (lab, 2026-12-26: both, in
+# step, every 15 minutes). A start that failed all the same is made again, once.
+sleep 30
+if [ "$KIND $ACTION" != "components api" ]; then
+  _log="$TAK_HOME/logs/takserver-messaging.log"
+  rm -f "$STATE_DIR/start_pos"
+  _new_lines "$_log" "$STATE_DIR/start_pos" "$START_FAILED_LINE" >/dev/null
+  _again=1
+  for ((_i = 0; _i < SERVES_SECS / 5; _i++)); do
+    ss -ltnH "sport = :8089" 2>/dev/null | grep -q LISTEN && break
+    if [ "$_again" = 1 ] && [ "$(_new_lines "$_log" "$STATE_DIR/start_pos" "$START_FAILED_LINE")" -gt 0 ]; then
+      _again=0
+      tcg_log restart "messaging's start failed (another TAK process left the cluster meanwhile?) — starting it once more"
+      tcg_stop messaging
+      tcg_start messaging
+    fi
+    sleep 5
+  done
+  rm -f "$STATE_DIR/start_pos"
+fi
+rm -f "$RESTART_LOCK" "$RESET" "$PROCS_BAD" "$PORT_BAD" "$OOM_PENDING"
 exit 0
