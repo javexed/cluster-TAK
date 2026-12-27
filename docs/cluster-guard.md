@@ -65,7 +65,7 @@ unreadable), `takserver.service` is skipped too.
 
 | Check | Signal | On failure |
 | --- | --- | --- |
-| Components | `takserver-messaging` failed; a component's JVM missing; 8089 not listening; a new heap `OutOfMemoryError` | start again after a failed start (20 min after boot); restart the member after 3 minutes missing (the API alone when only it is missing), 5 minutes without 8089, or at once on a heap OOM |
+| Components | `takserver-messaging` failed; a component's JVM missing; 8089 or 8443 not listening; a new heap `OutOfMemoryError` | start again after a failed start (20 min after boot); restart the member after 3 minutes missing (the API alone when only it is missing), 5 minutes without 8089 (the API alone when only 8443 is closed), or at once on a heap OOM |
 | Quorum | how many members' NATS servers accept a connection, this member's own included | under half (reachable × 2 < members), 2 checks: `/health` 503 (TAK keeps running), alert. Only with 3 or more members; none at all is a NATS outage, never a split. An even split (2 of 4) is neither half's minority: both keep serving, and neither restarts (a restart needs a majority) |
 | NATS link | messaging has an ESTABLISHED connection to a NATS server that accepts a new one | 2 checks: 503; 3 minutes: restart messaging. No NATS server at all: alert, never a restart; the count starts again once NATS answers |
 | Ignite grid | this server's grid under half the members while this host reaches a majority and another member reports a bigger grid | 503 at once; 2 minutes: stop TAK here, restart the Ignite server, wait for it to join, start TAK |
@@ -96,10 +96,20 @@ check (logged once; an alert after 10 minutes of waiting). A drain older than an
 it was never put back. Two members due at the same moment do not both go: each publishes that it is
 about to restart (`claiming`), looks at the others again 6 seconds later (longer than a page may
 take), and gives way to one already restarting, or to one also about to that `cluster.json` lists
-before it. A restart counts as under way until 8089 listens again (10 minutes at most): messaging
-calls every other TAK process while it starts, and one stopped at that moment makes the start fail
-(`Application run failed`, a JVM without 8089), which the guard then makes once more. `/health` does not fail for a member that is only about to. A heap OOM whose restart had
-to wait is remembered for 90 minutes. A unit that is stopped (not failed) is a planned stop, and is left alone.
+before it. `/health` does not fail for a member that is only about to.
+
+A restart counts as under way until 8089 and 8443 listen again, 10 minutes at most: messaging and
+the API call every other TAK process while they start, and one stopped at that moment makes the
+start fail (`Application run failed`, a JVM without its port). The guard makes such a start once
+more, which can add to the 10 minutes. A member somebody else started (a reboot, an operation) reads as `restarting` too until it
+serves, for 10 minutes at most. When the member is stopped or drained during the wait, the guard
+leaves it alone. The alert comes from a check after the restart and says how it ended; it is tried
+every 5 minutes for a day, until it gets out.
+
+A heap OOM whose restart had to wait is remembered for 90 minutes; one of a JVM that somebody
+restarted since is over. A unit that is stopped (not failed) is a planned stop, and is left alone,
+except after a restart of the guard's own that was cut short between the stop and the start: the
+next check starts the rest.
 
 The restart bookkeeping fails safe. The lock is in `/run`, so a hard reset in the middle of a
 restart does not leave it behind, and one older than the longest a restart may run (30 minutes)
