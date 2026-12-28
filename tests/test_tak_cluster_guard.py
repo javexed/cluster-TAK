@@ -789,7 +789,9 @@ exit 0
         drained = os.path.join(self.box.run_dir, 'drain')
         open(drained, 'w').close()
         self.assertEqual(restarted(self.box.run(uptime=5010, ACTIVE='tak-ignite')), [])         # someone's now
+        self.assertIs(self.box.cstate()['restarting'], False)      # the others do not wait for it
         os.unlink(drained)
+        self.box.write('state/restart_mail', 'x\n')                # an alert still to send, before the start
         self.assertEqual(restarted(self.box.run(uptime=5020, ACTIVE='tak-ignite'))[-2:],
                          ['systemctl start takserver-messaging', 'systemctl start takserver-api'])
         with open(os.path.join(self.box.root, 'at-alert.json')) as f:
@@ -806,6 +808,23 @@ exit 0
         self.assertIn('systemctl stop takserver-config', calls)
         self.assertEqual([c for c in calls if ' start ' in c][:2],
                          ['systemctl start takserver-config', 'systemctl start takserver-messaging'])
+
+    def test_a_check_the_timer_starts_during_a_planned_stop_does_not_undo_it(self):
+        # The new check comes as the first watch is stopped, and restarts TAK; it is stopped as well.
+        self.stub('systemctl', SYSTEMCTL.replace('#!/bin/bash\n', '').replace('  stop) ', """  stop)
+    if [ "$2" = tak-cluster-guard-watch.service ]; then
+      echo x >> "$CALLS.fired"
+      [ "$(wc -l < "$CALLS.fired")" = 1 ] && touch "$CALLS.late"
+    elif [ "$2" = takserver-messaging ] && [ -e "$CALLS.late" ]; then
+      rm -f "$CALLS.late" "$CALLS.units/$2"; echo "timer: start" >> "$CALLS"
+      mkdir -p "$CALLS.units"; touch "$CALLS.units/takserver-messaging" "$CALLS.units/takserver-api"; exit 0
+    fi
+    """))
+        calls = self.box.run('start.sh', 'stop-components', PROCS='')
+        self.assertIn('timer: start', calls)
+        self.assertEqual(os.listdir(self.box.calls + '.units'), [])
+        # A failed unit would be started again when the guard's cooldown ends.
+        self.assertIn('systemctl reset-failed takserver-messaging takserver-api', calls)
 
     def test_a_planned_stop_ends_a_restart_of_the_guards(self):
         self.box.write('run/restart.unfinished', '%s 4990 messaging api\n' % BOOT)

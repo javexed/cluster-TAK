@@ -55,12 +55,18 @@ case "${1:-}" in
     rm -f "$TCG_DRAIN_FLAG"
     exit 0 ;;
   stop-components)
-    # A restart of the guard's own under way would start TAK again in the middle of this stop. Its
-    # timer goes on; the next check finds a planned stop.
-    systemctl stop tak-cluster-guard-watch.service
-    rm -f "$TCG_RUN/restart.unfinished" "$TCG_RUN/restart.lock"
-    # shellcheck disable=SC2086
-    tcg_stop $TCG_COMPONENTS
+    # A restart of the guard's own under way would start TAK again in the middle of this stop. Twice:
+    # its timer starts a new check at once, which can still find messaging up and restart it; one
+    # that starts after the first round finds a planned stop.
+    for _ in 1 2; do
+      systemctl stop tak-cluster-guard-watch.service
+      rm -f "$TCG_RUN/restart.unfinished" "$TCG_RUN/restart.lock"
+      # shellcheck disable=SC2086
+      tcg_stop $TCG_COMPONENTS
+    done
+    # A failed unit stays failed when stopped, and the guard starts a failed one again.
+    # shellcheck disable=SC2046,SC2086
+    systemctl reset-failed $(printf 'takserver-%s ' $TCG_COMPONENTS) 2>/dev/null
     # shellcheck disable=SC2086
     _left=$(tcg_stopped $TCG_COMPONENTS) || { echo "still running: $_left"; exit 1; }
     exit 0 ;;
