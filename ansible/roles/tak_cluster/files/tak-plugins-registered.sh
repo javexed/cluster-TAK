@@ -15,8 +15,10 @@
 #
 # Run every minute by tak-plugins-registered.timer on the member that runs the plugin manager:
 # when the manager's current run (the log from its last "Starting PluginService") finished
-# starting with that error, or lost the grid after it started and has not reconnected, restart it, at most once every TAK_PLUGINS_GAP seconds (300). A
-# stopped manager is left alone (Guard Dog starts and stops it).
+# starting with that error, or lost the grid after it started and has not reconnected, restart it,
+# at most once every TAK_PLUGINS_GAP seconds (300). TAK begins a new log each day, so the run's start
+# is usually in an older one: a log without a start is a started run's (lab, 2026-12-27: cut off
+# for a day, unnoticed). A stopped manager is left alone (Guard Dog starts and stops it).
 set -u
 LOG=${TAK_PLUGINS_LOG:-/opt/tak/logs/takserver-plugins.log}
 STAMP=${TAK_PLUGINS_STAMP:-/run/tak-plugins-registered.last}
@@ -28,16 +30,15 @@ systemctl is-active --quiet "$UNIT" || exit 0
 
 # "<run> <error> <started> <lost>" for the last run in the log: run 0 when the log holds no start
 # (it was rotated since), error 1 when that run could not register, started 1 once it finished,
-# lost 1 when it gave up on the grid after it started and no reconnect followed.
+# lost 1 when it gave up on the grid after it started (run 0: it had) and no reconnect followed.
 read -r run err started lost < <(awk '
   /Starting PluginService/ { run = 1; err = 0; started = 0; lost = 0 }
   run && /error inititalizing plugins/ { err = 1 }
   run && /Started PluginService/ { started = 1 }
-  run && started && /Failed to reconnect to cluster/ { lost = 1 }
-  run && started && /[Rr]econnected/ { lost = 0 }
+  (started || !run) && /Failed to reconnect to cluster/ { lost = 1 }
+  (started || !run) && /[Rr]econnected/ { lost = 0 }
   END { print run + 0, err + 0, started + 0, lost + 0 }' "$LOG")
-[ "$run" = 1 ] && [ "$started" = 1 ] || exit 0
-if [ "$err" = 1 ]; then
+if [ "$run" = 1 ] && [ "$started" = 1 ] && [ "$err" = 1 ]; then
   why="could not register its plugins with messaging (error inititalizing plugins)"
 elif [ "$lost" = 1 ]; then
   why="lost the Ignite grid and gave up reconnecting (Failed to reconnect to cluster)"

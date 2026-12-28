@@ -100,6 +100,14 @@ class PluginsRegistered(unittest.TestCase):
     def test_a_log_rotated_since_the_start_is_left_alone(self):
         self.assertFalse(self.restarted(self.run_check(ERROR + STARTED)))
 
+    def test_a_grid_lost_after_the_log_was_rotated_still_counts(self):
+        # TAK begins a new log every day: the start is in yesterday's.
+        self.assertFalse(self.restarted(self.run_check(SOCK_CLOSED)))
+        self.assertFalse(self.restarted(self.run_check(SOCK_CLOSED + GAVE_UP + RECONNECTED)))
+        self.assertTrue(self.restarted(self.run_check(SOCK_CLOSED + GAVE_UP)))
+        # The restart's own start line ends it.
+        self.assertFalse(self.restarted(self.run_check(SOCK_CLOSED + GAVE_UP + START + LOADED + STARTED, gap=0)))
+
     def test_a_stopped_manager_is_left_alone(self):
         self.active = False
         calls = self.run_check(START + ERROR + STARTED)
