@@ -398,7 +398,7 @@ SHUT=$(_closed $(_ports $TCG_COMPONENTS) | paste -sd' ')
 STARTING=false
 [ "$TAK_UP" = 1 ] && [ -n "$SHUT" ] && [ -n "$_started" ] && [ $((UPTIME - _started)) -lt "$SERVES_SECS" ] && STARTING=true
 # Stopped by a restart that was cut short, and started again below.
-[ "$(cut -d' ' -f1 "$UNFINISHED" 2>/dev/null)" = "$BOOT_ID" ] && STARTING=true
+[ "$DRAINING" = false ] && [ "$(cut -d' ' -f1 "$UNFINISHED" 2>/dev/null)" = "$BOOT_ID" ] && STARTING=true
 # A JVM started anew (by anyone): what the one before it logged is over.
 if [ "$TAK_UP" = 1 ]; then
   for _c in messaging api; do
