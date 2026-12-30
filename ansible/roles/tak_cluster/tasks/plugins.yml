@@ -2,7 +2,7 @@
 # TAK's plugin manager on the primary (tak_cluster_plugins). It joins Ignite at 127.0.0.1:47500
 # whatever TAKIgniteConfig.xml says, so a relay listens there for the primary's Ignite on the
 # overlay; the localcluster profile makes it a cluster plugin manager (NATS, the cluster's
-# subjects). Guard Dog starts and stops takserver-plugins (cluster.json, guarddog.yml).
+# subjects). The cluster guard starts and stops takserver-plugins (cluster.json, cluster_json.yml).
 - name: Plugins on this member
   ansible.builtin.set_fact:
     tak_runs_plugins: "{{ tak_cluster_plugins | bool and inventory_hostname in groups['tak_primary'] }}"

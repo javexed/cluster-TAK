@@ -28,7 +28,7 @@
 
 # tak_cluster_leaving (cluster-member-remove.yml): members still in the inventory that the
 # others stop counting.
-- name: The members, the other members, and who may ask Guard Dog's health
+- name: The members, the other members, and who may ask the cluster guard's health
   ansible.builtin.set_fact:
     tak_cluster_members: "{{ groups['tak_hosts'] | reject('in', tak_cluster_leaving | default([])) | list }}"
     tak_cluster_peer_ips: "{{ groups['tak_hosts'] | reject('in', tak_cluster_leaving | default([])) | list | map('extract', hostvars, 'ansible_host') | reject('equalto', ansible_host) | list }}"

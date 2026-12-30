@@ -2,9 +2,16 @@
 # Stop every TAK process on a cluster member: the full service and the per-role units, and
 # any JVM left behind (TAK's init script leaks retention JVMs). Fails if one survives.
 - name: Stop TAK and clear leftover JVMs
+  # A restart by the cluster guard under way would start TAK again in the middle of this. Twice, and
+  # reset-failed: see stop-components in roles/tak_cluster_guard/files/start.sh.
   ansible.builtin.shell: |
-    systemctl stop takserver 2>/dev/null
-    systemctl stop takserver-messaging takserver-api takserver-config takserver-retention 2>/dev/null
+    for i in 1 2; do
+      systemctl stop tak-cluster-guard-watch.service 2>/dev/null
+      rm -f /run/tak-cluster-guard/restart.unfinished /run/tak-cluster-guard/restart.lock
+      systemctl stop takserver 2>/dev/null
+      systemctl stop takserver-messaging takserver-api takserver-config takserver-retention 2>/dev/null
+    done
+    systemctl reset-failed 'takserver*' 2>/dev/null
     pkill -u tak java 2>/dev/null; sleep 5
     pkill -9 -u tak java 2>/dev/null; sleep 2
     pgrep -u tak java | wc -l

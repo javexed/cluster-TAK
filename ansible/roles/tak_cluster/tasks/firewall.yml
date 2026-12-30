@@ -1,6 +1,5 @@
 ---
-# A member's firewall rules and fail2ban. (Its infra-TAK console stays: with cluster support it
-# refuses what would break the cluster and names the management VM's console instead.)
+# A member's firewall rules and fail2ban.
 - name: Firewall - what a member serves
   community.general.ufw:
     rule: allow
@@ -12,11 +11,13 @@
     {{ [{'port': '22', 'proto': 'tcp', 'why': 'ssh'},
         {'port': '8089', 'proto': 'tcp', 'why': 'TAK clients (TLS)'},
         {'port': '8443', 'proto': 'tcp', 'why': 'TAK web/API'},
-        {'port': '8446', 'proto': 'tcp', 'why': 'TAK cert enrolment'}]
-       + (tak_health_from | map('community.general.dict_kv', 'src')
-          | map('combine', {'port': '8080', 'proto': 'tcp', 'why': 'Guard Dog health for the load balancers'}) | list) }}
+        {'port': '8446', 'proto': 'tcp', 'why': 'TAK cert enrolment'}] }}
   loop_control:
     label: "{{ item.why }} {{ item.src | default('') }}"
+
+# The load balancers' health check goes to the cluster guard (roles/tak_cluster_guard opens its
+# port). Earlier versions opened Guard Dog's 8080 to them; that rule is left as it was (Guard Dog
+# still answers there), and removing it is safe once every load balancer checks the guard.
 
 # Every client connection reaches a member through a load balancer, so a TAK jail would see
 # a load balancer as the client: one ban there cuts off every client behind it. infra-TAK
@@ -32,29 +33,37 @@
           + (tak_cluster_members | map('extract', hostvars, 'ansible_host') | list)
           + [tak_overlay_net]) | unique }}
 
-- name: fail2ban - log in to this member's console
-  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/console_login.yml"
+# The list is read from the console's settings file, so a member that has them all starts nothing.
+- name: fail2ban - where this member's console lives
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/infratak_console_dir.yml"
 
-- name: fail2ban - the console's never-ban list
-  ansible.builtin.uri:
-    url: "{{ console_url }}/api/fail2ban/trusted-cidrs"
-    headers: "{{ console_headers }}"
-    validate_certs: false
-  register: never_ban_now
+- name: fail2ban - this member's console settings
+  ansible.builtin.slurp:
+    src: "{{ infratak_console_dir }}/.config/settings.json"
+  register: _fw_settings
+  become: true
+  failed_when: false
+  no_log: true
 
-- name: fail2ban - add the load balancers, the cluster's address, the members and the overlay
-  ansible.builtin.uri:
-    url: "{{ console_url }}/api/fail2ban/trusted-cidrs"
-    method: POST
-    headers: "{{ console_headers }}"
-    body_format: json
-    body:
-      cidrs: "{{ (never_ban_now.json.cidrs + tak_cluster_never_ban) | unique | join(' ') }}"
-    validate_certs: false
-  register: never_ban_set
-  failed_when: not (never_ban_set.json.ok | default(false))
-  changed_when: true
-  when: tak_cluster_never_ban | difference(never_ban_now.json.cidrs) | length > 0
+- name: fail2ban - the addresses its never-ban list lacks
+  ansible.builtin.set_fact:
+    tak_cluster_never_ban_missing: >-
+      {{ tak_cluster_never_ban | difference((_fw_cfg.fail2ban_ignore_cidrs | default('', true) | string)
+                                            | replace(',', ' ') | split) }}
+  vars:
+    _fw_cfg: "{{ (_fw_settings.content | b64decode | from_json) if _fw_settings.content is defined else {} }}"
+  no_log: true
+
+# Adding to it takes the console, which may have to start for it: one member after the other (an
+# include with another loop item runs for its own host only, before the next item's).
+- name: fail2ban - add them, a member at a time
+  ansible.builtin.include_tasks: never_ban.yml
+  loop: "{{ ansible_play_hosts }}"
+  loop_control:
+    loop_var: _fw_turn
+  when:
+    - _fw_turn == inventory_hostname
+    - tak_cluster_never_ban_missing | length > 0
 
 # Written by earlier versions of this role: it never took effect (see above).
 - name: fail2ban - remove the old jail.d file

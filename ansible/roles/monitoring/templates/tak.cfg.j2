@@ -56,8 +56,9 @@ define command {
     command_name  unit
     command_line  checkd:service -s $ARG1$
 }
-# A page on the machine itself, from its agent (Guard Dog's /health on a TAK host: port 8080
-# admits only the load balancers, and the answer is the same from here).
+# A page on the machine itself, from its agent (on a TAK host: the cluster guard's /health, or on a
+# single server Guard Dog's on port 8080; the firewall admits only the load balancers, and the
+# answer is the same from here).
 define command {
     command_name  local_http_code
     command_line  checkd:http -H 127.0.0.1 -p $ARG1$ -u $ARG2$ -e $ARG3$
@@ -182,12 +183,12 @@ define service {
 define service {
     use                  on-host
     host_name            {{ h }}
-    service_description  Guard Dog health
-    check_command        local_http_code!8080!/health!200
+    service_description  {{ 'Cluster guard health' if cluster_mode | default(false) | bool else 'Guard Dog health' }}
+    check_command        local_http_code!{{ (tak_cluster_guard_port | default(8098)) if cluster_mode | default(false) | bool else 8080 }}!/health!200
 }
 {% if cluster_mode | default(false) | bool %}
-{# A cluster member: Guard Dog's cluster watch (infra-TAK, every 20 s) writes what it found
-   to /cluster. Each of these is one reason /health answers 503, or one it does not cover. #}
+{# A cluster member: the cluster guard's watch (roles/tak_cluster_guard, every 20 s) writes what
+   it found to /cluster. Each of these is one reason /health answers 503, or one it does not cover. #}
 {% for name, text in [
      ['Cluster quorum', '"quorum_ok": true'],
      ['Cluster every NATS server', '"members": ' ~ (groups['tak_hosts'] | length) ~ ', "reachable": ' ~ (groups['tak_hosts'] | length)],
@@ -199,14 +200,14 @@ define service {
     use                  on-host
     host_name            {{ h }}
     service_description  {{ name }}
-    check_command        local_http_text!8080!/cluster!'{{ text }}'
+    check_command        local_http_text!{{ tak_cluster_guard_port | default(8098) }}!/cluster!'{{ text }}'
 }
 {% endfor %}
 define service {
     use                  on-host
     host_name            {{ h }}
-    service_description  Guard Dog cluster watch
-    check_command        unit!takclusterguard.timer
+    service_description  Cluster guard watch
+    check_command        unit!tak-cluster-guard-watch.timer
 }
 {% endif %}
 {% endfor %}

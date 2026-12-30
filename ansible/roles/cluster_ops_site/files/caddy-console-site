@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+# cluster-TAK (roles/cluster_ops_site): what the infra-TAK console's Caddyfile says, as JSON.
+#   caddy-console-site <console port> <Caddyfile> <cluster-ops.json> <caddy's home>
+# -> {"host": the console's site address, "authentik": Authentik's upstream when the console's
+#     site has its sign-in check ("" otherwise), "app": the Authentik application that check
+#     compares ("" when none), "sites": every site address the Caddyfile has,
+#     "cluster_sites": the cluster's sites (cluster-ops.json web_cert and monitoring[].site) the
+#     Caddyfile does not have, for roles/cluster_ops_site/templates/caddy-sites.caddy.j2}
+import json
+import re
+import sys
+
+import os
+
+port = sys.argv[1]
+path = sys.argv[2] if len(sys.argv) > 2 else '/etc/caddy/Caddyfile'
+ops_path = sys.argv[3] if len(sys.argv) > 3 else '/etc/infratak/cluster-ops.json'
+caddy_home = sys.argv[4] if len(sys.argv) > 4 else '/var/lib/caddy'
+try:
+    text = open(path, encoding='utf-8').read()
+except OSError:
+    text = ''
+out = {'host': '', 'authentik': '', 'app': '', 'sites': []}
+block, name = [], None
+for line in text.splitlines():
+    m = re.match(r'^([^\s#{][^{]*?) \{$', line)
+    if name is None and m:
+        name, block = m.group(1).strip(), []
+        out['sites'].append(name)
+        continue
+    if name is not None:
+        if line == '}':
+            body = '\n'.join(block)
+            if not out['host'] and re.search(r'reverse_proxy 127\.0\.0\.1:%s\b' % re.escape(port), body):
+                out['host'] = name
+                fa = re.search(r'forward_auth (\S+) \{', body)
+                out['authentik'] = fa.group(1) if fa else ''
+                app = re.search(r'not header X-Authentik-Meta-App (\S+)', body)
+                out['app'] = app.group(1) if app and fa else ''
+            name = None
+        else:
+            block.append(line)
+
+# The cluster's sites, as the console of the infra-TAK cluster build wrote them: the name devices
+# connect to first, then each monitoring tool's; none for a name the Caddyfile already has.
+try:
+    ops = json.load(open(ops_path, encoding='utf-8'))
+except (OSError, ValueError):
+    ops = {}
+taken = set(out['sites'])
+cluster = []
+wc = ops.get('web_cert') if isinstance(ops, dict) else None
+if isinstance(wc, dict) and wc.get('name') and wc.get('upstream') and wc['name'] not in taken:
+    cluster.append({'kind': 'tak', 'name': wc['name'], 'upstream': wc['upstream']})
+    taken.add(wc['name'])
+for tool in (ops.get('monitoring') or []) if isinstance(ops, dict) else []:
+    site = tool.get('site') if isinstance(tool, dict) else None
+    if not isinstance(site, dict) or not site.get('name') or site['name'] in taken:
+        continue
+    taken.add(site['name'])
+    sso = site.get('authentik') if isinstance(site.get('authentik'), dict) else None
+    # Authentik's check only where the console has Authentik and the deployment gave Caddy the
+    # tool's secret (cluster-sso.yml, once Authentik has the tool's application); until then the
+    # tool's own login, as the console of the cluster build did.
+    if sso and not (out['authentik'] and os.path.isfile(os.path.join(caddy_home, f"infratak-proxy-auth-{tool['id']}"))):
+        sso = None
+    cluster.append({'kind': 'tool', 'id': tool['id'], 'label': tool.get('label') or tool['id'],
+                    'name': site['name'], 'upstream': site['upstream'],
+                    'allowed_from': site.get('allowed_from') or [], 'sso': sso})
+out['cluster_sites'] = cluster
+print(json.dumps(out))

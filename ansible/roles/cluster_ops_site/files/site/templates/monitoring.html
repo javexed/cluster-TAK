@@ -1,0 +1,198 @@
+{% extends 'base.html' %}
+{% block title %}{{ tool.label }}{% endblock %}
+{% block page_css %}
+.status{display:flex;flex-wrap:wrap;align-items:center;gap:16px;font-size:13px}
+.counts{display:flex;flex-wrap:wrap;gap:12px;margin-top:14px}
+.count{background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:10px 14px;min-width:120px}
+.count-n{font-family:var(--mono);font-size:20px;font-weight:600}
+.count-l{font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:.04em;margin-top:2px}
+.url{font-family:var(--mono);font-size:12px;color:var(--text-dim)}
+.sso{font-size:13px;line-height:1.6;color:var(--text-secondary)}
+.sso ol{margin:10px 0 10px 20px}.sso li{margin:6px 0}
+.sso a{color:var(--accent)}
+.hosts{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.role{font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:.06em;margin:14px 0 8px}
+.role:first-child{margin-top:0}
+.host{display:flex;align-items:center;gap:8px;background:#0a0e1a;border:1px solid var(--border);border-radius:8px;padding:8px 12px;font-size:12px;font-family:var(--mono)}
+.dot{width:9px;height:9px;border-radius:50%;flex:none;background:var(--green)}
+.dot.warn{background:var(--yellow)}.dot.failed{background:var(--red)}.dot.down{background:var(--text-dim)}
+.tag{font-size:10px;padding:1px 6px;border-radius:6px;border:1px solid var(--border);color:var(--text-dim);margin-left:auto;font-family:inherit}
+table.problems{width:100%;border-collapse:collapse;font-size:12px}
+table.problems th{text-align:left;color:var(--text-dim);font-weight:600;padding:6px 8px;border-bottom:1px solid var(--border);font-size:11px;text-transform:uppercase;letter-spacing:.05em}
+table.problems td{padding:7px 8px;border-bottom:1px solid var(--border);vertical-align:top}
+table.problems td.out{color:var(--text-secondary);word-break:break-word}
+#nh-diagram{display:block;width:100%;border:0;border-radius:8px;background:#fff}
+{% endblock %}
+{% block content %}<div class="main">
+  <div class="page-header">
+    <h1>{{ tool.label }}</h1>
+    <p>{{ about }} Installed by the deployment beside the cluster (listed in <code>/etc/infratak/cluster-ops.json</code>).</p>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Status</div>
+    <div class="status">
+      <span id="state" class="state">Checking…</span>
+      <a class="btn btn-primary" href="{{ tool.url }}" target="_blank" rel="noopener noreferrer">Open {{ tool.label }}</a>
+      <span class="url">{{ tool.url }}</span>
+    </div>
+    <div class="counts" id="counts"></div>
+  </div>
+
+  {% if tool.id == 'nuthatch' %}
+  <div class="card" id="nh-diagram-card" style="display:none">
+    <div class="card-title">TAK cluster</div>
+    <div id="nh-diagram-msg" class="muted"></div>
+    <!-- Nuthatch's SVG, in a frame that runs nothing and reaches nothing: a click on a shape
+         opens its page on Nuthatch in this tab. -->
+    <iframe id="nh-diagram" title="TAK cluster diagram" sandbox="allow-top-navigation-by-user-activation" referrerpolicy="no-referrer" style="display:none"></iframe>
+  </div>
+  <div class="card" id="nh-hosts-card" style="display:none">
+    <div class="card-title">Hosts</div>
+    <div id="nh-hosts"></div>
+  </div>
+  <div class="card" id="nh-problems-card" style="display:none">
+    <div class="card-title">Problems</div>
+    <div id="nh-problems-msg" class="muted"></div>
+    <div class="table-wrap"><table class="problems" id="nh-problems" style="display:none"><thead><tr><th>State</th><th>Host</th><th>Service</th><th>Since</th><th>Output</th></tr></thead><tbody></tbody></table></div>
+  </div>
+  {% endif %}
+
+  <div class="card sso">
+    <div class="card-title">Signing in</div>
+    {% if tool.site and tool.site.authentik %}{{ tool.label }} is at <span class="url">https://{{ tool.site.name }}/</span>, behind Authentik's
+    sign-in check: the people Authentik lets in are signed in to {{ tool.label }} as themselves. {{ tool.label }}'s own login stays, for when Authentik is down.
+    {% elif tool.site %}{{ tool.label }} is at <span class="url">https://{{ tool.site.name }}/</span>, with its own login.
+    {% else %}{{ tool.label }} has its own login, at its own address.{% endif %}
+  </div>
+</div>
+{% endblock %}
+{% block script %}<script>
+(function () {
+  var tool = {{ tool.id | tojson }};
+  var stateEl = document.getElementById('state'), countsEl = document.getElementById('counts');
+  function count(n, label, cls) {
+    var d = document.createElement('div'); d.className = 'count';
+    var a = document.createElement('div'); a.className = 'count-n' + (cls ? ' state ' + cls : ''); a.textContent = n;
+    var b = document.createElement('div'); b.className = 'count-l'; b.textContent = label;
+    d.appendChild(a); d.appendChild(b); countsEl.appendChild(d);
+  }
+  function show(s) {
+    countsEl.textContent = '';
+    if (!s.up) { stateEl.className = 'state failed'; stateEl.textContent = 'Not answering: ' + (s.error || 'no reply'); return; }
+    if (tool === 'nuthatch') {
+      var h = s.summary.host || {}, v = s.summary.service || {};
+      var bad = (h.DOWN || 0) + (h.UNREACHABLE || 0) + (v.CRITICAL || 0) + (v.UNKNOWN || 0);
+      stateEl.className = 'state ' + (bad ? 'failed' : (v.WARNING ? 'warn' : 'ok'));
+      stateEl.textContent = bad ? 'Problems' : (v.WARNING ? 'Warnings' : 'All up');
+      count(h.UP || 0, 'hosts up', 'ok');
+      count((h.DOWN || 0) + (h.UNREACHABLE || 0), 'hosts down', (h.DOWN || h.UNREACHABLE) ? 'failed' : '');
+      count(v.OK || 0, 'services OK', 'ok');
+      count(v.WARNING || 0, 'warnings', v.WARNING ? 'warn' : '');
+      count((v.CRITICAL || 0) + (v.UNKNOWN || 0), 'critical / unknown', (v.CRITICAL || v.UNKNOWN) ? 'failed' : '');
+    } else {
+      stateEl.className = 'state ' + (s.summary.database ? 'ok' : 'warn');
+      stateEl.textContent = s.summary.database ? 'Running' : 'Running, its database not answering';
+      count(s.summary.version || '?', 'version');
+      count(s.summary.database ? 'ok' : 'not ok', 'database', s.summary.database ? 'ok' : 'warn');
+    }
+  }
+  function poll() {
+    api('/api/monitoring/' + encodeURIComponent(tool))
+      .then(function (r) { return r.json(); }).then(show)
+      .catch(function () { stateEl.className = 'state failed'; stateEl.textContent = 'Could not ask.'; });
+  }
+  poll(); setInterval(poll, 30000);
+  if (tool === 'nuthatch') { pollHealth(); setInterval(pollHealth, 30000); pollDiagram(); setInterval(pollDiagram, 30000); }
+})();
+
+// Nuthatch's hosts and problems, through this site (its read-only token stays on the server).
+var ROLE_NAMES = {tak: 'TAK members', database: 'Database', loadbalancer: 'Load balancers', '': 'Management', other: 'Other'};
+var CLS = {UP: '', OK: '', WARNING: 'warn', DOWN: 'failed', UNREACHABLE: 'down', CRITICAL: 'failed', UNKNOWN: 'down'};
+// The deployment's roles first, in this order; any other group after them.
+function roleAt(r) { var i = ['tak', 'database', 'loadbalancer', '', 'other'].indexOf(r); return i < 0 ? 5 : i; }
+function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+function ago(t) {
+  if (!t) return '';
+  var s = Math.max(0, Math.floor(Date.now() / 1000) - t);
+  if (s < 3600) return Math.floor(s / 60) + ' min';
+  if (s < 172800) return Math.floor(s / 3600) + ' h';
+  return Math.floor(s / 86400) + ' d';
+}
+function tags(o) {
+  var out = [];
+  if (o.downtime) out.push('downtime');
+  if (o.acknowledged) out.push('acknowledged');
+  return out;
+}
+function showHealth(h) {
+  var hc = document.getElementById('nh-hosts-card'), pc = document.getElementById('nh-problems-card');
+  if (!h || !h.available) { hc.style.display = 'none'; pc.style.display = 'none'; return; }
+  hc.style.display = ''; pc.style.display = '';
+  var msg = document.getElementById('nh-problems-msg'), table = document.getElementById('nh-problems');
+  var hostsEl = document.getElementById('nh-hosts'); hostsEl.textContent = '';
+  if (h.error) { msg.textContent = 'Could not ask Nuthatch: ' + h.error; table.style.display = 'none'; return; }
+  // Worst service state per host, for its dot.
+  var worst = {}, rank = {OK: 0, WARNING: 1, UNKNOWN: 2, CRITICAL: 3};
+  h.services.forEach(function (s) { if (!s.downtime && !s.acknowledged && (rank[s.state] || 0) > (rank[worst[s.host]] || 0)) worst[s.host] = s.state; });
+  var byRole = {};
+  h.hosts.forEach(function (x) { (byRole[x.role] = byRole[x.role] || []).push(x); });
+  Object.keys(byRole).sort(function (a, b) { return roleAt(a) - roleAt(b) || (a < b ? -1 : 1); }).forEach(function (r) {
+    hostsEl.appendChild(el('div', 'role', ROLE_NAMES[r] !== undefined ? ROLE_NAMES[r] : r));
+    var grid = el('div', 'hosts');
+    byRole[r].forEach(function (x) {
+      var card = el('div', 'host'), cls = x.state !== 'UP' ? CLS[x.state] : (worst[x.name] ? CLS[worst[x.name]] : '');
+      card.appendChild(el('span', 'dot' + (cls ? ' ' + cls : '')));
+      card.appendChild(el('span', '', x.name));
+      var t = tags(x); if (t.length) card.appendChild(el('span', 'tag', t.join(', ')));
+      card.title = x.state + (x.output ? ': ' + x.output : '') + (worst[x.name] ? ' (worst service: ' + worst[x.name] + ')' : '');
+      grid.appendChild(card);
+    });
+    hostsEl.appendChild(grid);
+  });
+  var rows = [];
+  h.hosts.forEach(function (x) { if (x.state !== 'UP') rows.push({state: x.state, host: x.name, service: '', since: x.since, output: x.output, t: tags(x)}); });
+  h.services.forEach(function (s) { rows.push({state: s.state, host: s.host, service: s.service, since: s.since, output: s.output, t: tags(s)}); });
+  var tb = table.querySelector('tbody'); tb.textContent = '';
+  if (!rows.length) { msg.textContent = 'None: every host is up and every service OK.'; table.style.display = 'none'; return; }
+  msg.textContent = rows.length + (rows.length === 1 ? ' problem' : ' problems') + '. Acknowledge, recheck or schedule downtime in Nuthatch.';
+  table.style.display = '';
+  rows.forEach(function (r) {
+    var tr = el('tr');
+    var st = el('td'); st.appendChild(el('span', 'state ' + (CLS[r.state] || ''), r.state)); if (r.t.length) { st.appendChild(document.createElement('br')); st.appendChild(el('span', 'muted', r.t.join(', '))); }
+    tr.appendChild(st); tr.appendChild(el('td', '', r.host)); tr.appendChild(el('td', '', r.service || '(host)'));
+    tr.appendChild(el('td', 'muted', ago(r.since))); tr.appendChild(el('td', 'out', r.output));
+    tb.appendChild(tr);
+  });
+}
+function pollHealth() {
+  api('/api/monitoring/nuthatch/health')
+    .then(function (r) { return r.ok ? r.json() : null; }).then(showHealth).catch(function () {});
+}
+
+// The TAK cluster diagram, through this site (its read-only token stays on the server).
+var DIAGRAM_PAGE = '<!doctype html><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; font-src data:">' +
+  '<style>html,body{margin:0;background:#fff}svg{display:block;width:100%;height:auto}</style>';
+var shownSvg = null;
+function showDiagram(d) {
+  var card = document.getElementById('nh-diagram-card'), frame = document.getElementById('nh-diagram'), msg = document.getElementById('nh-diagram-msg');
+  if (!d || !d.available) { card.style.display = 'none'; return; }
+  card.style.display = '';
+  if (d.error) { msg.textContent = 'Could not ask Nuthatch: ' + d.error; frame.style.display = 'none'; shownSvg = null; return; }
+  msg.textContent = '';
+  frame.style.display = '';
+  if (d.svg === shownSvg) return;
+  // As tall as the drawing, at the card's width.
+  var box = /viewBox="\s*[-\d.]+[\s,]+[-\d.]+[\s,]+([\d.]+)[\s,]+([\d.]+)/.exec(d.svg);
+  frame.style.aspectRatio = box && +box[1] > 0 && +box[2] > 0 ? box[1] + ' / ' + box[2] : '16 / 9';
+  frame.srcdoc = DIAGRAM_PAGE + d.svg;
+  shownSvg = d.svg;
+}
+function pollDiagram() {
+  api('/api/monitoring/nuthatch/diagram')
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(showDiagram)
+    .catch(function () {});
+}
+</script>
+{% endblock %}

@@ -8,7 +8,8 @@
 #   nats      one NATS server per member (core NATS, no JetStream), routes between them
 #   ignite    one Apache Ignite server per member: the data nodes TAK's caches need
 #   convert   TAKIgniteConfig.xml and CoreConfig's <cluster> element
-#   guarddog  /etc/takguard/cluster.json: the member's role and components, for Guard Dog
+#   cluster_json  /etc/tak-cluster-guard/cluster.json: the member's role and components, for
+#             the TAK cluster guard (roles/tak_cluster_guard)
 #   firewall  the member's firewall rules, and fail2ban
 #
 # The order of a first build, and of adding a member, is site.yml's and
@@ -48,13 +49,13 @@ tak_ignite_sha512s:
   2.17.0: cd14c9344cc91e9d328a4c4478d9686edc9e1065a0b558e345389a6241afcdfc29f927644cecaf1243a0db7e02113e4dd81ba2df44b65c75c8ec08cab3d405a1
   2.18.0: f1eba2c899e3aa4a3f50f9db9da1342ce6a0009de8e1fb2c9e751cb84346a764fe2385e2753eac1a90e500ff1a7fd531ea1b0251072ba7b57373b63b829a68bd
 
-# --- the members' components (Guard Dog) ------------------------------------------------------
+# --- the members' components (the cluster guard) ----------------------------------------------
 # A second config service on the first secondary: the cluster keeps serving while the
 # primary is down (lab: config-failover-test.sh). false: config on the primary only.
 tak_second_config: true
 
-# TAK Server plugins: the plugin manager (takserver-plugins) on the primary, started by Guard
-# Dog after retention. TAK's plugin manager looks for Ignite at 127.0.0.1:47500 only (5.8 and
+# TAK Server plugins: the plugin manager (takserver-plugins) on the primary, started by the
+# cluster guard after retention. TAK's plugin manager looks for Ignite at 127.0.0.1:47500 only (5.8 and
 # 5.9); a systemd-socket-proxyd relay hands that to the primary's Ignite on the overlay, and
 # TAK's localcluster profile puts it in cluster mode. Plugin jars go in /opt/tak/lib on the
 # primary. Proven in the lab with a test plugin.

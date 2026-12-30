@@ -168,8 +168,33 @@
         cluster_ops_requesters: "{{ [infratak_console_user] if cluster_ops_console | default(true) | bool else [] }}"
       when: nuthatch_here | bool
 
-    - name: Caddy's site for Nuthatch
+    - name: Where the console lives
+      ansible.builtin.include_tasks: tasks/infratak_console_dir.yml
       when: nuthatch_here | bool and cluster_ops_console | default(true) | bool
+
+    - name: Does the console write the cluster's sites (the infra-TAK cluster build)
+      ansible.builtin.stat:
+        path: "{{ infratak_console_dir }}/cluster_ops.py"
+      register: sso_console_cluster_build
+      when: nuthatch_here | bool and cluster_ops_console | default(true) | bool
+
+    # With a plain infra-TAK console the site is roles/cluster_ops_site's: written again, it has
+    # Authentik's check now that Caddy has Nuthatch's secret (or, off, has not).
+    - name: Caddy's site for Nuthatch, from the Cluster operations site
+      ansible.builtin.include_role:
+        name: cluster_ops_site
+        tasks_from: caddy.yml
+      vars:
+        cops_cluster_sites: true
+      when:
+        - nuthatch_here | bool and cluster_ops_console | default(true) | bool
+        - not sso_console_cluster_build.stat.exists
+        - cluster_ops_site | default(true) | bool
+
+    - name: Caddy's site for Nuthatch
+      when:
+        - nuthatch_here | bool and cluster_ops_console | default(true) | bool
+        - sso_console_cluster_build.stat.exists
       vars:
         site_has_check: >-
           {{ (sso_caddyfile.content | b64decode)
@@ -233,7 +258,10 @@
       when: sso_tak_app is not skipped
 
     - name: The console serves the cluster's name (the sign-in comes back there)
-      ansible.builtin.command: grep -qE '^{{ tak_cluster_name | regex_escape }} \{$' /etc/caddy/Caddyfile
+      # In the Caddyfile, or (a plain infra-TAK console) in the Cluster operations site's include.
+      ansible.builtin.shell: >-
+        cat /etc/caddy/Caddyfile /etc/caddy/snippets.d/50-cluster-tak-sites.caddy 2>/dev/null
+        | grep -qE '^{{ tak_cluster_name | regex_escape }} \{$'
       changed_when: false
       when: tak_sso_on | bool
 

@@ -1,0 +1,17 @@
+---
+# Cluster operation: the ordered restart (cluster-restart.yml) with the members' Ignite servers
+# restarted too, together, while TAK is stopped: a fresh grid. A plain ordered restart leaves
+# them running, and whatever state the grid is in survives it.
+#
+# When: new clients take seconds to connect (the latest-SA lookup on connect is an Ignite
+# query; lab, 2026-12-22: after a 600-client overload it averaged 3.6 s, max 16 s, and kept
+# doing so through ordered restarts; a fresh grid brought connects back to about 25 ms), and
+# after a CoreConfig change (docs/cluster-ops-design.md).
+#
+#   ansible-playbook -i inventory/hosts.cluster.yml cluster-restart-ignite.yml
+#
+# Also run by infratak-cluster-op on the management VM (roles/cluster_ops).
+- name: Ordered restart with a fresh Ignite grid
+  ansible.builtin.import_playbook: cluster-restart.yml
+  vars:
+    restart_ignite: true

@@ -1,0 +1,60 @@
+---
+# The cluster members' alerts through the management VM (cluster_alert_relay; on by default in a
+# cluster whose member consoles are stopped, infratak_member_console false). site.yml runs it;
+# alone:
+#
+#   ansible-playbook cluster-alert-relay.yml --ask-vault-pass
+#
+# A member's infra-TAK console is stopped (tasks/member_console.yml), and Guard Dog and the cluster
+# guard send their alerts through it. Instead, on each member, a forwarder on
+# 127.0.0.1:cluster_alert_forward_port takes them (Guard Dog's alert units are pointed at it by
+# drop-ins; infra-TAK's files are not changed) and sends them, with the member's own secret, to
+# the relay on the management VM (cluster_alert_relay_port, TLS with a certificate the members
+# pin, open to the members' addresses only). The relay sends them on through the management VM's
+# console, as Guard Dog would there: its Email Relay, its SMS, its recipient, its quiet windows,
+# each subject prefixed with the member's name. That console's recipient is guarddog_alert_email
+# when it has none of its own. docs/cluster-guard.md, "Alerts".
+#
+# false: the forwarders, the drop-ins, the secrets and the relay go again.
+- name: Each member's secret for the alert relay
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Its secret
+      ansible.builtin.include_role:
+        name: tak_cluster_guard
+        tasks_from: alert_secret.yml
+      when: cluster_mode | bool
+
+- name: The alert relay on the management VM
+  hosts: "{{ cluster_ops_host_group | default('management') }}"
+  gather_facts: false
+  become: true
+  vars:
+    overlay_self_ip: "{{ ansible_host }}"       # console_url on this VM, as in cluster-ops.yml
+  tasks:
+    - name: The relay
+      ansible.builtin.include_role:
+        name: cluster_ops_site
+        tasks_from: alert_relay.yml
+      when: cluster_mode | bool
+
+    - name: Who gets the alerts
+      ansible.builtin.include_role:
+        name: cluster_ops_site
+        tasks_from: alert_recipient.yml
+      when:
+        - cluster_mode | bool
+        - cluster_alert_relay | default(false) | bool
+
+- name: Each member's alert forwarder
+  hosts: tak_hosts
+  gather_facts: false
+  become: true
+  tasks:
+    - name: The forwarder
+      ansible.builtin.include_role:
+        name: tak_cluster_guard
+        tasks_from: alert_forward.yml
+      when: cluster_mode | bool

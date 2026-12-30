@@ -1,0 +1,10 @@
+// Managed by cluster-TAK (roles/cluster_ops_site): the Cluster operations site's user may start
+// one run of the cluster-operation runner, and nothing else.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "{{ cluster_ops_site_user }}" &&
+        action.lookup("verb") == "start" &&
+        /^infratak-cluster-op@[0-9a-f]{16}\.service$/.test(action.lookup("unit"))) {
+        return polkit.Result.YES;
+    }
+});

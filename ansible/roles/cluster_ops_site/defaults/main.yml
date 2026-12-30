@@ -1,0 +1,26 @@
+---
+# Cluster operations site on the management VM (roles/cluster_ops_site, docs/cluster-ops-design.md):
+# the runner's operations and the cluster's monitoring tools as a small web site behind the
+# infra-TAK console's Caddy, so that a plain infra-TAK console needs no cluster code.
+
+# Where the app lives and runs.
+cluster_ops_site_dir: /opt/cluster-ops-site
+cluster_ops_site_conf_dir: /etc/cluster-ops-site
+cluster_ops_site_user: takopsweb
+cluster_ops_site_port: 5081
+# The path under the console's own name: https://<console name>/cluster/
+cluster_ops_site_prefix: /cluster
+
+# Who may open it, when the console has no Authentik in front: Caddy's basic auth, this user and
+# a password the deployment makes on the management VM (root's, 0600, in the conf dir).
+cluster_ops_site_basic_user: ops
+
+# The sites the console of the infra-TAK cluster build wrote itself from cluster-ops.json (the
+# cluster's name for the members' 8446, and the monitoring tools' names), and its hourly check
+# that sends a renewed web certificate to the members. auto: written by this role when the
+# console is a plain infra-TAK one (it has no cluster_ops.py); true / false to force.
+cluster_ops_site_cluster_sites: auto
+
+# The runner's requesters' group (roles/cluster_ops): the site writes requests and reads the
+# runs' files through it.
+cluster_ops_site_group: "{{ cluster_ops_requester_group | default(cluster_ops_user | default('takops')) }}"

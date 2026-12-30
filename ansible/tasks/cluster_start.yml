@@ -2,7 +2,7 @@
 # Start TAK on every cluster member in TAK's order (the second half of
 # tasks/cluster_ordered_restart.yml): with cluster_user_store 'file' every secondary first gets
 # the primary's user file; the primary starts (config first) and its API port answers; then the
-# secondaries together; then every member's Guard Dog /health says healthy, and the alerts
+# secondaries together; then every member's cluster guard /health says healthy, and the alerts
 # held by tasks/cluster_stop.yml are released.
 - name: The primary's user file, for the secondaries
   ansible.builtin.slurp:
@@ -25,7 +25,7 @@
 
 - name: Start the primary (config first, then its other components)
   ansible.builtin.systemd_service:
-    name: tak-cluster-start.service
+    name: tak-cluster-guard-start.service
     state: started
     no_block: true
   when: inventory_hostname in groups['tak_primary']
@@ -38,14 +38,14 @@
 
 - name: Start the secondaries
   ansible.builtin.systemd_service:
-    name: tak-cluster-start.service
+    name: tak-cluster-guard-start.service
     state: started
     no_block: true
   when: inventory_hostname not in groups['tak_primary']
 
-- name: Wait until Guard Dog reports this member healthy
+- name: Wait until the cluster guard reports this member healthy
   ansible.builtin.uri:
-    url: http://127.0.0.1:8080/health
+    url: "{{ tak_cluster_health_url | default('http://127.0.0.1:8098/health') }}"
     return_content: true
     status_code: [200, 503]
   register: member_health

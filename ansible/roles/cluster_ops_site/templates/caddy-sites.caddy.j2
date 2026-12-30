@@ -1,0 +1,67 @@
+# Managed by cluster-TAK (roles/cluster_ops_site): the cluster's sites, which the console of the
+# infra-TAK cluster build wrote itself from /etc/infratak/cluster-ops.json. Global options (the
+# certificates) are the console's: these sites get theirs as its own sites do.
+{% for s in cops_sites %}
+
+{% if s.kind == 'tak' %}
+# The TAK Server cluster: every member serves this name's certificate on 8446
+{{ s.name }} {
+    header ?Strict-Transport-Security "max-age=31536000;"
+    reverse_proxy {{ s.upstream }} {
+        header_up Host {host}
+        stream_close_delay 5m
+        transport http {
+            tls
+            tls_insecure_skip_verify
+        }
+        header_down Location {{ s.upstream }} {{ s.name }}
+        header_down Location http:// https://
+    }
+}
+{% else %}
+# {{ s.label }}, the cluster's monitoring
+{{ s.name }} {
+    header ?Strict-Transport-Security "max-age=31536000;"
+{% if s.allowed_from %}
+    @outside not remote_ip {{ s.allowed_from | join(' ') }}
+{% endif %}
+{% if s.allowed_from and not s.sso %}
+    respond @outside 403
+{% endif %}
+{% set pad = '        ' if s.sso else '    ' %}
+{% if s.sso %}
+    route {
+{% if s.allowed_from %}
+        respond @outside 403
+{% endif %}
+{% for h in ['X-Authentik-Username', 'X-Authentik-Groups', 'X-Authentik-Email', 'X-Authentik-Name',
+             'X-Authentik-Uid', 'X-Authentik-Jwt', s.sso.secret_header] %}
+        request_header -{{ h }}
+{% endfor %}
+        reverse_proxy /outpost.goauthentik.io/* {{ cops_caddy.authentik }}
+        request_header -X-Authentik-Meta-App
+        forward_auth {{ cops_caddy.authentik }} {
+            uri /outpost.goauthentik.io/auth/caddy
+            copy_headers X-Authentik-Username X-Authentik-Meta-App
+            header_up X-Forwarded-Host {http.request.hostport}
+            header_up X-Forwarded-Proto {http.request.scheme}
+        }
+        @ak_other_app not header X-Authentik-Meta-App {{ s.id }}
+        respond @ak_other_app "Sign-in was checked for another application." 403
+        request_header -X-Authentik-Meta-App
+        request_header {{ s.sso.secret_header }} {file.{{ cops_caddy_home }}/infratak-proxy-auth-{{ s.id }}}
+{% endif %}
+{{ pad }}reverse_proxy {{ s.upstream }} {
+{{ pad }}    header_up Host {host}
+{% if s.upstream.startswith('https://') %}
+{{ pad }}    transport http {
+{{ pad }}        tls_insecure_skip_verify
+{{ pad }}    }
+{% endif %}
+{{ pad }}}
+{% if s.sso %}
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}

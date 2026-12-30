@@ -122,9 +122,9 @@
       After=network-online.target tak-overlay.service
       Wants=network-online.target
       Requires=tak-overlay.service
-      # Before Guard Dog's member start: up before TAK at boot, and at shutdown stopped only
-      # after the member has drained (tak-cluster-start.sh stop).
-      Before=tak-cluster-start.service
+      # Before the cluster guard's start: up before TAK at boot, and at shutdown stopped only
+      # after the member has drained (start.sh stop).
+      Before=tak-cluster-guard-start.service
 
       [Service]
       Environment=IGNITE_HOME={{ tak_ignite_home }}

@@ -1,0 +1,14 @@
+---
+# The guard's /health to the load balancers (their own addresses; on Azure, its load balancer's
+# health probe). The other members read /cluster across the overlay bridge, which is open
+# between members (roles/tak_cluster, overlay.yml).
+- name: Firewall - the guard's health for the load balancers
+  community.general.ufw:
+    rule: allow
+    port: "{{ tak_cluster_guard_port | default(8098) | string }}"
+    proto: tcp
+    from_ip: "{{ item }}"
+    comment: "tak-cluster (Ansible): cluster guard health for the load balancers"
+  loop: >-
+    {{ (groups['tak_lb'] | default([]) | map('extract', hostvars, 'ansible_host') | list)
+       + (['168.63.129.16'] if platform | default('proxmox') == 'azure' else []) }}

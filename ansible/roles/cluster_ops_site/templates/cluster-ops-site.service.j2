@@ -1,0 +1,29 @@
+# Managed by cluster-TAK (roles/cluster_ops_site): the Cluster operations site, behind the
+# infra-TAK console's Caddy at https://<console name>{{ cluster_ops_site_prefix }}/.
+[Unit]
+Description=Cluster operations site (cluster-TAK)
+After=network.target
+
+[Service]
+User={{ cluster_ops_site_user }}
+Group={{ cluster_ops_site_user }}
+# The runner's group: the list of operations, requests and the files runs make. The journal's:
+# each run's log is its unit's journal.
+SupplementaryGroups={{ cluster_ops_site_group }} systemd-journal
+WorkingDirectory={{ cluster_ops_site_dir }}
+Environment=CLUSTER_OPS_SITE_PREFIX={{ cluster_ops_site_prefix }}
+Environment=CLUSTER_OPS_SITE_PORT={{ cluster_ops_site_port }}
+Environment=CLUSTER_OPS_SITE_PROXY_SECRET_FILE={{ cluster_ops_site_conf_dir }}/proxy-secret
+ExecStart=/usr/bin/python3 -s {{ cluster_ops_site_dir }}/app.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/infratak-ops/requests
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

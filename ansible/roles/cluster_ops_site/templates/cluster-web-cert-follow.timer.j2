@@ -1,0 +1,11 @@
+# Managed by cluster-TAK (roles/cluster_ops_site).
+[Unit]
+Description=Hourly: a new cluster web certificate to the members (cluster-TAK)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
